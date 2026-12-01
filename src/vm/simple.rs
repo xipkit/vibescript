@@ -14,16 +14,112 @@ use crate::bytecode::{Extended, Function, Method, Operator};
 pub(super) fn run(
     ctx: &mut CallContext,
     program: &Program,
+    frames: &mut Buffer<Frame>,
+    storage: &mut Storage,
+    stack: &mut Buffer<Value>,
+    floor: usize,
+) -> Result<()> {
+    if program.file {
+        return Ok(());
+    }
+    loop {
+        let (frame, outer) = frames
+            .data
+            .split_last_mut()
+            .ok_or(violation("run requires a frame"))?;
+        let function = program.functions.at(frame.required_function()?)?;
+        instructions(ctx, program, function, outer, frame, storage, stack)?;
+        if !storage.activations.data.is_empty() {
+            return Ok(());
+        }
+        match *function.code.at(frame.ip)? {
+            Op::Call(callee, count)
+                if ctx.options.globals.is_empty() && ctx.capability_names.data.is_empty() =>
+            {
+                let fun = program.functions.at(callee as usize)?;
+                if !(fun.plain || fun.proven.is_some()) {
+                    return Ok(());
+                }
+                step(ctx, frame)?;
+                call(
+                    ctx,
+                    program,
+                    frames,
+                    storage,
+                    stack,
+                    callee as usize,
+                    count as usize,
+                )?;
+            }
+            op @ (Op::Return | Op::Finish) => {
+                let Some(caller) = outer.last() else {
+                    return Ok(());
+                };
+                if outer.len() <= floor
+                    || caller.program != frame.program
+                    || caller.host
+                    || caller.function().is_none()
+                    || (matches!(op, Op::Return) && frame.parent().is_some())
+                    || !plain_return(function, frame, storage, outer.len())
+                {
+                    return Ok(());
+                }
+                step(ctx, frame)?;
+                finish(ctx, function, frames, storage, stack, op)?;
+            }
+            _ => return Ok(()),
+        }
+    }
+}
+
+#[inline(never)]
+fn call(
+    ctx: &mut CallContext,
+    program: &Program,
+    frames: &mut Buffer<Frame>,
+    storage: &mut Storage,
+    stack: &mut Buffer<Value>,
+    callee: usize,
+    count: usize,
+) -> Result<()> {
+    let base = stack.data.len() - count;
+    enter(
+        program,
+        ctx,
+        frames,
+        storage,
+        callee,
+        stack.span_mut(base, stack.data.len())?,
+        base,
+    )?;
+    stack.data.truncate(base);
+    Ok(())
+}
+
+#[inline(never)]
+fn finish(
+    ctx: &mut CallContext,
+    function: &Function,
+    frames: &mut Buffer<Frame>,
+    storage: &mut Storage,
+    stack: &mut Buffer<Value>,
+    op: Op,
+) -> Result<()> {
+    let value = return_value(ctx, function, frames.top()?, stack, op)?;
+    unwind(frames, storage, stack, frames.data.len() - 1)?;
+    stack.push(ctx, value)
+}
+
+#[inline(never)]
+fn instructions(
+    ctx: &mut CallContext,
+    program: &Program,
     function: &Function,
     outer: &[Frame],
     frame: &mut Frame,
     storage: &mut Storage,
     stack: &mut Buffer<Value>,
 ) -> Result<()> {
-    // A required file's own bindings live in its scope rather than in slots.
-    if program.file {
-        return Ok(());
-    }
     // Root bindings, such as a capability's name, and host globals take the
     // place of a local that no slot binds, which the general loop resolves.
     let shadowed = storage.bindings.is_some() || !ctx.options.globals.is_empty();

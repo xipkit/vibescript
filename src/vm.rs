@@ -632,22 +632,20 @@ impl Run {
                     }
                     continue;
                 }
-                settled = frames.data.len();
             }
-            let current = frames.data.len() - 1;
             let program = &**active;
             let hosts = &program.code.hosts;
-            let (outer, rest) = frames.data.split_at_mut(current);
-            let frame = rest.at_mut(0)?;
-            let function = program.functions.at(frame.required_function()?)?;
-            if let Err(error) = simple::run(ctx, program, function, outer, frame, storage, stack) {
-                if frames.at(current)?.function().is_none() {
-                    unwind(frames, storage, stack, current)?;
+            if let Err(error) = simple::run(ctx, program, frames, storage, stack, floor) {
+                if frames.top()?.function().is_none() {
+                    unwind(frames, storage, stack, frames.data.len() - 1)?;
                 }
                 return Err(error);
             }
+            settled = frames.data.len();
+            let current = settled - 1;
+            let frame = frames.top_mut()?;
+            let function = program.functions.at(frame.required_function()?)?;
             let op = *function.code.at(frame.ip)?;
-            let frame = frames.at_mut(current)?;
             frame.ip += 1;
             // Returns, and calls without host bindings, need nothing from the
             // prologue below.
@@ -685,13 +683,7 @@ impl Run {
                 }
                 Op::Return | Op::Finish => {
                     ctx.charge(1)?;
-                    let mut value = stack.pop()?;
-                    if function.returns_nil && matches!(op, Op::Finish) {
-                        value = Value::nil();
-                    }
-                    if ctx.has_exports && !function.plain_values.contains(frame.ip - 1) {
-                        crate::exports::check(ctx, &value)?;
-                    }
+                    let value = return_value(ctx, function, frame, stack, op)?;
                     let target = if matches!(op, Op::Return)
                         && frame.parent().is_some()
                         && !function.initializer
@@ -712,12 +704,7 @@ impl Run {
                     // releasable program or run boundary, so it unwinds here.
                     if target == current
                         && current > floor
-                        && matches!(frame.return_to, ReturnTo::Stack)
-                        && !frame.constructor
-                        && function.return_check.is_none()
-                        && !function.initializer
-                        && !handlers::guards(storage, current)
-                        && !storage.releasing
+                        && plain_return(function, frame, storage, current)
                         && !(program.index != 0 && program.file && program.environment.is_some())
                     {
                         unwind(frames, storage, stack, current)?;
@@ -3757,6 +3744,37 @@ fn diagnose(
         frames: trace,
     }));
     error
+}
+
+fn plain_return(
+    function: &crate::bytecode::Function,
+    frame: &Frame,
+    storage: &Storage,
+    current: usize,
+) -> bool {
+    matches!(frame.return_to, ReturnTo::Stack)
+        && !frame.constructor
+        && function.return_check.is_none()
+        && !function.initializer
+        && !handlers::guards(storage, current)
+        && !storage.releasing
+}
+
+fn return_value(
+    ctx: &mut CallContext,
+    function: &crate::bytecode::Function,
+    frame: &Frame,
+    stack: &mut Buffer<Value>,
+    op: Op,
+) -> Result<Value> {
+    let mut value = stack.pop()?;
+    if function.returns_nil && matches!(op, Op::Finish) {
+        value = Value::nil();
+    }
+    if ctx.has_exports && !function.plain_values.contains(frame.ip - 1) {
+        crate::exports::check(ctx, &value)?;
+    }
+    Ok(value)
 }
 
 fn normalize_return(
