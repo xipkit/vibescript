@@ -663,7 +663,7 @@ impl Run {
                         frames,
                         storage,
                         callee as usize,
-                        stack.tail(base)?,
+                        stack.span_mut(base, stack.data.len())?,
                         base,
                     )?;
                     stack.data.truncate(base);
@@ -2856,7 +2856,7 @@ impl Run {
                         frames,
                         storage,
                         function as usize,
-                        stack.tail(base)?,
+                        stack.span_mut(base, stack.data.len())?,
                         base,
                     )?;
                     stack.data.truncate(base);
@@ -3364,7 +3364,7 @@ impl Run {
                             };
                             // The dynamic call that follows is for other receivers.
                             frames.at_mut(current)?.ip += 1;
-                            let args = stack.tail(base + 1)?;
+                            let args = stack.span_mut(base + 1, stack.data.len())?;
                             enter_values(program, ctx, frames, storage, call, args, base)?;
                             stack.data.truncate(base);
                         }
@@ -3574,7 +3574,7 @@ fn method(
             },
         )? {
             namespaces::Member::Function(function) => {
-                let args = stack.tail(base + 1)?;
+                let args = stack.span_mut(base + 1, stack.data.len())?;
                 enter_values(program, ctx, frames, storage, function, args, base)?;
                 stack.data.truncate(base);
                 return Ok(());
@@ -4630,7 +4630,7 @@ fn enter_auto(
     }) {
         return Err(callable_value_error(&fun.name, "function"));
     }
-    enter(program, ctx, frames, storage, function, &[], base)
+    enter(program, ctx, frames, storage, function, &mut [], base)
 }
 
 fn enter(
@@ -4639,7 +4639,7 @@ fn enter(
     frames: &mut Buffer<Frame>,
     storage: &mut Storage,
     function: usize,
-    args: &[Value],
+    args: &mut [Value],
     base: usize,
 ) -> Result<()> {
     let fun = program.functions.at(function)?;
@@ -4664,7 +4664,7 @@ fn enter(
     }
     for (param, arg) in fun.params.iter().zip(args) {
         ctx.charge(1)?;
-        *storage.locals.at_mut(local_base + param.slot)? = Some(arg.clone());
+        *storage.locals.at_mut(local_base + param.slot)? = Some(std::mem::take(arg));
     }
     // Built within the push, which spares the frame an intermediate copy.
     push_frame(
@@ -4738,7 +4738,7 @@ fn enter_checked(
             frames,
             storage,
             call.function,
-            &arguments.positional.data,
+            &mut arguments.positional.data,
             base,
         )?;
         let frame = frames.top_mut()?;
@@ -4810,7 +4810,7 @@ fn call_block(
         frames,
         storage,
         callee,
-        stack.tail(base)?,
+        stack.span_mut(base, stack.data.len())?,
         base,
     )?;
     frames.top_mut()?.block = Some(Block::new(block, parent)?);
@@ -4827,14 +4827,14 @@ fn enter_values(
     frames: &mut Buffer<Frame>,
     storage: &mut Storage,
     call: impl Into<crate::namespace::Call>,
-    mut values: &[Value],
+    mut values: &mut [Value],
     base: usize,
 ) -> Result<()> {
     let mut call = call.into();
     let owner = callee(ctx, storage, &mut call)?;
     let program = owner.as_deref().unwrap_or(program);
     if call.constructor && call.ignore_arguments {
-        values = &[];
+        values = &mut [];
     }
     let fun = receiving(program, &call)?;
     if fun.plain || fun.proven.is_some() {
