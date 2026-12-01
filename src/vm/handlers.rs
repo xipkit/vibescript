@@ -75,6 +75,7 @@ impl SavedError {
     pub fn new(
         program: &Program,
         ctx: &mut CallContext,
+        programs: &[programs::Entry],
         frames: &[Frame],
         entry: usize,
         mut error: Error,
@@ -124,15 +125,17 @@ impl SavedError {
             }
         } else {
             ctx.charge(frames.len() as u64)?;
-            let (program, frames, offset) = diagnostic_site(program, frames, entry);
+            let (program, frames, offset) = diagnostic_site(program, programs, frames, entry);
             charge_filename(ctx, &mut charge, program.source.filename.as_ref(), [])?;
             let position = program.source.position_metered(ctx, offset)?;
             let (code_frame, snippet_charge) =
                 program.source.frame_metered(ctx, offset, position)?;
             Charge::merge(&mut charge, snippet_charge);
-            let mut trace: Buffer<crate::StackFrame> =
-                Buffer::with_capacity(ctx, trace_entries(program, frames, offset).count())?;
-            for (name, source, at) in trace_entries(program, frames, offset) {
+            let mut trace: Buffer<crate::StackFrame> = Buffer::with_capacity(
+                ctx,
+                trace_entries(program, programs, frames, offset).count(),
+            )?;
+            for (name, source, at) in trace_entries(program, programs, frames, offset) {
                 ctx.charge(trace.data.len() as u64 + 1)?;
                 let seen = name.is_some_and(|name| {
                     trace
@@ -330,7 +333,8 @@ fn declare(
         ctx.charge(1)?;
         let resolved = resolve_slot(ctx, frames, storage, frame, slot, false)?;
         let owner = frames.at(frame)?;
-        let program = &owner.program;
+        let program = owner.program(storage)?.clone();
+        let program = &*program;
         if file_bindings::local(program, ctx, frames, storage, frame, slot, resolved)? {
             let name = program
                 .functions
@@ -443,7 +447,7 @@ fn prepare_ensure(
 ) -> Result<Option<Pending>> {
     let h = storage.handlers.at(handler)?;
     let (owner, index) = (h.frame, h.spec);
-    let program = frames.at(owner)?.program.clone();
+    let program = frames.at(owner)?.program(storage)?.clone();
     let spec = program.handlers.at(index)?;
     declare(ctx, frames, storage, owner, &spec.body_locals)?;
     for clause in &spec.rescues {
@@ -474,7 +478,7 @@ pub(super) fn normal(
 ) -> Result<()> {
     let index = storage.handlers.data.len() - 1;
     let h = storage.handlers.at(index)?;
-    let program = frames.at(h.frame)?.program.clone();
+    let program = frames.at(h.frame)?.program(storage)?.clone();
     let (owner, spec) = (h.frame, program.handlers.at(h.spec)?);
     let value = stack.pop()?;
     if body {
@@ -503,7 +507,12 @@ pub(super) fn end_ensure(
     ctx: &mut CallContext,
 ) -> Result<Option<Event>> {
     let mut h = storage.handlers.pop()?;
-    frames.at_mut(h.frame)?.ip = frames.at(h.frame)?.program.handlers.at(h.spec)?.end;
+    frames.at_mut(h.frame)?.ip = frames
+        .at(h.frame)?
+        .program(storage)?
+        .handlers
+        .at(h.spec)?
+        .end;
     match h
         .pending
         .take()
@@ -533,7 +542,7 @@ pub(super) fn error(
         if h.frame < floor {
             break;
         }
-        let program = frames.at(h.frame)?.program.clone();
+        let program = frames.at(h.frame)?.program(storage)?.clone();
         let (owner, spec, phase) = (h.frame, program.handlers.at(h.spec)?, h.phase);
         if phase == Phase::Ensure {
             clear_binding(storage, index)?;
@@ -669,7 +678,8 @@ pub(super) fn restart(
     let h = storage.handlers.at_mut(index)?;
     h.phase = Phase::Body;
     h.pending = None;
-    frames.at_mut(h.frame)?.ip = frames.at(h.frame)?.program.handlers.at(h.spec)?.body;
+    let (owner, spec) = (h.frame, h.spec);
+    frames.at_mut(owner)?.ip = frames.at(owner)?.program(storage)?.handlers.at(spec)?.body;
     Ok(())
 }
 
@@ -688,7 +698,8 @@ pub(super) fn class_constant_bound(
     name: &str,
 ) -> Result<bool> {
     let frame = frames.at(current)?;
-    let program = &frame.program;
+    let program = frame.program(storage)?.clone();
+    let program = &*program;
     let module = match frame.function() {
         Some(f) => program.functions.at(f)?.namespace,
         None => None,
@@ -752,7 +763,7 @@ pub(super) fn guard_loop(
     for (index, frame) in frames.data.iter().enumerate().rev() {
         ctx.charge(1)?;
         let block = match frame.function() {
-            Some(i) => frame.program.functions.at(i)?.name == "<block>",
+            Some(i) => frame.program(storage)?.functions.at(i)?.name == "<block>",
             None => true,
         };
         if has_loops(frames, storage, index) || block {
@@ -779,7 +790,7 @@ fn invalid_loop_control(
     let mut crosses_block = false;
     for (index, f) in frames.span(0, frame)?.iter().enumerate() {
         let block = match f.function() {
-            Some(i) => f.program.functions.at(i)?.name == "<block>",
+            Some(i) => f.program(storage)?.functions.at(i)?.name == "<block>",
             None => true,
         };
         if has_loops(frames, storage, index) || block {
@@ -831,7 +842,7 @@ pub(super) fn loop_control(
     }
     // A namespace body keeps its declaring frame as a parent, but it is not a block.
     let initializer = match frame.function() {
-        Some(index) => frame.program.functions.at(index)?.initializer,
+        Some(index) => frame.program(storage)?.functions.at(index)?.initializer,
         None => false,
     };
     if frame.parent().is_none() || initializer {
@@ -930,7 +941,11 @@ pub(super) fn apply_control(
             let return_to = std::mem::take(&mut frames.at_mut(target)?.return_to);
             let initialized = match frames.at(target)?.function() {
                 Some(function) => {
-                    let function = frames.at(target)?.program.functions.at(function)?;
+                    let function = frames
+                        .at(target)?
+                        .program(storage)?
+                        .functions
+                        .at(function)?;
                     if function.initializer {
                         Some(
                             function
@@ -944,7 +959,7 @@ pub(super) fn apply_control(
                 None => None,
             };
             if let Some(module) = initialized {
-                let program = frames.at(target)?.program.clone();
+                let program = frames.at(target)?.program(storage)?.clone();
                 let state = namespaces::state(&program, ctx, storage, module)?;
                 namespaces::initialized(ctx, storage, state)?;
             }
@@ -968,11 +983,11 @@ pub(super) fn apply_control(
                     stack.push(ctx, value)?;
                 }
                 ReturnTo::Output => {
-                    let program = frames.top()?.program.clone();
+                    let program = frames.top()?.program(storage)?.clone();
                     output::resume(&program, ctx, frames, storage, stack, Some(value))?
                 }
                 ReturnTo::Format => {
-                    let program = frames.top()?.program.clone();
+                    let program = frames.top()?.program(storage)?.clone();
                     format::resume(&program, ctx, frames, storage, stack, Some(value))?
                 }
                 ReturnTo::Stack => stack.push(ctx, value)?,

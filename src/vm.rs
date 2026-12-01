@@ -76,7 +76,7 @@ enum FrameCode {
 }
 
 struct Frame {
-    program: Arc<Program>,
+    program: u32,
     host: bool,
     /// Whether the frame's arguments came from the host and are being
     /// checked against the parameter types; the checker proves the
@@ -110,7 +110,8 @@ struct Frame {
     /// [`Storage::parameters`].
     binding: bool,
     parent: Option<u32>,
-    home: Option<u32>,
+    // One-based frame depth leaves zero available for a missing return target.
+    home: Option<std::num::NonZeroU32>,
     block: Option<Block>,
     /// How many arguments a block frame received; they sit on the operand
     /// stack from `base`, below the block's own values.
@@ -118,7 +119,7 @@ struct Frame {
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(size_of::<Frame>() == 136);
+const _: () = assert!(size_of::<Frame>() == 128);
 
 /// A binding that an assignment is filling, which same-name calls in its value skip.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -468,8 +469,14 @@ impl Run {
                         return Err(error);
                     }
                     ctx.checkpoint()?;
-                    let error =
-                        handlers::SavedError::new(program, ctx, &frames.data, function, error)?;
+                    let error = handlers::SavedError::new(
+                        program,
+                        ctx,
+                        &storage.programs.data,
+                        &frames.data,
+                        function,
+                        error,
+                    )?;
                     handlers::error(ctx, frames, storage, stack, error, floor)?;
                 }
             }
@@ -529,8 +536,8 @@ impl Run {
                 }
                 let current = frames.data.len() - 1;
                 let executing = frames.at(current)?;
-                if !Arc::ptr_eq(active, &executing.program) {
-                    *active = executing.program.clone();
+                if active.index != executing.program as usize {
+                    *active = executing.program(storage)?.clone();
                     if storage.releasing {
                         programs::release(ctx, storage)?;
                     }
@@ -3482,7 +3489,7 @@ impl Run {
                 let frame = frames.at(current)?;
                 let target = matches!(
                     frame
-                        .program
+                        .program(storage)?
                         .functions
                         .at(frame.required_function()?)?
                         .code
@@ -3612,8 +3619,11 @@ fn method(
     Ok(())
 }
 
-fn frame_offset(frame: &Frame) -> Option<(&crate::bytecode::Program, u32)> {
-    let program = &frame.program.code.program;
+fn frame_offset<'a>(
+    frame: &Frame,
+    programs: &'a [programs::Entry],
+) -> Option<(&'a crate::bytecode::Program, u32)> {
+    let program = &programs.get(frame.program as usize)?.program.code.program;
     let function = program.functions.get(frame.function()?)?;
     Some((
         program,
@@ -3627,6 +3637,7 @@ fn frame_offset(frame: &Frame) -> Option<(&crate::bytecode::Program, u32)> {
 
 fn diagnostic_site<'a>(
     mut program: &'a crate::bytecode::Program,
+    programs: &'a [programs::Entry],
     mut frames: &'a [Frame],
     mut entry: usize,
 ) -> (&'a crate::bytecode::Program, &'a [Frame], u32) {
@@ -3636,7 +3647,12 @@ fn diagnostic_site<'a>(
         .rev()
         .find_map(|(index, frame)| frame.function().map(|function| (index, frame, function)))
     {
-        let owner = &frame.program.code.program;
+        let Some(owner) = programs
+            .get(frame.program as usize)
+            .map(|entry| &entry.program.code.program)
+        else {
+            break;
+        };
         let op = owner
             .functions
             .get(function)
@@ -3655,18 +3671,23 @@ fn diagnostic_site<'a>(
         program = owner;
         entry = function;
     }
-    let (program, offset) = frames.iter().rev().find_map(frame_offset).unwrap_or((
-        program,
-        program
-            .functions
-            .get(entry)
-            .map_or(0, |function| function.offset),
-    ));
+    let (program, offset) = frames
+        .iter()
+        .rev()
+        .find_map(|frame| frame_offset(frame, programs))
+        .unwrap_or((
+            program,
+            program
+                .functions
+                .get(entry)
+                .map_or(0, |function| function.offset),
+        ));
     (program, frames, offset)
 }
 
 fn trace_entries<'a>(
     program: &'a crate::bytecode::Program,
+    programs: &'a [programs::Entry],
     frames: &'a [Frame],
     offset: u32,
 ) -> impl Iterator<Item = (Option<&'a Arc<str>>, &'a crate::source::Source, u32)> + 'a {
@@ -3674,7 +3695,13 @@ fn trace_entries<'a>(
         .iter()
         .rev()
         .filter(|frame| !frame.binding)
-        .filter_map(|frame| frame.program.functions.get(frame.function()?))
+        .filter_map(|frame| {
+            programs
+                .get(frame.program as usize)?
+                .program
+                .functions
+                .get(frame.function()?)
+        })
         .find(|function| function.name != "<block>" && !function.initializer)
         .filter(|function| function.name != "__main__")
         .map(|function| &function.trace_name);
@@ -3684,7 +3711,7 @@ fn trace_entries<'a>(
             .enumerate()
             .rev()
             .filter_map(move |(index, frame)| {
-                let owner = &frame.program.code.program;
+                let owner = &programs.get(frame.program as usize)?.program.code.program;
                 let function = owner.functions.get(frame.function()?)?;
                 if function.name == "<block>"
                     || function.name == "__main__"
@@ -3697,7 +3724,7 @@ fn trace_entries<'a>(
                     .get(..index)?
                     .iter()
                     .rev()
-                    .find_map(frame_offset)
+                    .find_map(|frame| frame_offset(frame, programs))
                     .unwrap_or((owner, function.offset));
                 Some((Some(&function.trace_name), &caller.source, at))
             }),
@@ -3706,6 +3733,7 @@ fn trace_entries<'a>(
 
 fn diagnose(
     program: &crate::bytecode::Program,
+    programs: &[programs::Entry],
     frames: &[Frame],
     entry: usize,
     mut error: Error,
@@ -3713,8 +3741,8 @@ fn diagnose(
     if error.diagnostic.is_some() {
         return error;
     }
-    let (program, frames, offset) = diagnostic_site(program, frames, entry);
-    let trace = trace_entries(program, frames, offset)
+    let (program, frames, offset) = diagnostic_site(program, programs, frames, entry);
+    let trace = trace_entries(program, programs, frames, offset)
         .map(|(name, source, at)| crate::StackFrame {
             function: name.cloned().unwrap_or_else(|| "<script>".into()),
             filename: source.filename.clone(),
@@ -3739,7 +3767,7 @@ fn normalize_return(
     value: Value,
 ) -> Result<Value> {
     let returning = frames.at(frame)?;
-    let program = &returning.program;
+    let program = returning.program(storage)?.clone();
     if returning.constructor {
         return Ok(returning
             .receiver
@@ -3754,9 +3782,15 @@ fn normalize_return(
         return Ok(value);
     };
     let context = crate::types::Context::Return(&program.functions.at(function)?.trace_name);
-    match normalize_type(program, ctx, frames, storage, frame, (ty, context), value) {
+    match normalize_type(&program, ctx, frames, storage, frame, (ty, context), value) {
         Ok(value) => Ok(value),
-        Err(error) => Err(diagnose(program, frames.span(0, frame)?, function, error)),
+        Err(error) => Err(diagnose(
+            &program,
+            &storage.programs.data,
+            frames.span(0, frame)?,
+            function,
+            error,
+        )),
     }
 }
 
@@ -3775,7 +3809,7 @@ fn runtime_bound(
         let frame = frames.at(index)?;
         if let Some(function) = frame.function() {
             for (slot, candidate) in frame
-                .program
+                .program(storage)?
                 .functions
                 .at(function)?
                 .local_names
@@ -3993,7 +4027,10 @@ fn resolve_type(
         while let Some(index) = scope {
             ctx.charge(1)?;
             let frame = frames.at(index)?;
-            let function = frame.program.functions.at(frame.required_function()?)?;
+            let function = frame
+                .program(storage)?
+                .functions
+                .at(frame.required_function()?)?;
             let mut found = None;
             for (slot, candidate) in function.local_names.iter().enumerate() {
                 ctx.charge(1)?;
@@ -4384,7 +4421,7 @@ fn undefined(
         let frame = frames.data.get(index)?;
         let block = frame
             .function()
-            .and_then(|function| frame.program.functions.get(function))
+            .and_then(|function| frame.program(storage).ok()?.functions.get(function))
             .is_some_and(|function| function.name == "<block>");
         block.then_some(frame.parent()).flatten()
     });
@@ -4392,7 +4429,13 @@ fn undefined(
         let frame = frames.data.get(index);
         let local_base = frame.map_or(0, Frame::local_base);
         frame
-            .and_then(|frame| frame.program.functions.get(frame.function()?))
+            .and_then(|frame| {
+                frame
+                    .program(storage)
+                    .ok()?
+                    .functions
+                    .get(frame.function()?)
+            })
             .map_or(&[][..], |function| function.local_names.as_slice())
             .iter()
             .enumerate()
@@ -4616,18 +4659,26 @@ fn enter(
         return Err(call_arity_error(fun, args.len()));
     }
     let local_base = open_locals(ctx, program, storage, Some(function))?;
-    let pinned = programs::pin(ctx, storage, program.index)?;
+    if program.index != 0 {
+        programs::root(ctx, storage, program.index)?;
+    }
     for (param, arg) in fun.params.iter().zip(args) {
         ctx.charge(1)?;
         *storage.locals.at_mut(local_base + param.slot)? = Some(arg.clone());
     }
     // Built within the push, which spares the frame an intermediate copy.
-    frames.push(
+    push_frame(
         ctx,
+        frames,
+        storage,
         Frame {
-            home: (function != 0 && !fun.initializer).then_some(narrow(frames.data.len())?),
+            home: if function != 0 && !fun.initializer {
+                std::num::NonZeroU32::new(narrow(frames.data.len() + 1)?)
+            } else {
+                None
+            },
             ip: start,
-            ..Frame::new(pinned, storage, Some(function), base, local_base)?
+            ..Frame::new(program.index, storage, Some(function), base, local_base)?
         },
     )
 }
@@ -4861,7 +4912,11 @@ fn bind(
     let block = arguments.block;
     let binding = Binding::new(ctx, &fun.params, arguments)?;
     let mut frame = new_frame(ctx, program, storage, Some(function), base)?;
-    frame.home = (function != 0 && !fun.initializer).then_some(narrow(frames.data.len())?);
+    frame.home = if function != 0 && !fun.initializer {
+        std::num::NonZeroU32::new(narrow(frames.data.len() + 1)?)
+    } else {
+        None
+    };
     frame.checked = checked;
     frame.block = block;
     frame.receiver = call.receiver;
@@ -4878,7 +4933,7 @@ fn bind(
             *storage.locals.at_mut(frame.local_base() + param.slot)? = binding.value(ctx, i)?;
         }
     }
-    frames.push(ctx, frame)
+    push_frame(ctx, frames, storage, frame)
 }
 
 fn enter_iteration(
@@ -4904,7 +4959,7 @@ fn enter_iteration(
         } else {
             storage.iterations.push(ctx, iteration)?;
         }
-        frames.push(ctx, frame)
+        push_frame(ctx, frames, storage, frame)
     })();
     // Recursion guards can be rescued before the new frame exists to unwind.
     if pooled && result.is_err() {
@@ -4923,8 +4978,16 @@ fn new_frame(
     base: usize,
 ) -> Result<Frame> {
     let local_base = open_locals(ctx, program, storage, function)?;
-    let pinned = programs::pin(ctx, storage, program.index)?;
-    Ok(Frame::new(pinned, storage, function, base, local_base)?)
+    if program.index != 0 {
+        programs::root(ctx, storage, program.index)?;
+    }
+    Ok(Frame::new(
+        program.index,
+        storage,
+        function,
+        base,
+        local_base,
+    )?)
 }
 
 /// Adds a function's unbound locals to storage, returning where they start.
@@ -4953,6 +5016,10 @@ fn open_locals(
 impl Frame {
     // The frame keeps its indexes in 32 bits to stay small; these widen them.
 
+    fn program<'a>(&self, storage: &'a Storage) -> Access<&'a Arc<Program>> {
+        Ok(&storage.programs.at(self.program as usize)?.program)
+    }
+
     fn function(&self) -> Option<usize> {
         match self.function {
             FrameCode::Function(index) => Some(index as usize),
@@ -4972,7 +5039,7 @@ impl Frame {
     }
 
     fn home(&self) -> Option<usize> {
-        self.home.map(|index| index as usize)
+        self.home.map(|depth| (depth.get() - 1) as usize)
     }
 
     fn base(&self) -> usize {
@@ -5019,14 +5086,14 @@ impl Frame {
     // Checked narrowing otherwise tips this constructor out of inlining.
     #[inline(always)]
     fn new(
-        program: Arc<Program>,
+        program: usize,
         storage: &Storage,
         function: Option<usize>,
         base: usize,
         local_base: usize,
     ) -> crate::checked::Access<Self> {
         Ok(Self {
-            program,
+            program: narrow(program)?,
             host: false,
             checked: false,
             plain_yields: false,
@@ -5117,7 +5184,7 @@ fn resolve_slot(
     let resolving = frames.at(frame)?;
     let own = resolving.local_base() + slot;
     let function = resolving
-        .program
+        .program(storage)?
         .functions
         .at(resolving.required_function()?)?;
     if function.initializer && storage.locals.at(own)?.is_none() {
@@ -5144,7 +5211,7 @@ fn resolve_slot(
         }
         let resolving = frames.at(frame)?;
         let Some(capture) = resolving
-            .program
+            .program(storage)?
             .functions
             .at(resolving.required_function()?)?
             .captures
@@ -5182,7 +5249,7 @@ fn enter_block(
     let base = stack.data.len() - count;
     let parent = frames.at(block.parent())?;
     let (receiver, home, outer) = (parent.receiver.clone(), parent.home, parent.block);
-    let program = parent.program.clone();
+    let program = parent.program(storage)?.clone();
     let mut frame = new_frame(ctx, &program, storage, Some(block.function()), base)?;
     frame.receiver = receiver;
     frame.parent = Some(narrow(block.parent())?);
@@ -5196,7 +5263,7 @@ fn enter_block(
     {
         ctx.work_bytes(std::mem::size_of_val(chunk))?;
     }
-    frames.push(ctx, frame)
+    push_frame(ctx, frames, storage, frame)
 }
 
 /// Drops an unused loop-tail array alias before the next append to that array.
@@ -5273,6 +5340,26 @@ fn block_arg<'a>(
     Ok(args.get(index))
 }
 
+/// Keeps a loaded program rooted while any frame can return to it.
+fn push_frame(
+    ctx: &mut CallContext,
+    frames: &mut Buffer<Frame>,
+    storage: &mut Storage,
+    frame: Frame,
+) -> Result<()> {
+    if frames.data.capacity() == 0 {
+        frames.ensure(ctx, 4)?;
+    }
+    let index = frame.program;
+    if index == 0 {
+        return frames.push(ctx, frame);
+    }
+    let entry = storage.programs.at_mut(index as usize)?;
+    frames.push(ctx, frame)?;
+    entry.frames += 1;
+    Ok(())
+}
+
 fn unwind(
     frames: &mut Buffer<Frame>,
     storage: &mut Storage,
@@ -5287,7 +5374,11 @@ fn unwind(
         if let ReturnTo::Require(index) = frame.return_to {
             requires::abandon(storage, index)?;
         }
-        programs::defer_release(storage, frame.program.index)?;
+        if frame.program != 0 {
+            let index = frame.program as usize;
+            storage.programs.at_mut(index)?.frames -= 1;
+            programs::defer_release(storage, index)?;
+        }
     }
     let parameters = storage.parameters.data.len() - binding;
     storage.parameters.data.truncate(parameters);

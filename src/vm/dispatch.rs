@@ -28,7 +28,7 @@ pub(super) fn member(
     {
         let arity = frames
             .at(block.parent())?
-            .program
+            .program(storage)?
             .functions
             .at(block.function())?
             .block_arity;
@@ -253,7 +253,7 @@ fn invoke(
         Some(block) => Some(
             frames
                 .at(block.parent())?
-                .program
+                .program(storage)?
                 .functions
                 .at(block.function())?
                 .block_arity,

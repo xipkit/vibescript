@@ -1046,7 +1046,10 @@ fn captured(
         if storage.locals.at(slot)?.is_some() {
             return Ok((slot, hops));
         }
-        let function = current.program.functions.at(current.required_function()?)?;
+        let function = current
+            .program(storage)?
+            .functions
+            .at(current.required_function()?)?;
         match function.captures.get(capture.slot).copied().flatten() {
             Some(next) => capture = next,
             None => return Ok((own, hops)),

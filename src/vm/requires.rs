@@ -100,7 +100,7 @@ pub(super) fn local(
 ) -> Result<bool> {
     // Without root bindings or host globals no name can shadow a local.
     if (storage.bindings.is_none() && ctx.options.globals.is_empty())
-        || frames.at(current)?.program.file
+        || frames.at(current)?.program(storage)?.file
         || storage.locals.at(absolute)?.is_some()
     {
         return Ok(false);
@@ -115,7 +115,10 @@ fn unbound_local(
     storage: &Storage,
     relative: usize,
 ) -> Result<bool> {
-    let function = frame.program.functions.at(frame.required_function()?)?;
+    let function = frame
+        .program(storage)?
+        .functions
+        .at(frame.required_function()?)?;
     for param in &function.params {
         ctx.charge(1)?;
         if param.slot == relative {
@@ -238,7 +241,8 @@ fn check_alias(
         ));
     }
     if let Some(frame) = frames.data.last() {
-        let function = frame.program.functions.at(frame.required_function()?)?;
+        let program = frame.program(storage)?.clone();
+        let function = program.functions.at(frame.required_function()?)?;
         if let Some(slot) = function.local_names.iter().position(|n| n == name) {
             let slot = resolve_slot(ctx, frames, storage, frames.data.len() - 1, slot, false)?;
             if let Some(value) = storage.locals.at(slot)? {
@@ -250,7 +254,7 @@ fn check_alias(
                 }
             }
         }
-        if let Some(value) = file_bindings::get(&frame.program, ctx, name)? {
+        if let Some(value) = file_bindings::get(&program, ctx, name)? {
             if !same(ctx, &value)? {
                 return Err(Error::new(
                     ErrorKind::Argument,
@@ -258,8 +262,7 @@ fn check_alias(
                 ));
             }
         }
-        if let Some(value) =
-            namespaces::constant(&frame.program, ctx, storage, function.namespace, name)?
+        if let Some(value) = namespaces::constant(&program, ctx, storage, function.namespace, name)?
         {
             if !same(ctx, &value)? {
                 return Err(Error::new(

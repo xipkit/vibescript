@@ -152,7 +152,7 @@ impl Run {
             &args.keywords.buffer.data,
             args.block.is_some(),
         )?;
-        let program = self.frames.at(current)?.program.clone();
+        let program = self.frames.at(current)?.program(&self.storage)?.clone();
         self.host_arguments(ctx, &program, &method, &mut args)?;
         Ok(HostRequest {
             current,
@@ -255,6 +255,7 @@ impl Run {
                 let error = handlers::SavedError::new(
                     &self.root,
                     ctx,
+                    &self.storage.programs.data,
                     &self.frames.data,
                     self.entry,
                     error,
@@ -262,7 +263,13 @@ impl Run {
                 Err(error.into_error(ctx)?)
             }
             Err(error) => {
-                let error = diagnose(&self.root, &self.frames.data, self.entry, error);
+                let error = diagnose(
+                    &self.root,
+                    &self.storage.programs.data,
+                    &self.frames.data,
+                    self.entry,
+                    error,
+                );
                 ctx.remember_exhaustion(&error);
                 Err(error)
             }

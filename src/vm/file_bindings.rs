@@ -92,7 +92,7 @@ pub(super) fn local(
             ctx.charge(1)?;
             let parent_frame = frames.at(index)?;
             let parent_function = parent_frame
-                .program
+                .program(storage)?
                 .functions
                 .at(parent_frame.required_function()?)?;
             if parent_function.initializer {
@@ -295,7 +295,7 @@ pub(super) fn read_root(
         RootBinding::Value(value) => {
             let value = match value.0 {
                 Kind::Host(method) => {
-                    let owner = frames.top()?.program.clone();
+                    let owner = frames.top()?.program(storage)?.clone();
                     let value = capabilities::call(ctx, storage, &method, &[], &[], None, true)?;
                     return value.finish(&owner, ctx, frames, storage, stack, ReturnTo::Stack);
                 }

@@ -60,6 +60,7 @@ pub(crate) struct Program {
 
 pub(super) struct Entry {
     pub program: Arc<Program>,
+    pub frames: u32,
     failed: bool,
     release: bool,
     /// Where the program's shared literals start in [`Storage::shared`],
@@ -118,7 +119,8 @@ pub(super) fn load(
     let mut vacant = None;
     for entry in storage.programs.data.iter().skip(1) {
         ctx.charge(1)?;
-        if Arc::strong_count(&entry.program) == 1
+        if entry.frames == 0
+            && Arc::strong_count(&entry.program) == 1
             && entry
                 .program
                 .environment
@@ -198,6 +200,7 @@ pub(super) fn load(
     storage.releasing |= release;
     let entry = Entry {
         program: program.clone(),
+        frames: 0,
         failed: false,
         release,
         shared: None,
@@ -215,6 +218,11 @@ pub(super) fn pin(
     storage: &mut Storage,
     index: usize,
 ) -> Result<Arc<Program>> {
+    root(ctx, storage, index)?;
+    Ok(storage.programs.at(index)?.program.clone())
+}
+
+pub(super) fn root(ctx: &mut CallContext, storage: &mut Storage, index: usize) -> Result<()> {
     let entry = storage.programs.at_mut(index)?;
     if let Some(environment) = &entry.program.environment {
         if !environment.rooted() {
@@ -237,7 +245,7 @@ pub(super) fn pin(
             storage.releasing = true;
         }
     }
-    Ok(entry.program.clone())
+    Ok(())
 }
 
 pub(super) fn defer_release(storage: &mut Storage, index: usize) -> Access<()> {
@@ -254,6 +262,10 @@ pub(super) fn release(ctx: &mut CallContext, storage: &mut Storage) -> Result<()
     for entry in &mut storage.programs.data {
         ctx.charge(1)?;
         if !entry.release {
+            continue;
+        }
+        if entry.frames != 0 {
+            storage.releasing = true;
             continue;
         }
         let Some(program) = Arc::get_mut(&mut entry.program) else {
@@ -586,11 +598,9 @@ pub(super) fn advance(
         let program = storage.programs.at(activation.program)?.program.clone();
         if let Some((frame, state)) = activation.waiting {
             if !storage.namespaces.at(state)?.initialized {
-                if frames
-                    .data
-                    .get(frame)
-                    .is_some_and(|frame| frame.activation && frame.program.index == program.index)
-                {
+                if frames.data.get(frame).is_some_and(|frame| {
+                    frame.activation && frame.program as usize == program.index
+                }) {
                     return Ok(());
                 }
                 storage.programs.at_mut(program.index)?.failed = true;
@@ -662,7 +672,7 @@ mod compilation_tests {
             let error = Error::syntax(&work, 0, &message).in_required_file();
             let mut error = crate::source::parse_error("$", None, error, &work);
             for _ in 0..3 {
-                let saved = SavedError::new(&program, ctx, &[], 0, error).unwrap();
+                let saved = SavedError::new(&program, ctx, &[], &[], 0, error).unwrap();
                 assert_eq!(saved.error.message, message);
                 assert_eq!(saved.error.class(), Some(ErrorClass::Runtime));
                 assert_eq!(

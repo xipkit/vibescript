@@ -33,7 +33,7 @@ impl Call {
                 frame.block = args.block;
                 frame.return_to = return_to;
                 storage.arguments.push(ctx, args)?;
-                frames.push(ctx, frame)
+                push_frame(ctx, frames, storage, frame)
             }
         }
     }

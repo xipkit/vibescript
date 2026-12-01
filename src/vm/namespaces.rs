@@ -693,7 +693,7 @@ pub(super) fn ambient_slot(
 ) -> Result<Option<usize>> {
     let frame = frames.at(current)?;
     let in_namespace = match frame.function() {
-        Some(f) => frame.program.functions.at(f)?.namespace.is_some(),
+        Some(f) => frame.program(storage)?.functions.at(f)?.namespace.is_some(),
         None => false,
     };
     if !in_namespace {
@@ -703,7 +703,7 @@ pub(super) fn ambient_slot(
         ctx.charge(1)?;
         let frame = frames.at(current)?;
         let initializer = match frame.function() {
-            Some(f) => frame.program.functions.at(f)?.initializer,
+            Some(f) => frame.program(storage)?.functions.at(f)?.initializer,
             None => false,
         };
         if initializer {
@@ -711,14 +711,14 @@ pub(super) fn ambient_slot(
                 return Ok(None);
             };
             let parent = frames.at(parent)?;
-            if parent.program.index != frame.program.index {
+            if parent.program != frame.program {
                 return Ok(None);
             }
             let Some(function) = parent.function() else {
                 return Ok(None);
             };
             for (slot, candidate) in parent
-                .program
+                .program(storage)?
                 .functions
                 .at(function)?
                 .local_names

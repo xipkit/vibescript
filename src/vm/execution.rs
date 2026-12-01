@@ -109,7 +109,7 @@ impl Execution {
                 args,
                 keywords,
             )
-            .map_err(|error| diagnose(&self.code.program, &[], function, error))?,
+            .map_err(|error| diagnose(&self.code.program, &[], &[], function, error))?,
         );
         Ok(())
     }
@@ -245,7 +245,11 @@ impl Execution {
             .run
             .as_ref()
             .map_or(&[][..], |run| run.frames.data.as_slice());
-        diagnose(&self.code.program, frames, self.function, error)
+        let programs = self
+            .run
+            .as_ref()
+            .map_or(&[][..], |run| run.storage.programs.data.as_slice());
+        diagnose(&self.code.program, programs, frames, self.function, error)
     }
 
     fn release_execution(&mut self) {
@@ -272,7 +276,10 @@ pub(super) fn capture_root_locals(
     frame: &Frame,
     storage: &mut Storage,
 ) -> Result<()> {
-    let function = frame.program.functions.at(frame.required_function()?)?;
+    let function = frame
+        .program(storage)?
+        .functions
+        .at(frame.required_function()?)?;
     let mut captured = Buffer::empty();
     for (slot, name) in function.local_names.iter().enumerate() {
         ctx.charge(1)?;
