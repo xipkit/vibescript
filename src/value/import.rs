@@ -182,7 +182,11 @@ impl CallContext {
                     .count();
                 if run > 0 {
                     self.charge_each(run as u64)?;
-                    out.data.extend_from_slice(rest.span(0, run)?);
+                    out.data
+                        .extend(rest.span(0, run)?.iter().map(|value| match value.0 {
+                            Kind::Int(n) => Value::int(n),
+                            _ => value.clone(),
+                        }));
                     continue;
                 }
             }
