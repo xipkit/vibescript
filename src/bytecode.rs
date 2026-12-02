@@ -2570,7 +2570,8 @@ impl<'a, 'x> Compiling<'a, 'x> {
                     if let Node::Binary("+", left, right) = &rhs.node {
                         let chain = self.c().chained_add_store(name, rhs, left)?;
                         if let Some((leaf, steps)) = chain {
-                            let slots = self.begin_assignment_rhs(binding_target, &[left, right])?;
+                            let slots =
+                                self.begin_assignment_rhs(binding_target, &[left, right])?;
                             self.expr(leaf).await?;
                             for (add_expr, left_expr, right_expr) in steps {
                                 self.expr(right_expr).await?;

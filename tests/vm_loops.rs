@@ -173,10 +173,15 @@ fn string_in_place_append_preserves_values_aliases_and_exact_retained_bytes() {
 
     // Returned string grown via += shrinks back to exact retained capacity.
     let script = Engine::new()
-        .compile("def run -> string\ns = \"\"\ni = 0\nwhile i < 64\ns += \"abc\"\ni += 1\nend\ns\nend")
+        .compile(
+            "def run -> string\ns = \"\"\ni = 0\nwhile i < 64\ns += \"abc\"\ni += 1\nend\ns\nend",
+        )
         .unwrap();
     let outcome = script.call("run", &[], CallOptions::default()).unwrap();
-    assert_eq!(outcome.value.as_bytes().unwrap(), "abc".repeat(64).as_bytes());
+    assert_eq!(
+        outcome.value.as_bytes().unwrap(),
+        "abc".repeat(64).as_bytes()
+    );
     assert_eq!(outcome.stats.retained_memory_bytes, 192 + header);
 
     // Grown strings returned inside an array, hash, and instance also shrink.

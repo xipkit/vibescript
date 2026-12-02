@@ -94,9 +94,7 @@ fn chain_tail_isolated(
                     pending.push(work, value)?;
                 }
             }
-            Node::Unary(_, inner)
-            | Node::Member(inner, _)
-            | Node::SafeMember(inner, _) => {
+            Node::Unary(_, inner) | Node::Member(inner, _) | Node::SafeMember(inner, _) => {
                 pending.push(work, inner)?;
             }
             Node::Binary(_, a, b) => {

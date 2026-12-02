@@ -216,9 +216,7 @@ impl TextStack {
             let value = Value::from_bytes(ctx, text)?;
             if symbol {
                 let Kind::Bytes(bytes) = value.0 else {
-                    return Err(crate::checked::internal(
-                        "symbol conversion requires bytes",
-                    ));
+                    return Err(crate::checked::internal("symbol conversion requires bytes"));
                 };
                 Ok(Value(Kind::Symbol(bytes)))
             } else {
@@ -229,9 +227,7 @@ impl TextStack {
             let value = Value::from_bytes(ctx, text)?;
             if symbol {
                 let Kind::Bytes(bytes) = value.0 else {
-                    return Err(crate::checked::internal(
-                        "symbol conversion requires bytes",
-                    ));
+                    return Err(crate::checked::internal("symbol conversion requires bytes"));
                 };
                 Ok(Value(Kind::Symbol(bytes)))
             } else {

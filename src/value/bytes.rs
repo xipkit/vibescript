@@ -329,7 +329,12 @@ impl Bytes {
                 }
             }
             let mut storage = ctx.reserve(target)?;
-            if owned.data.original.try_reserve_exact(target - old_len).is_err() {
+            if owned
+                .data
+                .original
+                .try_reserve_exact(target - old_len)
+                .is_err()
+            {
                 return ctx.fail(ErrorKind::Memory, "allocation failed");
             }
             let actual_cap = owned.data.original.capacity();
@@ -695,9 +700,7 @@ mod tests {
 
         // One byte below exact growth must fail with Memory and preserve accounting.
         ctx.options.limits.memory_bytes = Some(36 + Bytes::header_bytes() + 39);
-        let err = bytes
-            .try_append_in_place(&mut ctx, b"cccc")
-            .unwrap_err();
+        let err = bytes.try_append_in_place(&mut ctx, b"cccc").unwrap_err();
         assert_eq!(err.kind, ErrorKind::Memory);
         assert_eq!(ctx.stats().retained_memory_bytes, 0);
     }

@@ -450,7 +450,17 @@ mod tests {
 
     #[test]
     fn fast_i64_formatting_matches_decimal_display_including_bounds() {
-        for n in [i64::MIN, i64::MIN + 1, -1000, -1, 0, 1, 42, 999_999, i64::MAX] {
+        for n in [
+            i64::MIN,
+            i64::MIN + 1,
+            -1000,
+            -1,
+            0,
+            1,
+            42,
+            999_999,
+            i64::MAX,
+        ] {
             let mut digits = [0u8; 20];
             assert_eq!(format_i64(n, &mut digits), n.to_string().as_bytes());
         }
