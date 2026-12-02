@@ -384,8 +384,11 @@ impl Value {
     }
     /// Returns the raw bytes of a string or symbol, including invalid UTF-8.
     pub fn as_bytes(&self) -> Option<&[u8]> {
+        self.byte_storage().map(Bytes::data)
+    }
+    fn byte_storage(&self) -> Option<&Bytes> {
         match &self.0 {
-            Kind::Bytes(h) | Kind::Symbol(h) => Some(h.data()),
+            Kind::Bytes(h) | Kind::Symbol(h) => Some(h),
             _ => None,
         }
     }
@@ -675,29 +678,32 @@ impl Value {
             _ => 0,
         }
     }
-    pub(crate) fn require_bytes(&self) -> Result<&[u8]> {
-        self.as_bytes()
+    pub(crate) fn require_byte_storage(&self) -> Result<&Bytes> {
+        self.byte_storage()
             .ok_or_else(|| Error::new(ErrorKind::Type, "expected string or symbol"))
+    }
+    pub(crate) fn require_bytes(&self) -> Result<&[u8]> {
+        self.require_byte_storage().map(Bytes::data)
     }
     /// Returns the entry name a hash key addresses. A key is a string; every
     /// other kind is rejected, naming what a key must be.
     pub(crate) fn hash_key(&self) -> Result<&[u8]> {
-        match &self.0 {
-            Kind::Bytes(bytes) => Ok(bytes.data()),
-            _ => Err(Error::new(
-                ErrorKind::Type,
-                UnsupportedKey(self).to_string(),
-            )),
-        }
+        self.hash_key_storage(None::<&str>).map(Bytes::data)
     }
     /// Like [`Self::hash_key`], naming the member input that supplied the key, as
     /// in `hash.fetch key is an`. The site is rendered only on failure.
     pub(crate) fn hash_key_for(&self, site: impl fmt::Display) -> Result<&[u8]> {
+        self.hash_key_storage(Some(site)).map(Bytes::data)
+    }
+    pub(crate) fn hash_key_storage(&self, site: Option<impl fmt::Display>) -> Result<&Bytes> {
         match &self.0 {
-            Kind::Bytes(bytes) => Ok(bytes.data()),
+            Kind::Bytes(bytes) => Ok(bytes),
             _ => Err(Error::new(
                 ErrorKind::Type,
-                format!("{site} unsupported hash key: {}", UnsupportedKey(self)),
+                match site {
+                    Some(site) => format!("{site} unsupported hash key: {}", UnsupportedKey(self)),
+                    None => UnsupportedKey(self).to_string(),
+                },
             )),
         }
     }

@@ -124,6 +124,35 @@ impl Bytes {
         }
     }
 
+    /// Short values have zero-filled tails, so equal-length keys can compare
+    /// their complete slots without scanning dynamically sized slices.
+    #[inline]
+    pub(crate) fn equal(&self, ctx: &mut CallContext, other: &Self) -> Result<bool> {
+        match (&self.0, &other.0) {
+            (
+                Repr::Short { len: a, data: left },
+                Repr::Short {
+                    len: b,
+                    data: right,
+                },
+            ) => {
+                if a != b {
+                    return Ok(false);
+                }
+                if *a != 0 {
+                    ctx.work_bytes(usize::from(*a))?;
+                }
+                Ok(left == right)
+            }
+            (Repr::Full(left), Repr::Full(right)) => {
+                ctx.work_bytes(Self::INLINE_CAPACITY)?;
+                Ok(left == right)
+            }
+            _ if self.is_inline() || other.is_inline() => Ok(false),
+            _ => crate::bytes::bytes_equal(ctx, self.data(), other.data()),
+        }
+    }
+
     pub(crate) fn strong_count(&self) -> Option<usize> {
         match &self.0 {
             Repr::Owned(bytes) => Some(bytes.strong_count()),
@@ -171,6 +200,7 @@ impl Bytes {
         mut storage: Option<Charge>,
         header: Option<Charge>,
     ) -> Self {
+        debug_assert!(data.len() > Self::INLINE_CAPACITY);
         Charge::merge(&mut storage, header);
         Self(Repr::Owned(PackedArc::new(Owned {
             data: Data::new(data),
@@ -183,6 +213,7 @@ impl Bytes {
         mut storage: Option<Charge>,
         header: Option<Charge>,
     ) -> Self {
+        debug_assert!(data.len() > Self::INLINE_CAPACITY);
         Charge::merge(&mut storage, header);
         Self(Repr::Shared(PackedArc::new(Shared {
             data: Arc::new(data),
@@ -333,6 +364,31 @@ impl Drop for Data {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_comparisons_preserve_byte_equality_and_work_charges() {
+        let mut ctx = CallContext::new(Default::default());
+        let mut check = |left: &[u8], right: &[u8]| {
+            let before = ctx.stats().steps;
+            let equal = Bytes::from_slice(left)
+                .equal(&mut ctx, &Bytes::from_slice(right))
+                .unwrap();
+            assert_eq!(equal, left == right);
+            let charged = u64::from(!left.is_empty() && left.len() == right.len());
+            assert_eq!(ctx.stats().steps - before, charged);
+        };
+        for len in 0..=Bytes::INLINE_CAPACITY + 1 {
+            let bytes = vec![0; len];
+            for other in 0..=Bytes::INLINE_CAPACITY + 1 {
+                check(&bytes, &vec![0; other]);
+            }
+            for position in 0..len {
+                let mut changed = bytes.clone();
+                changed[position] = 0xff;
+                check(&bytes, &changed);
+            }
+        }
+    }
 
     #[test]
     fn both_handle_layouts_preserve_identity_and_reference_counts() {

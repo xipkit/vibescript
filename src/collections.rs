@@ -106,15 +106,10 @@ pub(crate) fn lookup(
                 .and_then(|n| h.buffer.data.get(n))
                 .cloned())
         }
-        Kind::Hash(h) => {
-            let key = match site {
-                Some(site) => key.hash_key_for(site)?,
-                None => key.hash_key()?,
-            };
-            h.find(ctx, key)?
-                .map(|i| Ok(h.buffer.at(i)?.1.clone()))
-                .transpose()
-        }
+        Kind::Hash(h) => h
+            .find_bytes(ctx, key.hash_key_storage(site)?)?
+            .map(|i| Ok(h.buffer.at(i)?.1.clone()))
+            .transpose(),
         _ => Err(wrong_type()),
     }
 }
