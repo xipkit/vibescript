@@ -108,4 +108,6 @@ The [typed-VM rebase report](json-simd-rebase.md) compares the integrated JSON i
 
 The [mixed-text case-mapping report](case-mapping/README.md) measures Unicode
 casing and ASCII controls on SIMD and portable builds while preserving step and
-memory accounting.
+memory accounting. The [x86_64 downcase placement report](downcase-placement/README.md)
+separates code placement from code changes with relinked layouts on Linux, and
+stops ASCII case mapping from rescanning its input.

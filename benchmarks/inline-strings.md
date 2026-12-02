@@ -104,6 +104,10 @@ positions in each build, 16 bytes apart, kept every other text symbol fixed.
 Across four paired repeats per position, the median change was −1.49%
 (range −8.62% to +2.51%, slower at four positions). The stock-binary loss
 therefore depends on placement. [Loop disassembly and paired placement samples](results/inline-strings/x86_64-downcase.json.gz).
+[VIBE-229](downcase-placement/README.md) moved all code together and
+shuffled function order: most of the loss is placement and about 2% remains
+across random function orders. Case mapping no longer rescans ASCII text,
+which makes the case faster than the baseline at every layout measured.
 
 Routing heap-key probes back to the slice comparison moved the 19-byte-key
 control from +7.53% to +6.07%, but worsened the short-key control from +2.28%
