@@ -34,11 +34,12 @@ impl<T> PackedArc<T> {
         Self(Arc::into_raw(arc))
     }
 
-    fn into_arc(self) -> Arc<T> {
-        let this = std::mem::ManuallyDrop::new(self);
-        // SAFETY: `this` owned one strong reference created by `Arc::into_raw`,
-        // and `ManuallyDrop` prevents `Drop` from releasing it a second time.
-        unsafe { Arc::from_raw(this.0) }
+    fn into_arc(mut self) -> Arc<T> {
+        let raw = self.0;
+        self.0 = std::ptr::null();
+        // SAFETY: `self` owned one strong reference created by `Arc::into_raw`,
+        // and nulling `self.0` tells `Drop` that ownership was transferred out.
+        unsafe { Arc::from_raw(raw) }
     }
 
     fn strong_count(&self) -> usize {
@@ -71,8 +72,10 @@ impl<T> Clone for PackedArc<T> {
 
 impl<T> Drop for PackedArc<T> {
     fn drop(&mut self) {
-        // SAFETY: consume the single strong reference this slot owns.
-        drop(unsafe { Arc::from_raw(self.0) });
+        if !self.0.is_null() {
+            // SAFETY: consume the single strong reference this slot owns.
+            drop(unsafe { Arc::from_raw(self.0) });
+        }
     }
 }
 
