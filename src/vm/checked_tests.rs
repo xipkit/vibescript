@@ -449,6 +449,7 @@ fn an_open_range_in_an_active_loop_is_an_internal_error() {
                     next: 0,
                     end: 0,
                     expression: true,
+                    unused: false,
                     source: Value(Kind::Range(Range::untracked(start, end, false))),
                     position: 0,
                     length: 3,

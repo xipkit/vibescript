@@ -1,5 +1,11 @@
 use super::*;
 
+pub(super) struct AddStep<'x> {
+    pub(super) add: &'x Expr,
+    pub(super) left: &'x Expr,
+    pub(super) right: &'x Expr,
+}
+
 impl Compiler<'_> {
     fn number_pair(&self, a: &Expr, b: &Expr) -> bool {
         self.facts
@@ -36,7 +42,7 @@ impl Compiler<'_> {
         name: &Name,
         rhs: &'x Expr,
         left: &'x Expr,
-    ) -> Result<Option<(&'x Expr, Buffer<(&'x Expr, &'x Expr, &'x Expr)>)>> {
+    ) -> Result<Option<(&'x Expr, Buffer<AddStep<'x>>)>> {
         if !matches!(left.node, Node::Binary("+", ..))
             || self.handler_depth != 0
             || self.facts.number(rhs).is_some()
@@ -47,7 +53,14 @@ impl Compiler<'_> {
         let mut steps = Buffer::new();
         let mut current = rhs;
         while let Node::Binary("+", l, r) = &current.node {
-            steps.push(self.work, (current, l.as_ref(), r.as_ref()))?;
+            steps.push(
+                self.work,
+                AddStep {
+                    add: current,
+                    left: l.as_ref(),
+                    right: r.as_ref(),
+                },
+            )?;
             current = l;
         }
         let Node::Var(var) = &current.node else {
@@ -57,8 +70,8 @@ impl Compiler<'_> {
             return Ok(None);
         }
         steps.reverse();
-        for &(_, _, tail) in steps.iter().skip(1) {
-            if !chain_tail_isolated(self.work, tail, name)? {
+        for step in steps.iter().skip(1) {
+            if !chain_tail_isolated(self.work, step.right, name)? {
                 return Ok(None);
             }
         }

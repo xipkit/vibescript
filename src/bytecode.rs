@@ -2573,11 +2573,11 @@ impl<'a, 'x> Compiling<'a, 'x> {
                             let slots =
                                 self.begin_assignment_rhs(binding_target, &[left, right])?;
                             self.expr(leaf).await?;
-                            for (add_expr, left_expr, right_expr) in steps {
-                                self.expr(right_expr).await?;
+                            for step in steps {
+                                self.expr(step.right).await?;
                                 let mut c = self.c();
-                                let instruction = c.number_store(slot, left_expr, right_expr)?;
-                                *c.locations.at_mut(instruction)? = add_expr.offset;
+                                let instruction = c.number_store(slot, step.left, step.right)?;
+                                *c.locations.at_mut(instruction)? = step.add.offset;
                             }
                             if slots != 0 {
                                 self.c().emit(Op::BypassEnd(narrow(slots)?));
