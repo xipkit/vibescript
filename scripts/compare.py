@@ -3,9 +3,11 @@
 
 Validation checks every build against the golden corpora and the fixture
 expectations. --baseline adds preserved builds of an earlier revision to
-validation and timing, for before-and-after comparisons. --cases times only the
-suite's cases whose names match, and the summary records the run as partial.
-Timing summaries flag medians and rounds that may have been disturbed by load.
+validation and timing, for before-and-after comparisons, and validation reports
+each fixture whose accounting differs from the baseline build of its flavor.
+--cases times only the suite's cases whose names match, and the summary records
+the run as partial. Timing summaries flag medians and rounds that may have been
+disturbed by load.
 """
 import argparse
 import hashlib
@@ -30,6 +32,13 @@ CARGO=ROOT/"scripts/cargo"
 VARIANTS=["rust-portable","rust-simd"]
 # The golden corpora each Rust build is validated against.
 GOLDEN_CORPORA="conformance,language,rejections,compatibility"
+# The counters a validation record charges for its call: logical steps and tracked memory.
+ACCOUNTING=["steps","tracked_peak_bytes","tracked_retained_bytes"]
+# Each flavor's preserved baseline build and the current build it is paired with; a baseline
+# directory names its builds as the current ones are named.
+BASELINE_PAIRS={flavor:(f"rust-before-{flavor}",f"rust-{flavor}") for flavor in ["portable","simd"]}
+# Like golden.py's counter drift, an accounting report prints only its first few fixtures.
+SHOWN_CHANGES=10
 # The case generators that --suite chooses between.
 SUITES={"core":benchmark_cases,"site":site_benchmark_cases,"json":json_benchmark_cases,"text":text_benchmark_cases,"parse":parse_benchmark_cases}
 
@@ -79,7 +88,10 @@ def equal_json(actual,expected):
     return actual==expected
 
 
-def validate(out):
+def validate(out,baseline_revision=None):
+    """Checks every build against the fixture expectations and the goldens, and returns the first build's output digests.
+
+    With a baseline revision, also reports where each fixture's accounting differs from the baseline."""
     # A case whose purpose is a static rejection does not run; golden.py checks it.
     cases=[case for case in conformance_cases()+benchmark_cases()+json_benchmark_cases()+text_benchmark_cases()+parse_benchmark_cases() if "static_error" not in case]
     expected=materialize(cases,out)
@@ -87,7 +99,7 @@ def validate(out):
     path.write_text(json.dumps(expected,ensure_ascii=False,sort_keys=True)+"\n")
     reference={case["name"]:case["expected"] for case in expected}
     output_reference={case["name"]:case for case in expected}
-    digests={}
+    digests={};accounts={}
     for variant in VARIANTS:
         records=invoke(variant,path,1,"validate",out/f"validation-{variant}.jsonl")
         assert len(records)==len(reference),(variant,len(records),len(reference))
@@ -99,19 +111,50 @@ def validate(out):
                 if case.get(field.removesuffix("_hex")):
                     assert record[field]==case[field],(variant,record["name"],field,record[field][:500],case[field][:500])
         digests[variant]={record["name"]:record["digest"] for record in records}
+        accounts[variant]={record["name"]:tuple(record[field] for field in ACCOUNTING) for record in records}
         print(f"{variant}: {len(records)} shared cases match expected results",flush=True)
     for name in [c["name"] for c in benchmark_cases()]:
         assert len({digests[v][name] for v in VARIANTS})==1,(name,"output digest differs")
     # Both Rust implementations must charge identical work and allocation capacity.
-    rust=[]
-    for variant in ["rust-portable","rust-simd"]:
-        records=[json.loads(line) for line in (out/f"validation-{variant}.jsonl").read_text().splitlines()]
-        rust.append({r["name"]:tuple(r[k] for k in ["steps","tracked_peak_bytes","tracked_retained_bytes"]) for r in records})
-    assert rust[0]==rust[1],"Rust accounting differs between portable and SIMD"
+    assert accounts["rust-portable"]==accounts["rust-simd"],"Rust accounting differs between portable and SIMD"
+    if baseline_revision: report_accounting(out,baseline_revision,accounting_changes(accounts),len(reference))
     for flavor in ["portable","simd"]:
         print(f"golden-{flavor}:",flush=True)
         assert golden.main(["--no-build","--harness",str(BINS/f"golden-{flavor}"),"--corpus",GOLDEN_CORPORA])==0,f"golden-{flavor} differs from the goldens"
     return digests[VARIANTS[0]]
+
+
+def accounting_changes(accounts):
+    """Pairs each fixture's validation records from the baseline and current builds of each flavor.
+
+    Returns the pairs whose accounting differs, in fixture order."""
+    changes=[]
+    for name in accounts["rust-portable"]:
+        for flavor,(before,current) in BASELINE_PAIRS.items():
+            old,new=accounts[before][name],accounts[current][name]
+            if old!=new: changes.append({"name":name,"flavor":flavor,"before":dict(zip(ACCOUNTING,old)),"after":dict(zip(ACCOUNTING,new))})
+    return changes
+
+
+def report_accounting(out,revision,changes,records):
+    """Saves every accounting change against the baseline and prints how many records of each flavor changed, which way each counter moved, and the first changed fixtures."""
+    with (out/"accounting-changes.jsonl").open("w") as saved:
+        for change in changes: saved.write(json.dumps(change)+"\n")
+    print(f"Accounting against baseline {revision}, every change saved to accounting-changes.jsonl:",flush=True)
+    for flavor,(before,current) in BASELINE_PAIRS.items():
+        changed=[change for change in changes if change["flavor"]==flavor]
+        moves="".join(f"; {field} {sum(c['after'][field]>c['before'][field] for c in changed)} higher, {sum(c['after'][field]<c['before'][field] for c in changed)} lower" for field in ACCOUNTING)
+        print(f"{current}: {len(changed)} of {records} validation records differ from {before}{moves if changed else ''}",flush=True)
+    fixtures={}
+    for change in changes:
+        detail=", ".join(f"{field} {change['before'][field]} -> {change['after'][field]}" for field in ACCOUNTING if change["before"][field]!=change["after"][field])
+        fixtures.setdefault(change["name"],[]).append((change["flavor"],detail))
+    for name,flavors in list(fixtures.items())[:SHOWN_CHANGES]:
+        if len({detail for _,detail in flavors})==1:
+            print(f"  {name} ({', '.join(flavor for flavor,_ in flavors)}): {flavors[0][1]}",flush=True)
+        else:
+            print(f"  {name} "+"; ".join(f"({flavor}): {detail}" for flavor,detail in flavors),flush=True)
+    if len(fixtures)>SHOWN_CHANGES: print(f"  and {len(fixtures)-SHOWN_CHANGES} more fixtures",flush=True)
 
 
 def timing_reliability(summary):
@@ -234,7 +277,7 @@ def cpu_name():
 def main():
     parser=argparse.ArgumentParser();parser.add_argument("--out",type=Path,default=ROOT/"benchmarks/results"/time.strftime("%Y-%m-%d-%H%M%S"));parser.add_argument("--skip-build",action="store_true");parser.add_argument("--validate-only",action="store_true");parser.add_argument("--rounds",type=int,default=8);parser.add_argument("--target-ms",type=float,default=75);parser.add_argument("--suite",choices=list(SUITES),default="core",help="core micro-benchmarks, site programs, API JSON, glue text, or parser workloads")
     parser.add_argument("--cases",type=case_pattern,action="append",default=[],metavar="PATTERN",help="time only the suite's cases whose names match this regular expression anywhere; repeat to add cases. Validation still covers every case")
-    parser.add_argument("--baseline",type=Path,help="Directory containing prior rust-portable/rust-simd timing and allocation binaries, plus a revision file")
+    parser.add_argument("--baseline",type=Path,help="Directory containing prior rust-portable/rust-simd timing and allocation binaries, plus a revision file. Validation reports each fixture whose accounting differs from them")
     args=parser.parse_args()
     cases=selection=None
     if args.validate_only:
@@ -253,11 +296,10 @@ def main():
         if len(baseline_revision)!=40 or any(c not in "0123456789abcdef" for c in baseline_revision):
             parser.error("baseline revision must contain a full commit hash")
         BINS.mkdir(parents=True,exist_ok=True)
-        for flavor in ["portable","simd"]:
-            name=f"rust-before-{flavor}"
+        for before,current in BASELINE_PAIRS.values():
             for suffix in ["","-alloc"]:
-                shutil.copy2(baseline/f"rust-{flavor}{suffix}",BINS/f"{name}{suffix}")
-            VARIANTS.append(name)
+                shutil.copy2(baseline/f"{current}{suffix}",BINS/f"{before}{suffix}")
+            VARIANTS.append(before)
     if args.target_ms<=0 or (not args.validate_only and (args.rounds<len(VARIANTS) or args.rounds%len(VARIANTS))):
         parser.error("use a positive target time and a round count that is a positive multiple of the variant count")
     if not args.skip_build: build(out)
@@ -269,7 +311,7 @@ def main():
         metadata["cpu_affinity"]=sorted(os.sched_getaffinity(0))
     metadata["allocation_binary_sha256"]={name+"-alloc":hashlib.sha256((BINS/(name+"-alloc")).read_bytes()).hexdigest() for name in VARIANTS}
     (out/"environment.json").write_text(json.dumps(metadata,indent=2)+"\n")
-    expected=validate(out)
+    expected=validate(out,baseline_revision)
     if not args.validate_only: measure(out,args.rounds,args.target_ms,expected,cases,selection)
 
 
