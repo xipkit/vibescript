@@ -6,6 +6,9 @@ import pathlib
 import re
 import subprocess
 
+# The lines of a failed link's output to show; its link.log keeps them all.
+LOG_TAIL = 20
+
 
 def symbols(binary):
     """Return {name: (address, kind)} from `nm -n` for the given Mach-O binary."""
@@ -39,6 +42,22 @@ def write_padding(work, pads, order):
     (work / 'order.txt').write_text('\n'.join(order) + '\n')
     subprocess.run(['cc', '-c', '-arch', 'arm64', '-mmacosx-version-min=11.0.0',
                     str(work / 'pad.s'), '-o', str(work / 'pad.o')], check=True)
+
+
+def run_link(command, work):
+    """Runs `cc` with the link `command`, keeping everything it prints in `work`/link.log.
+
+    A failed link raises RuntimeError with the end of that log.
+    """
+    log = work / 'link.log'
+    with log.open('wb') as output:
+        status = subprocess.run(['cc', *command], stdout=output, stderr=subprocess.STDOUT, check=False).returncode
+    if status:
+        reason = f'was killed by signal {-status}' if status < 0 else f'exited with status {status}'
+        tail = log.read_text(encoding='utf-8', errors='replace').splitlines()[-LOG_TAIL:]
+        if not tail:
+            raise RuntimeError(f'the link {reason}; {log} is empty')
+        raise RuntimeError('\n'.join([f'the link {reason}; the end of {log}:', *tail]))
 
 
 def audit_step(mode, current, prior, selected, front_step):
@@ -91,7 +110,7 @@ def run(link, reference, output, count=32, front_step=16, front_only=False):
             command = args.copy()
             command[command.index('-o') + 1] = str(binary)
             command += [str(work / 'pad.o'), '-Wl,-order_file,' + str(work / 'order.txt')]
-            subprocess.run(['cc', *command], capture_output=True, text=True, check=True)
+            run_link(command, work)
             current = {s: v for s, v in symbols(binary).items() if not s.startswith('_vibe199_')}
             if current.keys() != original.keys() or any(current[s][1] != original[s][1] for s in current):
                 raise ValueError('relink changed symbol inventory')

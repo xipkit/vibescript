@@ -13,6 +13,8 @@ import relink
 
 CAPTURE_LINK = pathlib.Path(__file__).resolve().with_name('capture_link.py')
 RELINK_SCRIPT = pathlib.Path(__file__).resolve().with_name('relink.py')
+# What a patched subprocess.run returns: every command, links included, succeeds.
+SUCCEEDED = subprocess.CompletedProcess([], 0)
 
 
 def fake_link_inputs(directory: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
@@ -22,6 +24,36 @@ def fake_link_inputs(directory: pathlib.Path) -> tuple[pathlib.Path, pathlib.Pat
     reference = directory / 'bench'
     reference.write_bytes(b'')
     return link, reference
+
+
+def front_only_symbols(root, step):
+    """nm's symbols for the reference in `root` and for each front-only placement, `step` bytes apart."""
+    def symbols(binary):
+        parent = pathlib.Path(binary).parent
+        if parent == root:
+            return {'__mh_execute_header': (0x100000000, 'T'), '_main': (0x1000008c0, 'T')}
+        shift = step * int(parent.name.split('-')[1])
+        return {'__mh_execute_header': (0x100000000, 'T'), '_vibe199_pad_a': (0x1000008c0, 'T'),
+                '_main': (0x1000008c0 + shift, 'T')}
+    return symbols
+
+
+def fake_cc(outcome):
+    """Stands in for subprocess.run. Assembling a pad succeeds, and each link
+    prints and exits as `outcome(placement)` says, writing to its stderr as
+    cc and ld do."""
+    def run(command, check, stdout=None, stderr=None):
+        status = 0
+        if '-c' not in command:
+            if stderr != subprocess.STDOUT:
+                raise AssertionError("the linker's messages must go to the link's log")
+            printed, status = outcome(pathlib.Path(command[command.index('-o') + 1]).parent.name)
+            os.write(stdout.fileno(), printed)
+        done = subprocess.CompletedProcess(command, status)
+        if check:
+            done.check_returncode()
+        return done
+    return run
 
 
 class RelinkUnitTests(unittest.TestCase):
@@ -54,7 +86,7 @@ class RelinkUnitTests(unittest.TestCase):
                 }
 
             with patch.object(relink, 'symbols', side_effect=fake_symbols), \
-                    patch.object(relink.subprocess, 'run') as mock_run, \
+                    patch.object(relink.subprocess, 'run', return_value=SUCCEEDED) as mock_run, \
                     patch('builtins.print'):
                 relink.run(link, reference, output, count=3, front_step=64, front_only=True)
 
@@ -103,7 +135,7 @@ class RelinkUnitTests(unittest.TestCase):
                 }
 
             with patch.object(relink, 'symbols', side_effect=fake_symbols), \
-                    patch.object(relink.subprocess, 'run'), \
+                    patch.object(relink.subprocess, 'run', return_value=SUCCEEDED), \
                     patch('builtins.print'):
                 # Match phase200.py's 5-argument positional call.
                 relink.run(link, reference, output, 2, 4)
@@ -159,7 +191,7 @@ class RelinkUnitTests(unittest.TestCase):
                 return {'__mh_execute_header': (0x100000000, 'T'), '_main': (addr, 'T')}
 
             with patch.object(relink, 'symbols', side_effect=rounded_symbols), \
-                    patch.object(relink.subprocess, 'run'), \
+                    patch.object(relink.subprocess, 'run', return_value=SUCCEEDED), \
                     self.assertRaisesRegex(ValueError, 'front placement audit failed'):
                 relink.run(link, reference, root / 'rounded', count=2, front_step=16, front_only=True)
 
@@ -170,14 +202,68 @@ class RelinkUnitTests(unittest.TestCase):
                 return {'_main': (0x1000008d0, 'T'), '_extra': (0x100000900, 't')}
 
             with patch.object(relink, 'symbols', side_effect=changed_inventory), \
-                    patch.object(relink.subprocess, 'run'), \
+                    patch.object(relink.subprocess, 'run', return_value=SUCCEEDED), \
                     self.assertRaisesRegex(ValueError, 'relink changed symbol inventory'):
                 relink.run(link, reference, root / 'inventory', count=2, front_step=16, front_only=True)
 
             with patch.object(relink, 'symbols', return_value={'__mh_execute_header': (0x100000000, 'T')}), \
-                    patch.object(relink.subprocess, 'run'), \
+                    patch.object(relink.subprocess, 'run', return_value=SUCCEEDED), \
                     self.assertRaisesRegex(ValueError, 'expected at least one text symbol'):
                 relink.run(link, reference, root / 'empty-text', count=1, front_step=64, front_only=True)
+
+
+class LinkLogTests(unittest.TestCase):
+    """Each placement keeps its link's output in link.log, and a failed link shows the end of it."""
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = pathlib.Path(directory.name)
+        self.link, self.reference = fake_link_inputs(self.root)
+        self.output = self.root / 'placements'
+
+    def relink(self, outcome) -> None:
+        with patch.object(relink, 'symbols', side_effect=front_only_symbols(self.root, 64)), \
+                patch.object(relink.subprocess, 'run', side_effect=fake_cc(outcome)), \
+                patch('builtins.print'):
+            relink.run(self.link, self.reference, self.output, count=3, front_step=64, front_only=True)
+
+    def failure(self, outcome) -> str:
+        """The message relink.run fails with."""
+        with self.assertRaises(RuntimeError) as failed:
+            self.relink(outcome)
+        return str(failed.exception)
+
+    def test_each_placement_keeps_what_its_link_printed(self) -> None:
+        printed = {'front-02': b"ld: warning: ignoring duplicate libraries: '-lc'\n"}
+        self.relink(lambda placement: (printed.get(placement, b''), 0))
+        for placement in ('front-01', 'front-02', 'front-03'):
+            self.assertEqual((self.output / placement / 'link.log').read_bytes(), printed.get(placement, b''))
+
+    def test_a_failed_link_raises_the_end_of_its_log(self) -> None:
+        printed = ['Undefined symbols for architecture arm64:']
+        printed += [line for symbol in range(10) for line in (f'  "_missing_{symbol}", referenced from:',
+                                                              '      _main in input.o')]
+        printed += ['ld: symbol(s) not found for architecture arm64',
+                    'clang: error: linker command failed with exit code 1 (use -v to see invocation)']
+        failure = ''.join(line + '\n' for line in printed).encode()
+        log = self.output / 'front-02' / 'link.log'
+        # The first three lines are only in the log.
+        self.assertEqual(self.failure(lambda placement: (failure, 1) if placement == 'front-02' else (b'', 0)),
+                         '\n'.join([f'the link exited with status 1; the end of {log}:', *printed[3:]]))
+        self.assertEqual(log.read_text().splitlines(), printed)
+        self.assertFalse((self.output / 'front-03').exists())
+
+    def test_a_log_that_is_not_utf8_still_shows(self) -> None:
+        printed = b"ld: file cannot be open()ed, errno=2 path=caf\xe9.o in 'caf\xe9.o'\n"
+        log = self.output / 'front-01' / 'link.log'
+        self.assertEqual(self.failure(lambda placement: (printed, 1)),
+                         f'the link exited with status 1; the end of {log}:\n'
+                         "ld: file cannot be open()ed, errno=2 path=caf\ufffd.o in 'caf\ufffd.o'")
+
+    def test_a_link_killed_by_a_signal_says_so(self) -> None:
+        log = self.output / 'front-01' / 'link.log'
+        self.assertEqual(self.failure(lambda placement: (b'', -9)), f'the link was killed by signal 9; {log} is empty')
 
 
 @unittest.skipUnless(platform.system() == 'Darwin' and platform.machine() == 'arm64',
