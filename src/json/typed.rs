@@ -51,7 +51,7 @@ fn visit<'a>(
             let items = value.as_array()?;
             if let Some(element) = element {
                 for item in items {
-                    steps += visit(element, item, depth + 1, None, fuel, proofs)?;
+                    steps += child(element, item, depth + 1, None, fuel, proofs)?;
                 }
             }
         }
@@ -74,13 +74,35 @@ fn visit<'a>(
                     continue;
                 }
                 let field = fields.get(usize::from(index))?;
-                steps += visit(&field.ty, item, depth + 1, saved, fuel, proofs)?;
+                steps += child(&field.ty, item, depth + 1, saved, fuel, proofs)?;
             }
             steps += proof.steps;
         }
         _ => return None,
     }
     Some(steps)
+}
+
+/// Checks an array item or a shape's field. Scalars, most of a record's
+/// values, get the checks `visit` would make without the call: saved steps
+/// only ever belong to a streamed array.
+#[inline(always)]
+fn child<'a>(
+    ty: &'a Type,
+    value: &Value,
+    depth: usize,
+    saved: Option<(&Type, u64)>,
+    fuel: &mut usize,
+    proofs: &mut Proofs<'a>,
+) -> Option<u64> {
+    match &ty.kind {
+        TypeKind::Scalar(scalar) if depth < 64 => {
+            *fuel = fuel.checked_sub(1)?;
+            let nil = ty.nullable && matches!(value.0, Kind::Nil);
+            (nil || scalar_matches(scalar, value)).then_some(1)
+        }
+        _ => visit(ty, value, depth, saved, fuel, proofs),
+    }
 }
 
 fn scalar_matches(scalar: &Scalar, value: &Value) -> bool {
@@ -815,11 +837,21 @@ mod tests {
 
     #[test]
     fn large_nested_documents_prove_through_shared_records() {
-        let ty = array(row());
+        let TypeKind::Shape(mut fields, _) = row().kind else {
+            panic!("a record")
+        };
+        fields.push(field("score", nullable(named("float")), false));
+        fields.sort_by(|a, b| a.name.cmp(&b.name));
+        let ty = array(shape(fields, false));
         let rows = (0..40)
             .map(|i| {
+                let score = if i % 5 == 0 {
+                    "null".to_string()
+                } else {
+                    format!("{}.25", i)
+                };
                 format!(
-                    r#"{{"active":{},"detail":{{"city":"Montréal","note":"line \"{i}\""}},"id":{i},"tags":["api","ready"]}}"#,
+                    r#"{{"active":{},"detail":{{"city":"Montréal","note":"line \"{i}\""}},"id":{i},"score":{score},"tags":["api","ready"]}}"#,
                     i % 3 != 0
                 )
             })
