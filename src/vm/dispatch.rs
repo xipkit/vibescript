@@ -309,6 +309,7 @@ fn invoke(
                 guard,
                 locals: &mut storage.locals.data,
                 globals: &mut storage.globals.data,
+                bindings: &mut storage.bindings.buffer.data,
                 namespaces: &mut storage.namespaces.data,
             },
             &mut storage.addresses.data,

@@ -68,7 +68,9 @@ A shape's runtime value, a record, is an ordinary hash. It keeps insertion order
 
 Field positions are not fixed at compile time. Shape types are structural and order-free, so the checker interns their fields sorted by name, while a record's insertion order is observable and depends on how it was built: a literal's order, a JSON document's, or a host's. A lookup with a literal key compares the record's keys in order, and with shared keys the comparisons are short.
 
-Literal string reads use `IndexLiteral`: a plain hash borrows the key's compiled bytes, avoiding the shared-literal import, temporary operand and separate instruction. Lookup still respects the actual record's order. Instances, tagged hashes and host objects keep general indexing, and results whose types can contain callables keep the export check.
+Literal string reads use `IndexLiteral`: a plain hash borrows the key's compiled bytes, avoiding the shared-literal import, temporary operand and separate instruction. Lookup still respects the actual record's order, using inline fixed-width slot comparisons for short keys and a pointer-equality fast path in `bytes_equal` for shared heap keys while preserving `work_bytes` accounting. Instances, tagged hashes and host objects keep general indexing, and results whose types can contain callables keep the export check.
+
+Hash literals whose compile-time keys are all distinct and below the 16-entry index threshold emit `Extended::Hash(n, true)` and run via an outlined helper from `simple::run`, collecting entries directly into an exact-capacity buffer without duplicate-key scans while keeping per-entry charges and depth checks. Duplicate-key and wider literals keep `Hash::insert`.
 
 Records a host passes in share their keys as well. An import keeps the keys it copies from small hashes, under 16 entries, in a table of 64 slots by a hash of their bytes, and the records after the first reuse them; a JSON-shaped argument of 256 records of four fields held 1,024 key copies, half of the call's tracked memory. Dictionaries do not use the table, since their keys do not repeat.
 
@@ -159,5 +161,6 @@ Steps and tracked bytes stay exact and deterministic, and the portable and SIMD 
 - Active iteration drivers replace capacity reserved for inactive drivers; nested collection iteration also uses less memory.
 - Declared instance fields skip name searches and per-instance key copies. Slot links preserve first-write order and distinguish absent fields from assigned nil.
 - Literal record reads remove the key-push instruction and its import work, with no change to lookup order or dynamic-boundary checks.
+- Distinct-key hash literals below 16 entries remove duplicate-key scans while retaining per-entry charges, depth checks and exact buffer/header reservations.
 
 The golden README's counter log records each re-recording.

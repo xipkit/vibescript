@@ -26,7 +26,9 @@ pub(super) fn run(
     }
     // Root bindings, such as a capability's name, and host globals take the
     // place of a local that no slot binds, which the general loop resolves.
-    let shadowed = storage.bindings.is_some() || !ctx.options.globals.is_empty();
+    let shadowed = !storage.bindings.buffer.data.is_empty()
+        || !ctx.options.globals.is_empty()
+        || !ctx.options.capabilities.is_empty();
     loop {
         match *function.code.at(frame.ip)? {
             Op::Nil => {
@@ -384,7 +386,7 @@ pub(super) fn run(
             Op::RootCall(_, expanded) => {
                 // Without host bindings a resolved call needs no pending target.
                 if expanded
-                    || !ctx.capability_names.data.is_empty()
+                    || !ctx.options.capabilities.is_empty()
                     || !ctx.options.globals.is_empty()
                 {
                     return Ok(());
@@ -595,7 +597,22 @@ fn addressed(
         Extended::TextStart => text_start(ctx, frame, storage),
         Extended::TextPart => text_part(ctx, frame, storage, stack),
         Extended::TextEnd(symbol) => text_end(ctx, frame, storage, stack, symbol),
+        Extended::Hash(n, distinct) => hash(ctx, frame, stack, n, distinct),
     }
+}
+
+/// Executes an outlined hash literal instruction.
+#[inline(never)]
+fn hash(
+    ctx: &mut CallContext,
+    frame: &mut Frame,
+    stack: &mut Buffer<Value>,
+    n: u32,
+    distinct: bool,
+) -> Result<bool> {
+    step(ctx, frame)?;
+    build_hash(ctx, stack, n as usize, distinct)?;
+    Ok(true)
 }
 
 /// Executes an outlined mutate instruction when its receiver is plain.
@@ -751,12 +768,10 @@ fn index_literal(
         return Ok(false);
     }
     step(ctx, frame)?;
-    let key = program
-        .constants
-        .at(*program.shared.at(slot)?)?
-        .as_bytes()
-        .ok_or(violation("literal key must be bytes"))?;
-    let value = match hash.find(ctx, key)? {
+    let Kind::Bytes(key) = &program.constants.at(*program.shared.at(slot)?)?.0 else {
+        return Err(violation("literal key must be bytes").into());
+    };
+    let value = match hash.find_key_bytes(ctx, key)? {
         Some(index) => hash.buffer.at(index)?.1.clone(),
         None => Value::default(),
     };
@@ -859,6 +874,7 @@ fn update(
             guard: None,
             locals: &mut storage.locals.data,
             globals: &mut storage.globals.data,
+            bindings: &mut storage.bindings.buffer.data,
             namespaces: &mut storage.namespaces.data,
         },
         &mut storage.addresses.data,
@@ -890,6 +906,7 @@ fn append_loop_tail(
             guard: None,
             locals: &mut storage.locals.data,
             globals: &mut storage.globals.data,
+            bindings: &mut storage.bindings.buffer.data,
             namespaces: &mut storage.namespaces.data,
         },
         &mut storage.addresses.data,
@@ -916,6 +933,7 @@ fn assign(
             guard: None,
             locals: &mut storage.locals.data,
             globals: &mut storage.globals.data,
+            bindings: &mut storage.bindings.buffer.data,
             namespaces: &mut storage.namespaces.data,
         },
         &mut storage.addresses.data,

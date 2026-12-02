@@ -167,6 +167,42 @@ impl Bytes {
         }
     }
 
+    /// Inline short-key comparison for linear hash scans where the loop
+    /// benefits from keeping `charge` and `checkpoint` inline without hoisting
+    /// heap-comparison state.
+    #[inline(always)]
+    pub(crate) fn equal_inline(&self, ctx: &mut CallContext, other: &Self) -> Result<bool> {
+        match (&self.0, &other.0) {
+            (
+                Repr::Short { len: a, data: left },
+                Repr::Short {
+                    len: b,
+                    data: right,
+                },
+            ) => {
+                if a != b {
+                    return Ok(false);
+                }
+                if *a != 0 {
+                    ctx.charge(1)?;
+                    ctx.checkpoint()?;
+                }
+                Ok(left == right)
+            }
+            (Repr::Full(left), Repr::Full(right)) => {
+                ctx.work_bytes(Self::INLINE_CAPACITY)?;
+                Ok(left == right)
+            }
+            _ if self.is_inline() || other.is_inline() => Ok(false),
+            _ => self.equal_heap(ctx, other),
+        }
+    }
+
+    #[inline(never)]
+    fn equal_heap(&self, ctx: &mut CallContext, other: &Self) -> Result<bool> {
+        crate::bytes::bytes_equal(ctx, self.data(), other.data())
+    }
+
     pub(crate) fn strong_count(&self) -> Option<usize> {
         match &self.0 {
             Repr::Owned(bytes) => Some(bytes.strong_count()),
@@ -507,6 +543,35 @@ mod tests {
                 let mut changed = bytes.clone();
                 changed[position] = 0xff;
                 check(&bytes, &changed);
+            }
+        }
+
+        // Shared heap keys (owned, shared, and cross-budget imports) take the
+        // pointer fast path while charging identical work to distinct copies.
+        for len in [Bytes::INLINE_CAPACITY + 1, 64, 65, 4200] {
+            let raw = vec![b'a'; len];
+            let owned = Bytes::from_parts(raw.clone(), None, None);
+            let cloned_owned = owned.clone();
+            let imported = Bytes::import(&mut ctx, &owned).unwrap();
+            let cloned_shared = imported.clone();
+            let copy = Bytes::from_slice(&raw);
+            let mut mutated = raw.clone();
+            mutated[len - 1] = b'b';
+            let different = Bytes::from_slice(&mutated);
+            let expected_steps = (len as u64).div_ceil(64);
+            for (left, right, expected) in [
+                (&owned, &cloned_owned, true),
+                (&owned, &imported, true),
+                (&imported, &cloned_shared, true),
+                (&imported, &copy, true),
+                (&imported, &different, false),
+            ] {
+                let before = ctx.stats().steps;
+                assert_eq!(left.equal(&mut ctx, right).unwrap(), expected);
+                assert_eq!(ctx.stats().steps - before, expected_steps);
+                let before = ctx.stats().steps;
+                assert_eq!(left.equal_inline(&mut ctx, right).unwrap(), expected);
+                assert_eq!(ctx.stats().steps - before, expected_steps);
             }
         }
     }

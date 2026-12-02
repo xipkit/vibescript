@@ -204,22 +204,24 @@ impl Execution {
     /// keyed by its position in name order. Unread globals keep the host's value.
     fn final_globals(&mut self) -> Result<Buffer<(usize, Value)>> {
         let mut values = Buffer::empty();
-        let Some(bindings) = self
+        let run = self
             .run
             .as_ref()
-            .ok_or(violation("execution must have a run"))?
-            .storage
-            .bindings
-            .clone()
-        else {
+            .ok_or(violation("execution must have a run"))?;
+        if run.storage.bindings.buffer.data.is_empty() {
             return Ok(values);
-        };
+        }
         let names = std::mem::take(&mut self.context.options.globals);
         let result = (|| {
             for (index, name) in names.keys().enumerate() {
-                let Some(value) = crate::objects::field(&mut self.context, &bindings, name)? else {
+                let Some(slot) = run
+                    .storage
+                    .bindings
+                    .find(&mut self.context, name.as_bytes())?
+                else {
                     continue;
                 };
+                let value = run.storage.bindings.buffer.at(slot)?.1.clone();
                 if !matches!(value.0, Kind::Host(_)) {
                     crate::exports::check(&mut self.context, &value)?;
                 }
@@ -273,7 +275,6 @@ impl Execution {
 
     fn release_execution(&mut self) {
         self.context.enum_rebind = crate::enums::Rebind::default();
-        self.context.capability_names = Buffer::empty();
         self.run = None;
         self.context.random = None;
     }

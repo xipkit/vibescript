@@ -630,7 +630,7 @@ pub(crate) fn equal<'a>(
                 } else {
                     let (key, value) = a.buffer.at(*index)?;
                     *index += 1;
-                    let Some(i) = b.find(ctx, key.require_bytes()?)? else {
+                    let Some(i) = b.find_key_bytes(ctx, key.require_byte_storage()?)? else {
                         return Ok(false);
                     };
                     Some((value, &b.buffer.at(i)?.1))
@@ -812,8 +812,8 @@ pub(crate) fn index(ctx: &mut CallContext, value: &Value, index: &Value) -> Resu
             if let Some(value) = crate::regex::matches::index(ctx, h, index)? {
                 return Ok(value);
             }
-            let key = index.hash_key()?;
-            let Some(i) = h.find(ctx, key)? else {
+            let key = index.hash_key_storage(None::<&str>)?;
+            let Some(i) = h.find_key_bytes(ctx, key)? else {
                 return Ok(Value::nil());
             };
             Ok(h.buffer.at(i)?.1.clone())

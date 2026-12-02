@@ -68,6 +68,7 @@ pub(super) fn set_field(
                 recover: true,
                 locals: &mut storage.locals.data,
                 globals: &mut storage.globals.data,
+                bindings: &mut storage.bindings.buffer.data,
                 namespaces: &mut storage.namespaces.data,
             },
             &mut storage.addresses.data,
@@ -114,14 +115,23 @@ struct Node {
 /// Finds the root binding that holds `receiver` by identity, preferring the
 /// shallowest path, then capabilities in grant order, then host globals.
 fn locate(ctx: &mut CallContext, storage: &Storage, receiver: &Value) -> Result<Option<Location>> {
-    let (Kind::Hash(target), Some(bindings)) = (&receiver.0, &storage.bindings) else {
+    let Kind::Hash(target) = &receiver.0 else {
         return Ok(None);
     };
-    let mut names = Buffer::empty();
-    for index in 0..ctx.capability_names.data.len() {
-        let name = ctx.capability_names.at(index)?.clone();
-        names.push(ctx, name)?;
+    if storage.bindings.buffer.data.is_empty() {
+        return Ok(None);
     }
+    let mut names = Buffer::empty();
+    let capabilities = std::mem::take(&mut ctx.options.capabilities);
+    let listed_capabilities = (|| -> Result<()> {
+        for capability in &capabilities {
+            let name = ctx.bytes(capability.name.as_bytes())?;
+            names.push(ctx, name)?;
+        }
+        Ok(())
+    })();
+    ctx.options.capabilities = capabilities;
+    listed_capabilities?;
     let globals = std::mem::take(&mut ctx.options.globals);
     let listed = (|| -> Result<()> {
         for name in globals.keys() {
@@ -135,8 +145,10 @@ fn locate(ctx: &mut CallContext, storage: &Storage, receiver: &Value) -> Result<
     let mut nodes: Buffer<Node> = Buffer::empty();
     for (root, name) in names.data.iter().enumerate() {
         ctx.charge(1)?;
-        let Some(Value(Kind::Hash(hash))) = crate::objects::field(ctx, bindings, text(name))?
-        else {
+        let Some(index) = storage.bindings.find(ctx, text(name).as_bytes())? else {
+            continue;
+        };
+        let Value(Kind::Hash(hash)) = storage.bindings.buffer.at(index)?.1.clone() else {
             continue;
         };
         if Arc::ptr_eq(&hash, target) {
@@ -203,13 +215,8 @@ fn text(name: &Value) -> &str {
 }
 
 /// Opens a write address at a location `read` has just confirmed.
-fn open(ctx: &mut CallContext, storage: &Storage, location: &Location) -> Result<Address> {
-    let bindings = storage
-        .bindings
-        .as_ref()
-        .ok_or(violation("published receiver must have root bindings"))?;
-    let mut address =
-        crate::objects::address(ctx, bindings, text(&location.name))?.in_environment()?;
+fn open(ctx: &mut CallContext, storage: &mut Storage, location: &Location) -> Result<Address> {
+    let mut address = requires::binding_address(ctx, storage, text(&location.name))?;
     for key in &location.path.data {
         address.index(ctx, std::slice::from_ref(key))?;
     }
@@ -218,12 +225,16 @@ fn open(ctx: &mut CallContext, storage: &Storage, location: &Location) -> Result
 
 /// Reads the hash currently stored at `location`.
 fn read(ctx: &mut CallContext, storage: &Storage, location: &Location) -> Result<Option<Value>> {
-    let Some(bindings) = &storage.bindings else {
+    if storage.bindings.buffer.data.is_empty() {
+        return Ok(None);
+    }
+    let Some(index) = storage
+        .bindings
+        .find(ctx, text(&location.name).as_bytes())?
+    else {
         return Ok(None);
     };
-    let Some(mut value) = crate::objects::field(ctx, bindings, text(&location.name))? else {
-        return Ok(None);
-    };
+    let mut value = storage.bindings.buffer.at(index)?.1.clone();
     for key in &location.path.data {
         ctx.charge(1)?;
         let Kind::Hash(hash) = &value.0 else {

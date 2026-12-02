@@ -272,6 +272,24 @@ impl Prepared<'_> {
         }
         Err(diagnostics::mismatch(ctx, self.ty, &value, context)?)
     }
+
+    pub fn check_with_subject(
+        &self,
+        ctx: &mut CallContext,
+        value: Value,
+        subject: impl FnOnce() -> String,
+    ) -> Result<()> {
+        if visit(ctx, self.ty, value.clone(), &self.names, 0, false)?.is_some() {
+            return Ok(());
+        }
+        let subject = subject();
+        Err(diagnostics::mismatch(
+            ctx,
+            self.ty,
+            &value,
+            Context::Subject(subject.as_bytes()),
+        )?)
+    }
 }
 
 pub(crate) fn prepare<'a>(

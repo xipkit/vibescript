@@ -256,7 +256,8 @@ impl TextStack {
 struct Storage {
     pins: Buffer<crate::loading::Pin>,
     modules: Buffer<requires::Module>,
-    bindings: Option<Arc<crate::objects::Instance>>,
+    bindings: Hash,
+    deferred_capabilities: bool,
     programs: Buffer<programs::Entry>,
     releasing: bool,
     activations: Buffer<programs::Activation>,
@@ -434,7 +435,8 @@ impl Run {
         let mut storage = Storage {
             pins: Buffer::empty(),
             modules: Buffer::empty(),
-            bindings: None,
+            bindings: Hash::empty(),
+            deferred_capabilities: false,
             programs: Buffer::empty(),
             releasing: false,
             activations: Buffer::empty(),
@@ -733,6 +735,7 @@ impl Run {
                                             guard,
                                             locals: &mut storage.locals.data,
                                             globals: &mut storage.globals.data,
+                                            bindings: &mut storage.bindings.buffer.data,
                                             namespaces: &mut storage.namespaces.data,
                                         },
                                         &mut storage.addresses.data,
@@ -770,7 +773,7 @@ impl Run {
             // prologue below.
             match op {
                 Op::Call(callee, count)
-                    if ctx.options.globals.is_empty() && ctx.capability_names.data.is_empty() =>
+                    if ctx.options.globals.is_empty() && ctx.options.capabilities.is_empty() =>
                 {
                     ctx.charge(1)?;
                     let base = stack.data.len() - count as usize;
@@ -787,7 +790,7 @@ impl Run {
                     continue;
                 }
                 Op::CallBlock(callee, count, block)
-                    if ctx.options.globals.is_empty() && ctx.capability_names.data.is_empty() =>
+                    if ctx.options.globals.is_empty() && ctx.options.capabilities.is_empty() =>
                 {
                     ctx.charge(1)?;
                     call_block(
@@ -907,7 +910,7 @@ impl Run {
             | Op::Host(_, count)
             | Op::NonCallable(count) = op
             {
-                if !ctx.options.globals.is_empty() || !ctx.capability_names.data.is_empty() {
+                if !ctx.options.globals.is_empty() || !ctx.options.capabilities.is_empty() {
                     let target = storage.arguments.pop()?.target;
                     if let Some(target) = target {
                         let base = stack.data.len() - count as usize;
@@ -2148,6 +2151,7 @@ impl Run {
                             guard,
                             locals: &mut storage.locals.data,
                             globals: &mut storage.globals.data,
+                            bindings: &mut storage.bindings.buffer.data,
                             namespaces: &mut storage.namespaces.data,
                         },
                         &mut storage.addresses.data,
@@ -2176,18 +2180,8 @@ impl Run {
                     let value = Value::from_array(ctx, values)?;
                     stack.push(ctx, value)?;
                 }
-                Op::Hash(n) => {
-                    let base = stack.data.len() - (n * 2) as usize;
-                    let mut values = Hash::empty();
-                    values.buffer.ensure(ctx, n as usize)?;
-                    let mut iter = stack.data.drain(base..);
-                    while let Some(key) = iter.next() {
-                        let value = iter.next().ok_or(violation("hash key must have a value"))?;
-                        values.insert(ctx, key, value)?;
-                    }
-                    drop(iter);
-                    let value = Value::from_hash(ctx, values)?;
-                    stack.push(ctx, value)?;
+                Op::Hash(n, distinct) => {
+                    build_hash(ctx, stack, n as usize, distinct)?;
                 }
                 Op::RangeStart => {
                     let start = stack.top_mut()?;
@@ -2485,6 +2479,7 @@ impl Run {
                                 guard,
                                 locals: &mut storage.locals.data,
                                 globals: &mut storage.globals.data,
+                                bindings: &mut storage.bindings.buffer.data,
                                 namespaces: &mut storage.namespaces.data,
                             },
                             &mut storage.addresses.data,
@@ -2688,6 +2683,7 @@ impl Run {
                             guard,
                             locals: &mut storage.locals.data,
                             globals: &mut storage.globals.data,
+                            bindings: &mut storage.bindings.buffer.data,
                             namespaces: &mut storage.namespaces.data,
                         },
                         &mut storage.addresses.data,
@@ -2824,6 +2820,7 @@ impl Run {
                             guard,
                             locals: &mut storage.locals.data,
                             globals: &mut storage.globals.data,
+                            bindings: &mut storage.bindings.buffer.data,
                             namespaces: &mut storage.namespaces.data,
                         },
                         &mut storage.addresses.data,
@@ -3047,7 +3044,7 @@ impl Run {
                 Op::RootCall(name, expanded) => {
                     if expanded
                         || !ctx.options.globals.is_empty()
-                        || !ctx.capability_names.data.is_empty()
+                        || !ctx.options.capabilities.is_empty()
                     {
                         let mut args = Arguments::empty();
                         if let Some(value) =
@@ -4149,11 +4146,13 @@ fn resolve_type(
             }
         }
         globals::types(ctx, storage, binding, fold)?;
-        if let Some(bindings) = &storage.bindings {
-            for (key, value) in crate::objects::bindings(ctx, bindings)?.data {
-                let candidate = requires::binding_name(&key)?;
+        if !storage.bindings.buffer.data.is_empty() {
+            for index in 0..storage.bindings.buffer.data.len() {
+                ctx.charge(1)?;
+                let (key, value) = storage.bindings.buffer.at(index)?;
+                let candidate = requires::binding_name(key)?;
                 if let Some(value) =
-                    type_candidate(ctx, candidate, &value, binding, member, fold, enum_only)?
+                    type_candidate(ctx, candidate, value, binding, member, fold, enum_only)?
                 {
                     merge_type(&mut found, value, binding)?;
                 }
@@ -5332,6 +5331,72 @@ fn take_loop_alias(storage: &mut Storage, receiver: &Value) -> Access<bool> {
         return Ok(true);
     }
     Ok(false)
+}
+
+/// Builds a hash literal from the top `count` key-value pairs on `stack`.
+/// When `distinct` is true, all keys are statically distinct strings, so
+/// entries are collected directly without duplicate-key scans.
+fn build_hash(
+    ctx: &mut CallContext,
+    stack: &mut Buffer<Value>,
+    count: usize,
+    distinct: bool,
+) -> Result<()> {
+    if distinct {
+        build_distinct_hash(ctx, stack, count)
+    } else {
+        build_general_hash(ctx, stack, count)
+    }
+}
+
+fn build_distinct_hash(
+    ctx: &mut CallContext,
+    stack: &mut Buffer<Value>,
+    count: usize,
+) -> Result<()> {
+    let base = stack.data.len() - count * 2;
+    let mut buffer = Buffer::with_capacity(ctx, count)?;
+    ctx.charge_each(count as u64)?;
+    let mut depth = 1;
+    let mut at_max = 0;
+    let mut iter = stack.data.drain(base..);
+    while let Some(key) = iter.next() {
+        let value = iter.next().ok_or(violation("hash key must have a value"))?;
+        if !matches!(key.0, Kind::Bytes(_)) {
+            return Err(violation("distinct hash key must be bytes").into());
+        }
+        let child = value.depth() + 1;
+        if child > depth {
+            depth = child;
+            at_max = 1;
+        } else if child == depth && depth > 1 {
+            at_max += 1;
+        }
+        buffer.data.push((key, value));
+    }
+    drop(iter);
+    let values = Hash::from_distinct(ctx, buffer, depth, at_max)?;
+    let value = Value::from_hash(ctx, values)?;
+    stack.push(ctx, value)
+}
+
+#[inline(never)]
+fn build_general_hash(
+    ctx: &mut CallContext,
+    stack: &mut Buffer<Value>,
+    count: usize,
+) -> Result<()> {
+    let base = stack.data.len() - count * 2;
+    let mut values = Hash::empty();
+    values.buffer.ensure(ctx, count)?;
+    let mut iter = stack.data.drain(base..);
+    while let Some(key) = iter.next() {
+        let value = iter.next().ok_or(violation("hash key must have a value"))?;
+        values.insert(ctx, key, value)?;
+    }
+    drop(iter);
+    let value = Value::from_hash(ctx, values)?;
+    stack.push(ctx, value)
 }
 
 /// A program's shared literal by slot, imported on its first use in the

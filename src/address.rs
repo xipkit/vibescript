@@ -31,6 +31,7 @@ impl Hop {
 pub(crate) enum Root {
     Local(usize),
     Global(usize),
+    Binding(usize),
     Field(usize, usize),
     Object(std::sync::Arc<crate::objects::Instance>, usize),
     Environment(std::sync::Arc<crate::objects::Instance>, usize),
@@ -47,6 +48,7 @@ pub(crate) struct Bindings<'a> {
     pub recover: bool,
     pub locals: &'a mut [Option<Value>],
     pub globals: &'a mut [Option<Value>],
+    pub bindings: &'a mut [(Value, Value)],
     pub namespaces: &'a mut [crate::namespace::State],
 }
 
@@ -55,6 +57,7 @@ impl Bindings<'_> {
         match root {
             Root::Local(slot) => *self.locals.at_mut(*slot)? = value,
             Root::Global(slot) => *self.globals.at_mut(*slot)? = value,
+            Root::Binding(slot) => self.bindings.at_mut(*slot)?.1 = value.unwrap_or_default(),
             Root::Field(module, field) => {
                 self.namespaces
                     .at_mut(*module)?
@@ -118,6 +121,12 @@ impl Address {
     pub fn global(slot: usize, value: Value) -> Self {
         let mut address = Self::new(None, value);
         address.root = Some(Root::Global(slot));
+        address
+    }
+
+    pub fn binding(slot: usize, value: Value) -> Self {
+        let mut address = Self::new(None, value);
+        address.root = Some(Root::Binding(slot));
         address
     }
 
@@ -363,7 +372,7 @@ fn stored_child(ctx: &mut CallContext, value: &Value, key: &Value) -> Result<Opt
         .and_then(|i| h.buffer.data.get(i))
         .cloned()),
         Kind::Hash(h) => Ok(h
-            .find(ctx, key.hash_key()?)?
+            .find_key_bytes(ctx, key.hash_key_storage(None::<&str>)?)?
             .map(|i| h.buffer.at(i).map(|pair| pair.1.clone()))
             .transpose()?),
         _ => Ok(None),

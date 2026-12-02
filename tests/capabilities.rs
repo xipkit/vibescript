@@ -823,3 +823,423 @@ fn values_a_capability_returns_untyped_are_still_scanned_for_methods() {
         "{error}"
     );
 }
+
+#[test]
+fn from_value_clones_isolate_per_call_grants_mutations_and_publications() {
+    let publish = HostMethod::new_with_block("cap.put", |call, args, _| {
+        let published = call.set_receiver_field(b"note", &args[0])?;
+        Ok(Value::boolean(published))
+    });
+    let read = HostMethod::new_with_block("cap.get", |call, _, _| {
+        let receiver = call.receiver()?.expect("member receiver");
+        Ok(receiver
+            .as_hash()
+            .and_then(|entries| {
+                entries
+                    .iter()
+                    .find(|(k, _)| k.as_bytes() == Some(b"note"))
+                    .map(|(_, v)| v.clone())
+            })
+            .unwrap_or_else(Value::nil))
+    });
+    let cap = Capability::from_value(
+        "cap",
+        Value::object(vec![
+            (b"put".to_vec(), publish.value()),
+            (b"get".to_vec(), read.value()),
+            (b"notes".to_vec(), Value::array(vec![Value::int(0)])),
+        ]),
+    );
+    let mut engine = Engine::new();
+    engine.declare_capability(&cap).unwrap();
+    let script = engine
+        .compile(
+            "def run(v: int) -> any\n\
+             before = cap.get()\n\
+             ok = cap.put(v)\n\
+             cap.notes << v\n\
+             [before, ok, cap.get(), cap.notes]\n\
+             end",
+        )
+        .unwrap();
+    let options = CallOptions {
+        capabilities: vec![cap.clone()],
+        ..CallOptions::default()
+    };
+    common::scope(|scope| {
+        let workers: Vec<_> = (1..=4)
+            .map(|id| {
+                let script = &script;
+                let options = options.clone();
+                scope.spawn(move || {
+                    for _ in 0..3 {
+                        let out = script
+                            .call("run", &[Value::int(id)], options.clone())
+                            .unwrap();
+                        assert_eq!(
+                            out.value.to_string(),
+                            format!("[nil, true, {id}, [0, {id}]]")
+                        );
+                    }
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+    });
+    let scalar_out = engine
+        .compile("def check(v: int) -> int; cap.put(v); cap.notes << v; cap.get().as(int); end")
+        .unwrap()
+        .call("check", &[Value::int(9)], options.clone())
+        .unwrap();
+    assert_eq!(scalar_out.value.as_int(), Some(9));
+    assert_eq!(scalar_out.stats.retained_memory_bytes, 0);
+
+    // A saved namespace returned from a declared from_value grant keeps its
+    // expired grant and cannot be authorized by re-declaring it as from_value.
+    let saver = engine.compile("def save -> any; cap; end").unwrap();
+    for unlimited in [false, true] {
+        let mut save_opts = options.clone();
+        if unlimited {
+            save_opts.limits.memory_bytes = None;
+        }
+        let saved = saver.call("save", &[], save_opts).unwrap().value;
+        let regranted = Capability::from_value("saved", saved);
+        let mut receiver = Engine::new();
+        receiver.declare_capability(&regranted).unwrap();
+        let user = receiver
+            .compile("def use -> any; saved.get(); end")
+            .unwrap();
+        let mut use_opts = CallOptions {
+            capabilities: vec![regranted],
+            ..CallOptions::default()
+        };
+        if unlimited {
+            use_opts.limits.memory_bytes = None;
+        }
+        let error = user.call("use", &[], use_opts).unwrap_err();
+        assert!(
+            error.message.contains("was not granted to this call"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn factory_runs_once_per_call_even_when_unused_or_shadowed_by_from_value_or_global() {
+    let from_val = Capability::from_value(
+        "sms",
+        Value::object(vec![(
+            b"deliver".to_vec(),
+            HostMethod::new("sms.deliver", |ctx, _, _| ctx.bytes(b"from_value")).value(),
+        )]),
+    );
+    let mut engine = Engine::new();
+    engine.declare_capability(&from_val).unwrap();
+    let unused = engine.compile("7").unwrap();
+    let used = engine.compile("sms.deliver()").unwrap();
+
+    // 1. Factory runs once even when script never references the capability.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    let factory = Capability::new("sms", move |_| {
+        observed.fetch_add(1, Ordering::Relaxed);
+        Ok(Value::object(vec![(
+            b"deliver".to_vec(),
+            HostMethod::new("sms.deliver", |ctx, _, _| ctx.bytes(b"factory")).value(),
+        )]))
+    });
+    let out = unused
+        .run(CallOptions {
+            capabilities: vec![factory.clone()],
+            ..CallOptions::default()
+        })
+        .unwrap();
+    assert_eq!(out.value.as_int(), Some(7));
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+    // 2. Factory followed by declared from_value: factory still runs once, from_value wins.
+    let out = used
+        .run(CallOptions {
+            capabilities: vec![factory.clone(), from_val.clone()],
+            ..CallOptions::default()
+        })
+        .unwrap();
+    assert_eq!(out.value.as_bytes(), Some(b"from_value".as_slice()));
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+    // 3. Declared from_value followed by factory: factory runs once and wins.
+    let out = used
+        .run(CallOptions {
+            capabilities: vec![from_val.clone(), factory.clone()],
+            ..CallOptions::default()
+        })
+        .unwrap();
+    assert_eq!(out.value.as_bytes(), Some(b"factory".as_slice()));
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
+
+    // 4. Factory shadowed by explicit global: factory still runs once, global wins.
+    let out = used
+        .run(CallOptions {
+            globals: [(
+                "sms".into(),
+                Value::object(vec![(
+                    b"deliver".to_vec(),
+                    HostMethod::new("sms.deliver", |ctx, _, _| ctx.bytes(b"global")).value(),
+                )]),
+            )]
+            .into(),
+            capabilities: vec![factory],
+            ..CallOptions::default()
+        })
+        .unwrap();
+    assert_eq!(out.value.as_bytes(), Some(b"global".as_slice()));
+    assert_eq!(calls.load(Ordering::Relaxed), 4);
+}
+
+#[test]
+fn shadowed_and_declared_validation_errors_stay_visible_at_call_entry() {
+    let effects = Arc::new(AtomicUsize::new(0));
+    let observed = effects.clone();
+    let valid = declared();
+    let mut engine = Engine::new();
+    engine.declare_capability(&valid).unwrap();
+    engine.register("effect", move |_, _| {
+        observed.fetch_add(1, Ordering::Relaxed);
+        Ok(Value::nil())
+    });
+    // The script never references `sms`, so any error must fire at call entry
+    // before the module initializer calls `effect()`.
+    let script = engine.compile("module M; C = effect(); end; 7").unwrap();
+
+    // 1. Earlier invalid from_value (detached callable in array or plain hash)
+    // shadowed by a valid declared from_value still fails at call entry.
+    for detached in [
+        Value::array(vec![echo().value()]),
+        Value::hash(vec![(b"deliver".to_vec(), echo().value())]),
+    ] {
+        let error = script
+            .run(CallOptions {
+                capabilities: vec![Capability::from_value("sms", detached), valid.clone()],
+                ..CallOptions::default()
+            })
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Type, "{error}");
+        assert!(
+            error.message.contains("cannot be used as a value"),
+            "{error}"
+        );
+        assert_eq!(effects.load(Ordering::Relaxed), 0);
+    }
+
+    // 2. Valid declared from_value followed by mismatched from_value fails at call entry.
+    let wrong = Capability::from_value("sms", Value::int(1));
+    let error = script
+        .run(CallOptions {
+            capabilities: vec![valid.clone(), wrong.clone()],
+            ..CallOptions::default()
+        })
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Type, "{error}");
+    assert!(
+        error.message.contains("must be an object with the members"),
+        "{error}"
+    );
+    assert_eq!(effects.load(Ordering::Relaxed), 0);
+
+    // 3. Re-declaring the capability with a different shape invalidates an older
+    // from_value template validated by the earlier declaration.
+    let mut replaced_engine = Engine::new();
+    replaced_engine.declare_capability(&valid).unwrap();
+    replaced_engine
+        .declare_capability(&Capability::from_value(
+            "sms",
+            Value::object(vec![
+                (b"deliver".to_vec(), echo().value()),
+                (b"region".to_vec(), Value::bytes("eu")),
+            ]),
+        ))
+        .unwrap();
+    let observed_replaced = effects.clone();
+    replaced_engine.register("effect", move |_, _| {
+        observed_replaced.fetch_add(1, Ordering::Relaxed);
+        Ok(Value::nil())
+    });
+    let replaced_script = replaced_engine
+        .compile("module M; C = effect(); end; 7")
+        .unwrap();
+    let error = replaced_script
+        .run(CallOptions {
+            capabilities: vec![valid.clone()],
+            ..CallOptions::default()
+        })
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Type, "{error}");
+    assert!(error.message.contains("lacks the member region"), "{error}");
+    assert_eq!(effects.load(Ordering::Relaxed), 0);
+
+    // 4. A detached-callable from_value declared directly on the engine is still
+    // rejected at call entry by exports::check.
+    let detached_cap = Capability::from_value("bad", Value::array(vec![echo().value()]));
+    let mut bad_engine = Engine::new();
+    bad_engine.declare_capability(&detached_cap).unwrap();
+    let observed_bad = effects.clone();
+    bad_engine.register("effect", move |_, _| {
+        observed_bad.fetch_add(1, Ordering::Relaxed);
+        Ok(Value::nil())
+    });
+    let bad_script = bad_engine
+        .compile("module M; C = effect(); end; 7")
+        .unwrap();
+    let error = bad_script
+        .run(CallOptions {
+            capabilities: vec![detached_cap],
+            ..CallOptions::default()
+        })
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Type, "{error}");
+    assert!(
+        error.message.contains("cannot be used as a value"),
+        "{error}"
+    );
+    assert_eq!(effects.load(Ordering::Relaxed), 0);
+
+    // 5. Detached-callable from_value shadowed by a valid explicit global still
+    // fails at call entry.
+    let error = script
+        .run(CallOptions {
+            globals: [(
+                "sms".into(),
+                Value::object(vec![(b"deliver".to_vec(), echo().value())]),
+            )]
+            .into(),
+            capabilities: vec![Capability::from_value(
+                "sms",
+                Value::array(vec![echo().value()]),
+            )],
+            ..CallOptions::default()
+        })
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Type, "{error}");
+    assert!(
+        error.message.contains("cannot be used as a value"),
+        "{error}"
+    );
+    assert_eq!(effects.load(Ordering::Relaxed), 0);
+
+    // 6. Earlier factory error precedes a later declared-shape error.
+    let failing_factory = Capability::new("sms", |_| {
+        Err(Error::new(ErrorKind::Runtime, "first factory failed"))
+    });
+    let error = script
+        .run(CallOptions {
+            capabilities: vec![failing_factory, wrong],
+            ..CallOptions::default()
+        })
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Runtime, "{error}");
+    assert!(error.message.contains("first factory failed"), "{error}");
+    assert_eq!(effects.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn declared_from_value_respects_quotas_aliasing_and_reassignment() {
+    let cap = declared();
+    let mut engine = Engine::new();
+    engine.declare_capability(&cap).unwrap();
+    engine
+        .set_module_sources([("m.vibe".into(), "def sms -> int; 99; end".into())].into())
+        .unwrap();
+
+    // 1. Quotas, cancellation, and deadline still stop entry before script code.
+    let plain = engine.compile("7").unwrap();
+    for failure in [
+        ErrorKind::Cancelled,
+        ErrorKind::Deadline,
+        ErrorKind::Memory,
+        ErrorKind::Steps,
+    ] {
+        let mut opts = CallOptions {
+            capabilities: vec![cap.clone()],
+            ..CallOptions::default()
+        };
+        match failure {
+            ErrorKind::Cancelled => opts.cancellation.cancel(),
+            ErrorKind::Deadline => opts.deadline = Some(std::time::Instant::now()),
+            ErrorKind::Memory => opts.limits.memory_bytes = Some(0),
+            ErrorKind::Steps => opts.limits.steps = Some(0),
+            _ => unreachable!(),
+        }
+        assert_eq!(plain.run(opts).unwrap_err().kind, failure);
+    }
+
+    // 2. Accessing the capability accounts full import memory and enforces tight limits.
+    let used = engine.compile("sms.deliver(1); 7").unwrap();
+    let baseline = used
+        .run(CallOptions {
+            capabilities: vec![cap.clone()],
+            ..CallOptions::default()
+        })
+        .unwrap();
+    assert_eq!(baseline.value.as_int(), Some(7));
+    assert_eq!(baseline.stats.retained_memory_bytes, 0);
+    let mut tight = CallOptions {
+        capabilities: vec![cap.clone()],
+        ..CallOptions::default()
+    };
+    tight.limits.memory_bytes = Some(baseline.stats.peak_memory_bytes - 1);
+    assert_eq!(used.run(tight).unwrap_err().kind, ErrorKind::Memory);
+
+    // 3. Returning the capability retains its memory in stats.
+    let returned = engine
+        .compile("sms")
+        .unwrap()
+        .run(CallOptions {
+            capabilities: vec![cap.clone()],
+            ..CallOptions::default()
+        })
+        .unwrap();
+    assert!(returned.stats.retained_memory_bytes > 0);
+
+    // 4. A required module exporting the same name does not overwrite an unreferenced declared from_value.
+    let required = engine
+        .compile("require(\"m\"); sms.deliver(5)")
+        .unwrap()
+        .run(CallOptions {
+            capabilities: vec![cap],
+            allow_require: true,
+            ..CallOptions::default()
+        })
+        .unwrap();
+    assert_eq!(required.value.to_string(), "[5]");
+
+    // 5. Data from_value capabilities support direct reassignment and compound updates.
+    let data = Capability::from_value("count", Value::int(10));
+    let mut data_engine = Engine::new();
+    data_engine.declare_capability(&data).unwrap();
+    let assign_first = data_engine.compile("count = 99; count").unwrap();
+    assert_eq!(
+        assign_first
+            .run(CallOptions {
+                capabilities: vec![data.clone()],
+                ..CallOptions::default()
+            })
+            .unwrap()
+            .value
+            .as_int(),
+        Some(99)
+    );
+    let compound = data_engine.compile("count += 5; count").unwrap();
+    assert_eq!(
+        compound
+            .run(CallOptions {
+                capabilities: vec![data],
+                ..CallOptions::default()
+            })
+            .unwrap()
+            .value
+            .as_int(),
+        Some(15)
+    );
+}
