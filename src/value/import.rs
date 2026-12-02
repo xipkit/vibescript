@@ -120,7 +120,7 @@ impl Keys {
         let Kind::Bytes(bytes) = &key.0 else {
             return ctx.import_scalar(key);
         };
-        if ctx.owns(bytes.charge()) || bytes.data().len() > Self::LENGTH {
+        if bytes.is_inline() || ctx.owns(bytes.charge()) || bytes.data().len() > Self::LENGTH {
             return ctx.import_scalar(key);
         }
         let slot = crate::numeric::hash_word(
@@ -132,7 +132,7 @@ impl Keys {
                 }),
         ) % Self::SLOTS;
         if let Some(Some(imported)) = self.slots.data.get(slot) {
-            if imported.as_bytes() == Some(bytes.data().as_slice()) {
+            if imported.as_bytes() == Some(bytes.data()) {
                 return Ok(imported.clone());
             }
         }

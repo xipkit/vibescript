@@ -93,7 +93,7 @@ fn cancelled_before_import_never_invokes_host() {
 #[test]
 fn shared_inputs_charge_spare_capacity_and_release_it_for_small_results() {
     let mut bytes = Vec::with_capacity(65536);
-    bytes.extend_from_slice(b"hello");
+    bytes.extend_from_slice(b"hello, long input");
     let capacity = bytes.capacity();
     let input = Value::bytes(bytes);
     let script = Engine::new()

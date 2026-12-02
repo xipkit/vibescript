@@ -269,7 +269,7 @@ fn replace(
             }
             size += piece.len();
             ctx.work_bytes(piece.len())?;
-            ctx.check_memory(Bytes::header_bytes() + size)
+            ctx.check_memory(Bytes::buffered_bytes(size))
         },
     )?;
     if !matched {

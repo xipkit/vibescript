@@ -215,7 +215,7 @@ impl Regex {
         let mut size = 0;
         self.render(ctx, |ctx, piece| {
             size += piece.len();
-            ctx.check_memory(crate::value::Bytes::header_bytes() + size)
+            ctx.check_memory(crate::value::Bytes::buffered_bytes(size))
         })?;
         let mut bytes = Buffer::with_capacity(ctx, size)?;
         self.render(ctx, |ctx, piece| bytes.extend(ctx, piece))?;
@@ -279,7 +279,7 @@ impl Constructor {
             return Regex::compile(ctx, args.at(0)?.clone(), 0, self.name());
         }
         if self == Self::Union && args.is_empty() {
-            return Regex::compile(ctx, Value::bytes(b"[^\\s\\S]"), 0, self.name());
+            return Regex::compile(ctx, Value::bytes_from_slice(b"[^\\s\\S]"), 0, self.name());
         }
         let limit = if self == Self::Union {
             super::MAX_PATTERN

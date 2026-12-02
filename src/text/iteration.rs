@@ -147,7 +147,7 @@ pub(crate) fn lines(ctx: &mut CallContext, receiver: &Value) -> Result<Value> {
         let copy = if position == 0 && end == bytes.len() {
             0
         } else {
-            Bytes::header_bytes().saturating_add(end - position)
+            Bytes::storage_bytes(end - position)
         };
         let Some(next) = projected
             .checked_add(copy)
@@ -181,8 +181,7 @@ mod tests {
         let mut ctx = CallContext::new(CallOptions::default());
         let input = ctx.bytes(b"a\r\nb\xff").unwrap();
         let baseline = ctx.stats().retained_memory_bytes;
-        let storage =
-            Heap::<Value>::header_bytes() + 2 * (size_of::<Value>() + Bytes::header_bytes()) + 5;
+        let storage = Heap::<Value>::header_bytes() + 2 * size_of::<Value>();
         ctx.options.limits.memory_bytes = Some(baseline + storage);
         let output = lines(&mut ctx, &input).unwrap();
         let rows = output.as_array().unwrap();
@@ -193,7 +192,11 @@ mod tests {
         drop(output);
         assert_eq!(ctx.stats().retained_memory_bytes, baseline);
 
-        for bytes in [b"".as_slice(), b"tail", b"line\n"] {
+        for bytes in [
+            b"".as_slice(),
+            b"long tail without newline",
+            b"long whole line\n",
+        ] {
             let mut ctx = CallContext::new(CallOptions::default());
             let input = ctx.bytes(bytes).unwrap();
             let baseline = ctx.stats().retained_memory_bytes;
@@ -217,7 +220,7 @@ mod tests {
         let mut ctx = CallContext::new(CallOptions::default());
         let input = ctx.bytes(&vec![b'\n'; 8192]).unwrap();
         let baseline = ctx.stats();
-        ctx.options.limits.memory_bytes = Some(baseline.retained_memory_bytes + 16384);
+        ctx.options.limits.memory_bytes = Some(baseline.retained_memory_bytes + 4096);
         assert_eq!(lines(&mut ctx, &input).unwrap_err().kind, ErrorKind::Memory);
         assert_eq!(ctx.stats().peak_memory_bytes, baseline.peak_memory_bytes);
         assert_eq!(
@@ -231,21 +234,21 @@ mod tests {
     #[test]
     fn discarded_callback_results_are_released_before_the_next_line() {
         let mut ctx = CallContext::new(CallOptions::default());
-        let input = ctx.bytes(b"aaa\nbbb\n").unwrap();
+        let input = ctx.bytes(b"aaaaaaaaaaaaaaa\nbbbbbbbbbbbbbbb\n").unwrap();
         let baseline = ctx.stats().retained_memory_bytes;
         let mut driver = Driver::new(&mut ctx, "each_line", &input, &[], false, true)
             .unwrap()
             .unwrap();
-        ctx.options.limits.memory_bytes = Some(baseline + Bytes::header_bytes() + 4);
+        ctx.options.limits.memory_bytes = Some(baseline + Bytes::header_bytes() + 16);
         let Progress::Yield([first, _, _], 1) = driver.advance(&mut ctx, None).unwrap() else {
             panic!()
         };
-        assert_eq!(first.as_bytes().unwrap(), b"aaa\n");
+        assert_eq!(first.as_bytes().unwrap(), b"aaaaaaaaaaaaaaa\n");
         let Progress::Yield([second, _, _], 1) = driver.advance(&mut ctx, Some(first)).unwrap()
         else {
             panic!()
         };
-        assert_eq!(second.as_bytes().unwrap(), b"bbb\n");
+        assert_eq!(second.as_bytes().unwrap(), b"bbbbbbbbbbbbbbb\n");
         assert!(matches!(
             driver.advance(&mut ctx, Some(second)).unwrap(),
             Progress::Done(_)
@@ -253,19 +256,19 @@ mod tests {
         assert_eq!(ctx.stats().retained_memory_bytes, baseline);
         assert_eq!(
             ctx.stats().peak_memory_bytes,
-            baseline + Bytes::header_bytes() + 4
+            baseline + Bytes::header_bytes() + 16
         );
     }
 
     #[test]
     fn a_retained_line_counts_against_the_next_yield() {
         let mut ctx = CallContext::new(CallOptions::default());
-        let input = ctx.bytes(b"aaa\nbbb\n").unwrap();
+        let input = ctx.bytes(b"aaaaaaaaaaaaaaa\nbbbbbbbbbbbbbbb\n").unwrap();
         let baseline = ctx.stats().retained_memory_bytes;
         let mut driver = Driver::new(&mut ctx, "each_line", &input, &[], false, true)
             .unwrap()
             .unwrap();
-        ctx.options.limits.memory_bytes = Some(baseline + Bytes::header_bytes() + 4);
+        ctx.options.limits.memory_bytes = Some(baseline + Bytes::header_bytes() + 16);
         let Progress::Yield([first, _, _], 1) = driver.advance(&mut ctx, None).unwrap() else {
             panic!()
         };
@@ -273,7 +276,7 @@ mod tests {
         assert_eq!(error.kind, ErrorKind::Memory);
         assert_eq!(
             ctx.stats().retained_memory_bytes,
-            baseline + Bytes::header_bytes() + 4
+            baseline + Bytes::header_bytes() + 16
         );
         drop(first);
         assert_eq!(ctx.stats().retained_memory_bytes, baseline);

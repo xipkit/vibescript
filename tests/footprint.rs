@@ -78,6 +78,38 @@ fn service_footprint_stays_bounded() {
         "calls retain buffers after a large result is dropped"
     );
 
+    engine.register("check_inline_storage", |ctx, _| {
+        for length in [0, 1, 13, 14, 15] {
+            let data = black_box(&[0xff; 15][..length]);
+            for constructor in [Value::bytes_from_slice, Value::symbol_from_slice] {
+                let before = allocations::snapshot()[0];
+                let value = black_box(constructor(data));
+                let built = allocations::snapshot()[0];
+                let imported = ctx.import(&value)?;
+                let copy = black_box(imported.clone());
+                assert_eq!(copy.as_bytes(), Some(data));
+                drop((value, imported, copy));
+                let after = allocations::snapshot()[0];
+                assert_eq!(built - before, if length <= 14 { 0 } else { 3 });
+                assert_eq!(after - built, usize::from(length > 14));
+            }
+            let before = allocations::snapshot()[0];
+            let value = ctx.bytes(data)?;
+            assert_eq!(value.as_bytes(), Some(data));
+            drop(value);
+            assert_eq!(
+                allocations::snapshot()[0] - before,
+                if length <= 14 { 0 } else { 2 }
+            );
+        }
+        Ok(Value::nil())
+    });
+    engine
+        .compile("check_inline_storage()")
+        .unwrap()
+        .run(CallOptions::default())
+        .unwrap();
+
     rescued_backtraces_escape_filenames_without_uncharged_copies();
 }
 

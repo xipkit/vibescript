@@ -7,6 +7,10 @@ pub(crate) struct Bytes(crate::value::Bytes);
 
 impl Bytes {
     pub fn new(work: &dyn Work, bytes: Buffer<u8>) -> Result<Self> {
+        if let Some(inline) = crate::value::Bytes::inline(&bytes) {
+            work.checkpoint()?;
+            return Ok(Self(inline));
+        }
         let header = work.reserve(crate::value::Bytes::shared_header_bytes())?;
         let (data, storage) = bytes.into_parts();
         Ok(Self(crate::value::Bytes::shared_from_parts(
@@ -15,6 +19,11 @@ impl Bytes {
     }
 
     pub fn from_slice(work: &dyn Work, bytes: &[u8]) -> Result<Self> {
+        if let Some(inline) = crate::value::Bytes::inline(bytes) {
+            work.checkpoint()?;
+            work.bytes(bytes.len())?;
+            return Ok(Self(inline));
+        }
         Self::new(work, Buffer::from_slice(work, bytes)?)
     }
 
@@ -35,7 +44,7 @@ impl Deref for Bytes {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
-        self.0.data().as_slice()
+        self.0.data()
     }
 }
 
@@ -194,7 +203,7 @@ mod tests {
             let mut context = CallContext::new(CallOptions::default());
             let memory = context.identity();
             let work = Meter::new(&mut context);
-            let bytes = Bytes::from_slice(&work, b"shared payload").unwrap();
+            let bytes = Bytes::from_slice(&work, b"shared payload on heap").unwrap();
             let retained = work.0.borrow().stats().retained_memory_bytes;
             assert!(retained >= bytes.len() + crate::value::Bytes::shared_header_bytes());
             let alias = bytes.clone();
@@ -209,7 +218,7 @@ mod tests {
             assert_eq!(work.0.borrow().stats().retained_memory_bytes, 0);
             drop(context);
             assert_eq!(Arc::strong_count(&memory), 1);
-            assert_eq!(compiled.as_bytes().unwrap(), b"shared payload");
+            assert_eq!(compiled.as_bytes().unwrap(), b"shared payload on heap");
         }
     }
 
@@ -218,9 +227,9 @@ mod tests {
         for kind in [ErrorKind::Memory, ErrorKind::Cancelled, ErrorKind::Deadline] {
             let mut context = CallContext::new(CallOptions::default());
             let work = Meter::new(&mut context);
-            let bytes = Buffer::from_slice(&work, b"payload").unwrap();
+            let bytes = Buffer::from_slice(&work, b"payload on heap").unwrap();
             match kind {
-                ErrorKind::Memory => work.0.borrow_mut().options.limits.memory_bytes = Some(7),
+                ErrorKind::Memory => work.0.borrow_mut().options.limits.memory_bytes = Some(15),
                 ErrorKind::Cancelled => work.0.borrow().cancellation().cancel(),
                 ErrorKind::Deadline => {
                     work.0.borrow_mut().options.deadline = Some(Instant::now());

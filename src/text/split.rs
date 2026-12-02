@@ -45,7 +45,7 @@ impl<'a> Split<'a> {
         };
         let mode = match args.first() {
             None | Some(Value(Kind::Nil)) => Mode::Whitespace,
-            Some(Value(Kind::Bytes(bytes))) => match bytes.data().as_slice() {
+            Some(Value(Kind::Bytes(bytes))) => match bytes.data() {
                 b" " => Mode::Whitespace,
                 b"" => Mode::Characters,
                 other => Mode::Literal(other),
@@ -202,7 +202,7 @@ pub(crate) fn call(ctx: &mut CallContext, receiver: &Value, args: &[Value]) -> R
     let Kind::Bytes(bytes) = &receiver.0 else {
         return Err(Error::new(ErrorKind::Type, "split requires a string"));
     };
-    let text = bytes.data().as_slice();
+    let text = bytes.data();
     let split = Split::new(ctx, text, args)?;
     let mut count = 0usize;
     let mut pending = 0usize;
@@ -217,10 +217,10 @@ pub(crate) fn call(ctx: &mut CallContext, receiver: &Value, args: &[Value]) -> R
         let copy = if start == 0 && end == text.len() {
             0
         } else {
-            Bytes::header_bytes() + end - start
+            Bytes::storage_bytes(end - start)
         };
         let next = pending
-            .checked_mul(size_of::<Value>() + Bytes::header_bytes())
+            .checked_mul(size_of::<Value>())
             .and_then(|n| n.checked_add(copy))
             .and_then(|n| n.checked_add(size_of::<Value>()))
             .and_then(|n| projected.checked_add(n));
@@ -260,9 +260,7 @@ mod tests {
             let input = ctx.bytes(b"a,,b,").unwrap();
             let separator = ctx.bytes(b",").unwrap();
             let baseline = ctx.stats();
-            let storage = Heap::<Value>::header_bytes()
-                + 3 * (size_of::<Value>() + Bytes::header_bytes())
-                + 2;
+            let storage = Heap::<Value>::header_bytes() + 3 * size_of::<Value>();
             let scratch = size_of::<usize>();
             ctx.options.limits.memory_bytes =
                 Some(baseline.retained_memory_bytes + storage + scratch - usize::from(short));
@@ -299,7 +297,7 @@ mod tests {
                 drop(output);
                 drop(input);
                 drop(separator);
-                assert_eq!(ctx.stats().retained_memory_bytes, Bytes::header_bytes() + 1);
+                assert_eq!(ctx.stats().retained_memory_bytes, 0);
                 assert_eq!(first.as_bytes().unwrap(), b"a");
                 drop(first);
                 assert_eq!(ctx.stats().retained_memory_bytes, 0);
@@ -345,9 +343,13 @@ mod tests {
     #[test]
     fn whole_input_results_reuse_bytes_without_unnecessary_search_storage() {
         for (text, separator, limit) in [
-            (b"abc".as_slice(), b"abcdef".as_slice(), 0),
-            (b" a b ", b"a", 1),
-            (b"abc", b"", 1),
+            (
+                b"long string input".as_slice(),
+                b"longer separator string".as_slice(),
+                0,
+            ),
+            (b" long string input ", b"a", 1),
+            (b"long string input", b"", 1),
         ] {
             let mut ctx = CallContext::new(CallOptions::default());
             let input = ctx.bytes(text).unwrap();

@@ -25,7 +25,11 @@ fn unary_plus_preserves_raw_bytes_and_accounted_backing_storage() {
             .call("run", std::slice::from_ref(&input), CallOptions::default())
             .unwrap();
         assert_eq!(output.value.as_bytes(), Some(expected));
-        assert_eq!(output.value.as_bytes().unwrap().as_ptr(), expected.as_ptr());
+        if expected.len() <= 14 {
+            assert_eq!(output.stats.retained_memory_bytes, 0);
+        } else {
+            assert_eq!(output.value.as_bytes().unwrap().as_ptr(), expected.as_ptr());
+        }
         assert_eq!(output.stats.steps, plain.stats.steps + 1);
         assert_eq!(
             output.stats.peak_memory_bytes,

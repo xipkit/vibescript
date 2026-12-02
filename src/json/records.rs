@@ -260,8 +260,10 @@ impl<'a> Records<'a> {
                 let Some(Value(Kind::Bytes(name))) = record.fields.get(field) else {
                     continue;
                 };
-                let same =
-                    |value: &Value| matches!(&value.0, Kind::Bytes(other) if name.ptr_eq(other));
+                let Some(count) = name.strong_count() else {
+                    continue;
+                };
+                let same = |value: &Value| matches!(&value.0, Kind::Bytes(other) if name.same_storage(other));
                 let fields = self
                     .entries()
                     .flat_map(|record| {
@@ -276,7 +278,7 @@ impl<'a> Records<'a> {
                     .filter(|value| same(value))
                     .count();
                 if let Some(discard) = discard.get_mut(slot * FIELD_CHUNK + field) {
-                    *discard = name.strong_count() == fields + cached;
+                    *discard = count == fields + cached;
                 }
             }
         }
@@ -564,7 +566,7 @@ mod tests {
 
     #[test]
     fn escaped_names_adopt_keys_cached_through_open_shape_extras() {
-        let mut record = shape(&["id"], true);
+        let mut record = shape(&["identifier_field"], true);
         let TypeKind::Shape(fields, _) = &mut record.kind else {
             panic!("unexpected test fixture")
         };
@@ -575,7 +577,7 @@ mod tests {
             kind: TypeKind::Array(Some(Box::new(record))),
         };
         let input = format!(
-            r#"[{{"x":{{"id":0}}}},{{"\u0069d":1}},{{"id":2}}]{}"#,
+            r#"[{{"x":{{"identifier_field":0}}}},{{"\u0069dentifier_field":1}},{{"identifier_field":2}}]{}"#,
             " ".repeat(super::super::parser::RECORD_MIN_BYTES)
         );
         let mut ctx = CallContext::new(CallOptions::default());
@@ -602,7 +604,7 @@ mod tests {
             .map(|_| Type {
                 name: "array".into(),
                 nullable: false,
-                kind: TypeKind::Array(Some(Box::new(shape(&["id"], false)))),
+                kind: TypeKind::Array(Some(Box::new(shape(&["identifier_field"], false)))),
             })
             .collect();
         let ty = Type {
@@ -610,7 +612,10 @@ mod tests {
             nullable: false,
             kind: TypeKind::Tuple(types),
         };
-        let input = padded(format!("[{}]", [r#"[{"id":1},{"id":2}]"#; 20].join(",")));
+        let input = padded(format!(
+            "[{}]",
+            [r#"[{"identifier_field":1},{"identifier_field":2}]"#; 20].join(",")
+        ));
         let mut ctx = CallContext::new(CallOptions::default());
         let (value, _) =
             crate::json::parse_typed(&mut ctx, &input, "JSON.parse_as", Some(&ty)).unwrap();
@@ -629,7 +634,7 @@ mod tests {
     fn wide_shapes_share_names_across_field_tables_and_key_cache_evictions() {
         for count in [8, 9, 16, 17, 65] {
             let names: Vec<_> = (0..count)
-                .map(|index| format!("field_{index:03}"))
+                .map(|index| format!("long_field_name_{index:03}"))
                 .collect();
             let names: Vec<_> = names.iter().map(String::as_str).collect();
             let ty = Type {
@@ -666,7 +671,7 @@ mod tests {
                 let (Kind::Bytes(first), Kind::Bytes(second)) = (&first.0.0, &second.0.0) else {
                     panic!("ordinary keys")
                 };
-                assert!(first.ptr_eq(second));
+                assert!(first.same_storage(second));
             }
             let mut ordinary = CallContext::new(CallOptions::default());
             let expected = crate::json::parse(&mut ordinary, &input).unwrap();
@@ -717,7 +722,7 @@ mod tests {
                 let (Kind::Bytes(key), Kind::Bytes(shared)) = (&key.0, &shared.0.0) else {
                     panic!("ordinary keys")
                 };
-                assert!(key.ptr_eq(shared));
+                assert!(key.same_storage(shared));
             }
         }
         let first = rows[0].as_hash().unwrap();

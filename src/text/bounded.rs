@@ -11,7 +11,7 @@ struct Output {
     bytes: Option<Buffer<u8>>,
     length: usize,
     limit: usize,
-    header: Option<usize>,
+    project: Option<fn(usize) -> usize>,
     prefix: bool,
     runes: Option<usize>,
 }
@@ -37,8 +37,8 @@ impl Output {
             output.extend(ctx, bytes)
         } else {
             ctx.work_bytes(bytes.len())?;
-            if let Some(header) = self.header {
-                ctx.check_memory(header + self.length)?;
+            if let Some(project) = self.project {
+                ctx.check_memory(project(self.length))?;
             }
             Ok(())
         }
@@ -60,7 +60,7 @@ pub(crate) fn measure(
         bytes: None,
         length: 0,
         limit,
-        header: None,
+        project: None,
         prefix,
         runes: None,
     };
@@ -73,7 +73,7 @@ pub(crate) fn measure_runes(ctx: &mut CallContext, value: &Value) -> Result<usiz
         bytes: None,
         length: 0,
         limit: usize::MAX,
-        header: None,
+        project: None,
         prefix: false,
         runes: Some(0),
     };
@@ -89,7 +89,7 @@ pub(crate) fn prefix(ctx: &mut CallContext, value: &Value, limit: usize) -> Resu
         bytes: Some(Buffer::with_capacity(ctx, length)?),
         length: 0,
         limit: length,
-        header: None,
+        project: None,
         prefix: true,
         runes: None,
     };
@@ -114,7 +114,7 @@ pub(crate) fn render(ctx: &mut CallContext, value: &Value, limit: usize) -> Resu
         bytes: None,
         length: 0,
         limit,
-        header: Some(Bytes::header_bytes()),
+        project: Some(Bytes::buffered_bytes),
         prefix: false,
         runes: None,
     };
@@ -141,7 +141,7 @@ pub(crate) fn output(
         bytes: None,
         length: 0,
         limit,
-        header: Some(0),
+        project: Some(std::convert::identity),
         prefix: false,
         runes: None,
     };
@@ -401,7 +401,7 @@ mod tests {
             assert_eq!(rendered.as_bytes().unwrap(), expected);
             assert_eq!(
                 ctx.stats().retained_memory_bytes,
-                Bytes::header_bytes() + expected.len()
+                Bytes::storage_bytes(expected.len())
             );
             drop(rendered);
             assert_eq!(ctx.stats().retained_memory_bytes, 0);
@@ -420,7 +420,7 @@ mod tests {
             bytes: None,
             length: 0,
             limit: usize::MAX,
-            header: None,
+            project: None,
             prefix: false,
             runes: None,
         };
@@ -434,7 +434,7 @@ mod tests {
             bytes: Some(Buffer::with_capacity(ctx, length)?),
             length: 0,
             limit: length,
-            header: None,
+            project: None,
             prefix: false,
             runes: None,
         };
@@ -509,7 +509,7 @@ mod tests {
         // Both passes stop once the fifth container opens: five values and five
         // opening brackets charged in each pass, nothing for the untouched levels.
         assert_eq!(ctx.stats().steps - steps, 20);
-        assert_eq!(ctx.stats().retained_memory_bytes, Bytes::header_bytes() + 5);
+        assert_eq!(ctx.stats().retained_memory_bytes, 0);
         assert_eq!(ctx.stats().peak_memory_bytes, 5 + support::peak::<()>(5));
         drop(result);
         assert_eq!(ctx.stats().retained_memory_bytes, 0);

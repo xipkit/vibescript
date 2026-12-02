@@ -4,25 +4,71 @@ use crate::{
 };
 use std::{
     ops::Deref,
-    ptr::NonNull,
     sync::{Arc, OnceLock},
 };
 
-/// One strong Arc reference, with the low address bit selecting its layout.
-/// Keeping this handle one word preserves the size of every VM value and frame.
-pub(crate) struct Bytes(NonNull<()>);
-const _: () = assert!(size_of::<Bytes>() == size_of::<usize>());
+/// A byte-aligned payload leaves one byte for Kind's discriminant. The full
+/// inline variant uses its own tag so all fourteen bytes can hold arbitrary data.
+#[derive(Clone)]
+pub(crate) struct Bytes(Repr);
 
-enum Storage<'a> {
-    Owned(&'a Owned),
-    Shared(&'a Shared),
+#[derive(Clone)]
+enum Repr {
+    Short { len: u8, data: [u8; 13] },
+    Full([u8; 14]),
+    Owned(PackedArc<Owned>),
+    Shared(PackedArc<Shared>),
 }
 
-// SAFETY: the pointer owns an Arc of Owned or Shared, both of which are Send
-// and Sync. Bytes only exposes shared references and atomic Arc operations.
-unsafe impl Send for Bytes {}
-// SAFETY: as above, all access is immutable or synchronized by Arc/OnceLock.
-unsafe impl Sync for Bytes {}
+/// One Arc ownership pointer. Only the slot is unaligned. Copy the pointer
+/// out by value before accessing the naturally aligned allocation.
+#[repr(C, packed)]
+struct PackedArc<T>(*const T);
+
+impl<T> PackedArc<T> {
+    fn new(value: T) -> Self {
+        Self(Arc::into_raw(Arc::new(value)))
+    }
+
+    fn strong_count(&self) -> usize {
+        // SAFETY: self owns one strong reference. Reading the count cannot
+        // unwind, and into_raw returns that same reference to this handle.
+        let arc = unsafe { Arc::from_raw(self.0) };
+        let count = Arc::strong_count(&arc);
+        let returned = Arc::into_raw(arc);
+        debug_assert!(std::ptr::eq(returned, self.0));
+        count
+    }
+}
+
+impl<T> Deref for PackedArc<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        // SAFETY: self keeps the Arc allocation alive throughout this borrow.
+        unsafe { &*self.0 }
+    }
+}
+
+impl<T> Clone for PackedArc<T> {
+    fn clone(&self) -> Self {
+        // SAFETY: self owns a live Arc reference, the copy owns the increment.
+        unsafe { Arc::increment_strong_count(self.0) };
+        Self(self.0)
+    }
+}
+
+impl<T> Drop for PackedArc<T> {
+    fn drop(&mut self) {
+        // SAFETY: consume the single strong reference this slot owns.
+        drop(unsafe { Arc::from_raw(self.0) });
+    }
+}
+
+// SAFETY: accesses have the same ownership and synchronization as Arc<T>.
+unsafe impl<T: Send + Sync> Send for PackedArc<T> {}
+// SAFETY: shared handles expose only shared borrows and atomic Arc operations.
+unsafe impl<T: Send + Sync> Sync for PackedArc<T> {}
 
 #[derive(Debug)]
 struct Owned {
@@ -35,7 +81,7 @@ struct Owned {
     clippy::rc_buffer,
     reason = "Data::shared moves the existing Vec in where Arc<[u8]> would copy it, and budgets charge its capacity"
 )]
-pub(crate) type SharedBuffer = Arc<Vec<u8>>;
+type SharedBuffer = Arc<Vec<u8>>;
 
 #[derive(Debug)]
 struct Shared {
@@ -44,64 +90,59 @@ struct Shared {
 }
 
 impl Bytes {
-    #[inline]
-    fn owned(value: Owned) -> Self {
-        const { assert!(align_of::<Owned>() >= 2) };
-        let pointer = Arc::into_raw(Arc::new(value)).cast_mut().cast();
-        // SAFETY: Arc::into_raw retains its allocation and returns a non-null
-        // ownership pointer, including provenance for Arc's reference counts.
-        Self(unsafe { NonNull::new_unchecked(pointer) })
-    }
+    pub(crate) const INLINE_CAPACITY: usize = 14;
 
     #[inline]
-    fn shared_value(value: Shared) -> Self {
-        const { assert!(align_of::<Shared>() >= 2) };
-        let pointer = Arc::into_raw(Arc::new(value)).cast_mut().cast();
-        // SAFETY: as in owned, this is a non-null Arc ownership pointer.
-        let pointer = unsafe { NonNull::new_unchecked(pointer) };
-        Self(pointer.map_addr(|address| address | 1))
-    }
-
-    #[inline]
-    fn is_shared(&self) -> bool {
-        self.0.addr().get() & 1 != 0
-    }
-
-    #[inline]
-    fn pointer(&self) -> *mut () {
-        self.0.as_ptr().map_addr(|address| address & !1)
-    }
-
-    #[inline]
-    fn storage(&self) -> Storage<'_> {
-        // SAFETY: constructors tag only Shared pointers and preserve provenance.
-        // This handle keeps the correctly typed Arc allocation alive for self's
-        // borrow, and neither layout can change after construction.
-        unsafe {
-            if self.is_shared() {
-                Storage::Shared(&*self.pointer().cast::<Shared>())
-            } else {
-                Storage::Owned(&*self.pointer().cast::<Owned>())
+    pub(crate) fn inline(bytes: &[u8]) -> Option<Self> {
+        let repr = match bytes.len() {
+            0..=13 => {
+                let mut data = [0; 13];
+                for (slot, &byte) in data.iter_mut().zip(bytes) {
+                    *slot = byte;
+                }
+                Repr::Short {
+                    len: u8::try_from(bytes.len()).ok()?,
+                    data,
+                }
             }
+            14 => Repr::Full(bytes.try_into().ok()?),
+            _ => return None,
+        };
+        Some(Self(repr))
+    }
+
+    pub(crate) fn is_inline(&self) -> bool {
+        matches!(self.0, Repr::Short { .. } | Repr::Full(_))
+    }
+
+    #[inline]
+    pub(crate) fn same_storage(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Repr::Owned(a), Repr::Owned(b)) => a.0 == b.0,
+            (Repr::Shared(a), Repr::Shared(b)) => a.0 == b.0,
+            _ => self.is_inline() && other.is_inline() && self.data() == other.data(),
         }
     }
 
-    #[inline]
-    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
-        self.0 == other.0
+    pub(crate) fn strong_count(&self) -> Option<usize> {
+        match &self.0 {
+            Repr::Owned(bytes) => Some(bytes.strong_count()),
+            Repr::Shared(bytes) => Some(bytes.strong_count()),
+            _ => None,
+        }
     }
 
-    #[inline]
-    pub(crate) fn strong_count(&self) -> usize {
-        // SAFETY: the pointer was produced by Arc::into_raw for this layout,
-        // and this handle's strong reference outlives the call.
-        unsafe {
-            if self.is_shared() {
-                strong_count(self.pointer().cast::<Shared>())
-            } else {
-                strong_count(self.pointer().cast::<Owned>())
-            }
+    pub(crate) fn storage_bytes(length: usize) -> usize {
+        if length <= Self::INLINE_CAPACITY {
+            0
+        } else {
+            length.saturating_add(Self::header_bytes())
         }
+    }
+
+    /// Peak storage for a result assembled in an exact-capacity scratch buffer.
+    pub(crate) fn buffered_bytes(length: usize) -> usize {
+        Self::storage_bytes(length).max(length)
     }
 
     pub(crate) fn header_bytes() -> usize {
@@ -115,6 +156,10 @@ impl Bytes {
     }
 
     pub(super) fn new(ctx: &mut CallContext, buffer: Buffer<u8>) -> Result<Self> {
+        if let Some(inline) = Self::inline(&buffer.data) {
+            ctx.checkpoint()?;
+            return Ok(inline);
+        }
         let header = ctx.reserve(Self::header_bytes())?;
         let (data, storage) = buffer.into_parts();
         Ok(Self::from_parts(data, storage, header))
@@ -127,10 +172,10 @@ impl Bytes {
         header: Option<Charge>,
     ) -> Self {
         Charge::merge(&mut storage, header);
-        Self::owned(Owned {
+        Self(Repr::Owned(PackedArc::new(Owned {
             data: Data::new(data),
             charge: storage,
-        })
+        })))
     }
 
     pub(crate) fn shared_from_parts(
@@ -139,36 +184,27 @@ impl Bytes {
         header: Option<Charge>,
     ) -> Self {
         Charge::merge(&mut storage, header);
-        Self::shared_value(Shared {
+        Self(Repr::Shared(PackedArc::new(Shared {
             data: Arc::new(data),
             charge: storage,
-        })
+        })))
+    }
+
+    pub(super) fn from_slice(data: &[u8]) -> Self {
+        Self::inline(data).unwrap_or_else(|| Self::shared_from_parts(data.to_vec(), None, None))
     }
 
     pub(super) fn untracked(data: Vec<u8>) -> Self {
-        Self::shared_from_parts(data, None, None)
+        Self::inline(&data).unwrap_or_else(|| Self::shared_from_parts(data, None, None))
     }
 
     #[inline]
-    pub(crate) fn data(&self) -> &Vec<u8> {
-        match self.storage() {
-            Storage::Owned(bytes) => &bytes.data,
-            Storage::Shared(bytes) => &bytes.data,
-        }
-    }
-
-    pub(crate) fn shared(&self) -> SharedBuffer {
-        match self.storage() {
-            Storage::Owned(bytes) => bytes.data.shared(),
-            Storage::Shared(bytes) => bytes.data.clone(),
-        }
-    }
-
-    #[inline]
-    pub(super) fn charge(&self) -> &Option<Charge> {
-        match self.storage() {
-            Storage::Owned(bytes) => &bytes.charge,
-            Storage::Shared(bytes) => &bytes.charge,
+    pub(crate) fn data(&self) -> &[u8] {
+        match &self.0 {
+            Repr::Short { len, data } => data.get(..usize::from(*len)).unwrap_or_default(),
+            Repr::Full(data) => data,
+            Repr::Owned(bytes) => &bytes.data,
+            Repr::Shared(bytes) => &bytes.data,
         }
     }
 
@@ -176,75 +212,61 @@ impl Bytes {
         if self.charge().is_none() {
             return self.clone();
         }
-        Self::shared_value(Shared {
-            data: self.shared(),
-            charge: None,
-        })
+        self.share(None)
+    }
+
+    pub(super) fn charge(&self) -> &Option<Charge> {
+        match &self.0 {
+            Repr::Owned(bytes) => &bytes.charge,
+            Repr::Shared(bytes) => &bytes.charge,
+            _ => &None,
+        }
+    }
+
+    fn share(&self, charge: Option<Charge>) -> Self {
+        let data = match &self.0 {
+            Repr::Owned(bytes) => bytes.data.shared(),
+            Repr::Shared(bytes) => bytes.data.clone(),
+            _ => return self.clone(),
+        };
+        Self(Repr::Shared(PackedArc::new(Shared { data, charge })))
     }
 
     /// Shares the backing allocation while keeping each call's charges independent.
     #[inline]
     pub(crate) fn import(ctx: &mut CallContext, bytes: &Self) -> Result<Self> {
-        if ctx.owns(bytes.charge()) {
+        if bytes.is_inline() || ctx.owns(bytes.charge()) {
             return Ok(bytes.clone());
         }
-        let mut storage = ctx.reserve(bytes.data().capacity())?;
+        let capacity = match &bytes.0 {
+            Repr::Owned(bytes) => bytes.data.capacity(),
+            Repr::Shared(bytes) => bytes.data.capacity(),
+            _ => return Ok(bytes.clone()),
+        };
+        let mut storage = ctx.reserve(capacity)?;
         let header = ctx.reserve(Self::shared_header_bytes())?;
         Charge::merge(&mut storage, header);
-        Ok(Self::shared_value(Shared {
-            data: bytes.shared(),
-            charge: storage,
-        }))
+        Ok(bytes.share(storage))
     }
 }
 
-/// Reads the strong count of the Arc that `pointer` stands for, leaving the
-/// reference it holds with `pointer`.
-///
-/// # Safety
-///
-/// `pointer` must come from `Arc::<T>::into_raw` and still hold the strong
-/// reference that call gave it.
-#[inline]
-unsafe fn strong_count<T>(pointer: *const T) -> usize {
-    // SAFETY: the caller guarantees that pointer holds a strong reference from
-    // Arc::into_raw. Reading the count cannot unwind, so the Arc never drops:
-    // into_raw puts that same reference straight back behind pointer.
-    let arc = unsafe { Arc::from_raw(pointer) };
-    let count = Arc::strong_count(&arc);
-    let returned = Arc::into_raw(arc);
-    debug_assert!(std::ptr::eq(returned, pointer));
-    count
-}
-
-impl Clone for Bytes {
-    #[inline]
-    fn clone(&self) -> Self {
-        // SAFETY: self keeps the tagged, correctly typed Arc allocation alive.
-        // Incrementing its count gives the returned handle its own reference.
-        unsafe {
-            if self.is_shared() {
-                Arc::increment_strong_count(self.pointer().cast::<Shared>());
-            } else {
-                Arc::increment_strong_count(self.pointer().cast::<Owned>());
-            }
-        }
-        Self(self.0)
+impl std::hash::Hash for Bytes {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.data().hash(state);
     }
 }
 
-impl Drop for Bytes {
-    #[inline]
-    fn drop(&mut self) {
-        // SAFETY: each handle owns exactly one strong reference, created by a
-        // constructor or Clone. Restore its original type before consuming it.
-        unsafe {
-            if self.is_shared() {
-                drop(Arc::from_raw(self.pointer().cast::<Shared>()));
-            } else {
-                drop(Arc::from_raw(self.pointer().cast::<Owned>()));
-            }
-        }
+impl PartialEq for Bytes {
+    fn eq(&self, other: &Self) -> bool {
+        self.data() == other.data()
+    }
+}
+
+impl Eq for Bytes {}
+
+impl std::borrow::Borrow<[u8]> for Bytes {
+    fn borrow(&self) -> &[u8] {
+        self.data()
     }
 }
 
@@ -319,37 +341,36 @@ mod tests {
             Bytes::untracked(vec![42; 1024]),
         ] {
             let address = original.data().as_ptr();
-            assert_eq!(original.strong_count(), 1);
+            assert_eq!(original.strong_count(), Some(1));
             let alias = original.clone();
-            assert!(original.ptr_eq(&alias));
-            assert_eq!(original.strong_count(), 2);
-            let shared = original.shared();
-            assert_eq!(shared.as_ptr(), address);
+            assert!(original.same_storage(&alias));
+            assert_eq!(original.strong_count(), Some(2));
+            let shared = original.share(None);
+            assert_eq!(shared.data().as_ptr(), address);
             drop(original);
-            assert_eq!(alias.strong_count(), 1);
+            assert_eq!(alias.strong_count(), Some(1));
             drop(alias);
-            assert_eq!(shared.as_slice(), &[42; 1024]);
+            assert_eq!(shared.data(), &[42; 1024]);
         }
     }
 
     #[test]
     fn failed_import_releases_its_reservation_without_promoting_storage() {
-        for length in [0, 7, 4096] {
+        for length in [15, 64, 4096] {
             let original = Bytes::from_parts(vec![42; length], None, None);
             let mut options = crate::CallOptions::default();
-            options.limits.memory_bytes =
-                Some(original.data().capacity() + Bytes::shared_header_bytes() - 1);
+            options.limits.memory_bytes = Some(length + Bytes::shared_header_bytes() - 1);
             let mut ctx = CallContext::new(options);
             assert_eq!(
                 Bytes::import(&mut ctx, &original).unwrap_err().kind,
                 crate::ErrorKind::Memory
             );
             assert_eq!(ctx.stats().retained_memory_bytes, 0);
-            let Storage::Owned(bytes) = original.storage() else {
+            let Repr::Owned(bytes) = &original.0 else {
                 panic!("runtime storage");
             };
             assert!(bytes.data.shared.get().is_none());
-            assert_eq!(original.data().as_slice(), vec![42; length]);
+            assert_eq!(original.data(), vec![42; length]);
         }
     }
 
@@ -364,7 +385,7 @@ mod tests {
                 let memory = ctx.identity();
                 let imported = Bytes::import(&mut ctx, &original).unwrap();
                 let alias = Bytes::import(&mut ctx, &imported).unwrap();
-                assert!(alias.ptr_eq(&imported));
+                assert!(alias.same_storage(&imported));
                 (alias, memory)
             }
         }));
@@ -372,7 +393,7 @@ mod tests {
         for (imported, memory) in imports {
             assert!(Arc::strong_count(&memory) > 1);
             assert_eq!(imported.data().as_ptr(), address);
-            assert_eq!(imported.data().as_slice(), &[42; 8192]);
+            assert_eq!(imported.data(), &[42; 8192]);
             drop(imported);
             assert_eq!(Arc::strong_count(&memory), 1);
         }

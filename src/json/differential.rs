@@ -14,9 +14,9 @@ fn repeated_short_strings_share_values_without_retaining_the_document() {
         let crate::value::Kind::Bytes(bytes) = &value.0 else {
             panic!("string")
         };
-        assert!(first.ptr_eq(bytes));
-        assert_eq!(bytes.data().as_slice(), b"api");
-        assert_eq!(bytes.data().capacity(), 3);
+        assert!(first.same_storage(bytes));
+        assert_eq!(bytes.data(), b"api");
+        assert!(bytes.is_inline());
     }
     drop(parsed);
     assert_eq!(ctx.stats().retained_memory_bytes, 0);
@@ -24,7 +24,8 @@ fn repeated_short_strings_share_values_without_retaining_the_document() {
 
 #[test]
 fn colliding_record_keys_share_storage_without_changing_values() {
-    let record = r#"{"name":"Ada","city":"Paris","name":"Grace"}"#;
+    let record =
+        r#"{"customer_full_name":"Ada","customer_home_city":"Paris","customer_full_name":"Grace"}"#;
     let input = format!("[{}]", vec![record; 32].join(","));
     let mut ctx = CallContext::new(CallOptions::default());
     let parsed = parse(&mut ctx, input.as_bytes()).unwrap();
