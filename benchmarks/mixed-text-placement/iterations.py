@@ -52,7 +52,7 @@ def run(fixtures, output, variants, rounds, seed):
                 for label in labels:
                     binary = variants[baseline if label == 'control' else label][placement]['path']
                     process = subprocess.run([binary, str(inputs[count]), '0', 'timing'],
-                                             check=True, capture_output=True, text=True)
+                                             check=True, stdout=subprocess.PIPE, text=True)
                     rows = [json.loads(line) for line in process.stdout.splitlines()]
                     if len(rows) != len(cases) or {r['name'] for r in rows} != {c['name'] for c in cases}:
                         raise ValueError('missing or duplicate result')

@@ -2,7 +2,10 @@
 import contextlib
 import io
 import json
+import os
 import pathlib
+import platform
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -30,7 +33,10 @@ class Compare:
         self.log = None
         self.logged = []
 
-    def __call__(self, command, check, capture_output, text):
+    def __call__(self, command, check, stdout, text):
+        # sweep.py reads compare's stdout and leaves its stderr alone.
+        if stdout != subprocess.PIPE:
+            raise AssertionError("sweep.py must read compare's stdout")
         self.commands.append(command)
         if self.log:
             self.logged.append(len(self.log.read_text().splitlines()))
@@ -42,7 +48,7 @@ class Compare:
             record.update(self.changes.get((variant, None, case['name']), {}))
             record.update(self.changes.get((variant, layout, case['name']), {}))
             records.append(record)
-        return subprocess.CompletedProcess(command, 0, ''.join(json.dumps(record) + '\n' for record in records), '')
+        return subprocess.CompletedProcess(command, 0, ''.join(json.dumps(record) + '\n' for record in records))
 
 
 class LayoutTests(unittest.TestCase):
@@ -187,6 +193,23 @@ class SweepTests(unittest.TestCase):
         self.assertEqual(run.returncode, 2)
         self.assertIn(': error: variant labels must be unique', run.stderr)
         self.assertFalse((self.root / 'out.jsonl').exists())
+
+    @unittest.skipUnless(platform.system() == 'Linux' and shutil.which('taskset'), 'needs Linux and taskset')
+    def test_a_failing_compare_shows_its_message(self):
+        compare = self.base / 'pad-00000' / 'compare'
+        compare.parent.mkdir(parents=True)
+        compare.write_text('#!/bin/sh\necho \'Error: "missing source"\' >&2\nexit 1\n')
+        compare.chmod(0o755)
+        run = subprocess.run([sys.executable, str(SWEEP), 'out.jsonl', f'base={self.base}', f'cand={self.cand}',
+                              '--kind', 'pad', '--layouts', '0', '--fixture', str(self.metered),
+                              '--cpu', str(min(os.sched_getaffinity(0)))],
+                             cwd=self.root, capture_output=True, text=True, check=False)
+        self.assertEqual(run.returncode, 1)
+        # compare's message comes first, then the traceback naming the command.
+        self.assertTrue(run.stderr.startswith('Error: "missing source"\nTraceback '), run.stderr)
+        self.assertIn(f"'{compare}', '{self.metered}', '40000', 'timing']' returned non-zero exit status 1.",
+                      run.stderr)
+        self.assertEqual((self.root / 'out.jsonl').read_text(), '')
 
 
 if __name__ == '__main__':

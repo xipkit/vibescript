@@ -38,7 +38,7 @@ def measure(fixtures, variants, output, rounds, limit, seed, warmup_rounds):
                     entry = variants[baseline if label == 'control' else label][placement]
                     command = entry['command'] if 'command' in entry else [entry['path']]
                     run = subprocess.run([*command, str(fixtures), '0', 'timing'],
-                                         capture_output=True, text=True, check=True)
+                                         stdout=subprocess.PIPE, text=True, check=True)
                     rows = [json.loads(line) for line in run.stdout.splitlines()]
                     expected_names = {case['name'] for case in json.loads(fixtures.read_text())}
                     if len(rows) != len(expected_names) or {r['name'] for r in rows} != expected_names:

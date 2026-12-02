@@ -60,7 +60,7 @@ def main():
                         binary = pathlib.Path(directory) / f'{options.kind}-{layout:05}' / 'compare'
                         run = subprocess.run(
                             ['taskset', '-c', str(options.cpu), str(binary), str(fixture), str(options.calls), 'timing'],
-                            check=True, capture_output=True, text=True)
+                            check=True, stdout=subprocess.PIPE, text=True)
                         for record in map(json.loads, run.stdout.splitlines()):
                             signature = [record[field] for field in FIELDS]
                             expected = signatures.setdefault(record['name'], signature)
