@@ -218,7 +218,13 @@ fn transform(
     ascii: bool,
     bang: bool,
 ) -> Result<Value> {
-    let ascii = ascii || !ops::runes(ctx, bytes)?.1;
+    // Invalid text maps byte by byte. So does valid text with a character
+    // per byte, which is all ASCII: both walks then copy it a chunk at a
+    // time instead of scanning each chunk for its ASCII run again.
+    let ascii = ascii || {
+        let (runes, valid) = ops::runes(ctx, bytes)?;
+        !valid || runes == bytes.len()
+    };
     let mut size = 0usize;
     let changed = walk(ctx, bytes, transform, ascii, |ctx, mapped| {
         let Some(next) = size.checked_add(mapped.len()) else {
@@ -456,6 +462,7 @@ mod tests {
             sources
                 .push(format!("{}ßİΐǅ界🦀{}", "a".repeat(length), "Z".repeat(length)).into_bytes());
             sources.push(format!("ß{}İΐ", "Az".repeat(length)).into_bytes());
+            sources.push("aZ9!".repeat(length).into_bytes());
         }
         sources.push((0..=255).collect());
         sources.push(["é".repeat(4096).as_bytes(), b"A\xffz"].concat());
@@ -653,6 +660,37 @@ mod tests {
     }
 
     #[test]
+    fn ascii_text_walks_alike_whether_or_not_its_runs_are_looked_for() {
+        // `transform` stops looking for ASCII runs in text with a character
+        // per byte, so the pieces, what they map to and the steps they cost
+        // must not depend on whether the walk looks.
+        for length in [0, 1, 15, 16, 63, 64, 65, 4095, 4096, 4097, 8192, 12345] {
+            let text: Vec<u8> = (0..length).map(|i| b"aZ9_! \n\x7f"[i % 8]).collect();
+            for operation in [
+                Transform::Upper,
+                Transform::Lower,
+                Transform::Capitalize,
+                Transform::Swap,
+                Transform::Fold,
+            ] {
+                let [scanned, direct] = [false, true].map(|ascii| {
+                    let mut ctx = CallContext::new(CallOptions::default());
+                    let mut pieces = Vec::new();
+                    let changed = walk(&mut ctx, &text, operation, ascii, |_, piece| {
+                        let mut mapped = Vec::new();
+                        piece.append(&mut mapped);
+                        pieces.push((piece.len(), piece.ascii.map(|(_, first)| first), mapped));
+                        Ok(3)
+                    })
+                    .unwrap();
+                    (changed, pieces, ctx.stats().steps)
+                });
+                assert_eq!(scanned, direct, "{length}");
+            }
+        }
+    }
+
+    #[test]
     fn a_walk_notices_a_limit_cancellation_and_a_deadline_within_two_chunks() {
         let long = "aé".repeat(100 * CHUNK);
         // Each stops the walk once `after` bytes are mapped: at the start of
@@ -712,7 +750,7 @@ mod tests {
             };
             cost(text) - cost(&text.to_uppercase())
         };
-        // An ASCII run is scanned again and copied, 64 bytes a step for each.
+        // An ASCII run costs the second walk and its copy 64 bytes a step each.
         assert_eq!(extra(&"a".repeat(6400)) - extra(&"a".repeat(64)), 2 * 99);
         // So is each short run and each other character, a step for each.
         assert_eq!(extra(&"aé".repeat(1000)) - extra("aé"), 4 * 999);
