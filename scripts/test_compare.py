@@ -187,7 +187,8 @@ class CommandLineTests(unittest.TestCase):
                 out = Path(directory) / "out"
                 status, _, stderr, measure = self.main(out, *arguments)
                 self.assertEqual(status, 2)
-                self.assertIn(f"compare.py: error: {message}", stderr)
+                # Python versions name the program differently under `python3 -m unittest`.
+                self.assertIn(f": error: {message}", stderr)
                 self.assertFalse(out.exists())
                 measure.assert_not_called()
 
