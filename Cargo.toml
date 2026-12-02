@@ -15,7 +15,7 @@ skip = ["tests/", "cli/tests/", "tools/tests/"]
 [workspace.metadata.adamantium.exceptions]
 future_not_send = ["src/syntax.rs", "src/syntax/", "src/bytecode.rs", "src/bytecode/", "src/compilation/tasks.rs"]
 unsafe_code = [
-  # SIMD intrinsics and the tagged, one-word Arc byte handle.
+  # SIMD intrinsics and the byte-aligned Arc handle for heap strings.
   "src/scan.rs", "src/json/scan.rs", "src/value/bytes.rs",
   # Platform filesystem, timezone and signal APIs.
   "src/loading/files/platform.rs", "src/loading/files/platform/windows.rs",

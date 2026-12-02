@@ -88,7 +88,7 @@ impl Constructor {
                     let Kind::Symbol(name) = &unit.0 else {
                         return Err(unexpected_unit(ctx, unit)?);
                     };
-                    match name.data().as_slice() {
+                    match name.data() {
                         b"microsecond" => 1000,
                         b"millisecond" => 1_000_000,
                         b"nanosecond" => 1,

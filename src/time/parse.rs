@@ -798,10 +798,10 @@ pub(super) fn call(
     let Some(Value(Kind::Bytes(input))) = args.first() else {
         return Err(shape());
     };
-    let input = input.data().as_slice();
+    let input = input.data();
     let custom = match args.get(1).map(|v| &v.0) {
         None | Some(Kind::Nil) => None,
-        Some(Kind::Bytes(bytes)) => Some(bytes.data().as_slice()),
+        Some(Kind::Bytes(bytes)) => Some(bytes.data()),
         _ => {
             return Err(Error::new(
                 ErrorKind::Argument,

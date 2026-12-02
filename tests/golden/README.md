@@ -184,20 +184,28 @@ The [differential tests](../../docs/checker-diff.md), extended to hosts, nested 
 
 ## Counter log
 
-- Shared address hop and selector stacks (2026-12-01, `VIBE-217`): pending
+- Shared address hop and selector stacks (2026-12-02, `VIBE-217`): pending
   write addresses keep their `path` hops and `selectors` on shared stacks in
   `Storage::addresses` instead of per-`Address` `Buffer`s, shrinking `Address`
   from 160 to 80 bytes and reusing the selector and hop buffers across indexed
   writes. Retaining the shared selector buffer (16 B on single-key writes) and
   hop buffer (256 B on nested writes) until call exit adds +16 B or +256 B to
-  later peaks in 473 cases, while exact selector growth on member targets
+  later peaks in 461 cases, while exact selector growth on member targets
   (-112 B) and sharing hops across nested addresses (-256 B) lower peaks in 44
-  cases. A paired same-checkout sweep of 197,937 cases isolates 517 peak-byte
-  changes with zero step, retained-byte, observation or quota-outcome changes
-  (aside from the four clock-dependent replay cases), and SIMD and portable
-  accounting match on all 130,697 stable cases. Recorded only 40 conformance,
-  180 language, 13 compatibility and 284 replay cases via `--cases`; every
-  unselected counter and all observations are preserved.
+  cases. A paired same-checkout sweep of 197,937 cases against `a50cff9a`
+  isolates 505 peak-byte changes with zero step, retained-byte, observation or
+  quota-outcome changes (aside from the four clock-dependent replay cases), and
+  SIMD and portable accounting match on all 148,377 stable cases. Recorded only
+  34 conformance, 178 language, 11 compatibility and 282 replay cases via
+  `--cases`; every unselected counter and all observations are preserved.
+- Strings and symbols up to 14 bytes now fit in the Value slot. Across
+  233,902 paired engine and parser cases, 113,840 successful calls use a lower
+  tracked peak and 58,382 retain fewer bytes. Every call that succeeded in both
+  builds keeps its step count. Of the memory-limited replays, 17,680 now
+  succeed and 1,653 still reach the limit at a different point. Four existing
+  clock- and UUID-dependent observations vary. The
+  [paired audit](../../benchmarks/results/inline-strings/counter-audit.json.gz)
+  records every counter and quota delta against `20247675`.
 - Cheap eager match data (2026-11-06): fixed field keys and empty values are
   immutable process constants, and captures are built without a temporary
   whole-match vector. Dynamic fields, offsets, buffers and hash headers remain

@@ -119,7 +119,7 @@ pub(crate) fn depth_count(ctx: &mut CallContext, values: &[Value]) -> Result<(us
     Ok((depth, at_max))
 }
 
-pub(crate) use bytes::{Bytes, SharedBuffer};
+pub(crate) use bytes::Bytes;
 
 #[derive(Clone, Debug)]
 pub(crate) enum Kind {
@@ -152,6 +152,7 @@ pub(crate) enum Kind {
 /// An immutable Vibescript value. Clones share storage; script updates preserve each clone's value.
 #[derive(Clone)]
 pub struct Value(pub(crate) Kind);
+const _: () = assert!(size_of::<Value>() == 16);
 
 impl fmt::Debug for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -182,7 +183,7 @@ impl Value {
         }
         crate::regex::value::Regex::compile(
             &mut crate::integer::unlimited_context(),
-            Self::bytes(pattern),
+            Self::bytes_from_slice(pattern),
             bits,
             "Regexp.new",
         )
@@ -247,13 +248,21 @@ impl Value {
             None
         }
     }
-    /// Creates caller-owned bytes; importing them into a call is accounted separately.
+    /// Creates caller-owned bytes. For borrowed inputs, see [`Self::bytes_from_slice`].
     pub fn bytes(value: impl Into<Vec<u8>>) -> Self {
         Self(Kind::Bytes(Bytes::untracked(value.into())))
     }
-    /// Creates a symbol.
+    /// Creates a symbol from owned bytes. For borrowed inputs, see [`Self::symbol_from_slice`].
     pub fn symbol(value: impl Into<Vec<u8>>) -> Self {
         Self(Kind::Symbol(Bytes::untracked(value.into())))
+    }
+    /// Copies a borrowed string. Inputs up to 14 bytes allocate nothing, and longer inputs are copied once.
+    pub fn bytes_from_slice(value: &[u8]) -> Self {
+        Self(Kind::Bytes(Bytes::from_slice(value)))
+    }
+    /// Copies a borrowed symbol. Inputs up to 14 bytes allocate nothing, and longer inputs are copied once.
+    pub fn symbol_from_slice(value: &[u8]) -> Self {
+        Self(Kind::Symbol(Bytes::from_slice(value)))
     }
     /// Creates a caller-owned array.
     pub fn array(values: Vec<Value>) -> Self {
@@ -267,13 +276,16 @@ impl Value {
     }
     fn hash_data(entries: Vec<(Vec<u8>, Value)>) -> Hash {
         let mut values: Vec<(Value, Value)> = Vec::with_capacity(entries.len());
-        let mut positions: HashMap<Arc<Vec<u8>>, usize> = HashMap::with_capacity(entries.len());
+        let mut positions: HashMap<Bytes, usize> = HashMap::with_capacity(entries.len());
         for (key, value) in entries {
-            if let Some(previous) = positions.get(&key).and_then(|&i| values.get_mut(i)) {
+            if let Some(previous) = positions
+                .get(key.as_slice())
+                .and_then(|&i| values.get_mut(i))
+            {
                 previous.1 = value;
             } else {
                 let bytes = Bytes::untracked(key);
-                positions.insert(bytes.shared(), values.len());
+                positions.insert(bytes.clone(), values.len());
                 values.push((Self(Kind::Bytes(bytes)), value));
             }
         }
@@ -372,8 +384,11 @@ impl Value {
     }
     /// Returns the raw bytes of a string or symbol, including invalid UTF-8.
     pub fn as_bytes(&self) -> Option<&[u8]> {
+        self.byte_storage().map(Bytes::data)
+    }
+    fn byte_storage(&self) -> Option<&Bytes> {
         match &self.0 {
-            Kind::Bytes(h) | Kind::Symbol(h) => Some(h.data()),
+            Kind::Bytes(h) | Kind::Symbol(h) => Some(h),
             _ => None,
         }
     }
@@ -426,6 +441,15 @@ impl Value {
     }
 
     pub(crate) fn copy_bytes(ctx: &mut CallContext, bytes: &[u8], symbol: bool) -> Result<Self> {
+        if let Some(inline) = Bytes::inline(bytes) {
+            ctx.checkpoint()?;
+            ctx.work_bytes(bytes.len())?;
+            return Ok(Self(if symbol {
+                Kind::Symbol(inline)
+            } else {
+                Kind::Bytes(inline)
+            }));
+        }
         let mut buf = Buffer::with_capacity(ctx, bytes.len())?;
         buf.extend(ctx, bytes)?;
         let heap = Bytes::new(ctx, buf)?;
@@ -654,29 +678,32 @@ impl Value {
             _ => 0,
         }
     }
-    pub(crate) fn require_bytes(&self) -> Result<&[u8]> {
-        self.as_bytes()
+    pub(crate) fn require_byte_storage(&self) -> Result<&Bytes> {
+        self.byte_storage()
             .ok_or_else(|| Error::new(ErrorKind::Type, "expected string or symbol"))
+    }
+    pub(crate) fn require_bytes(&self) -> Result<&[u8]> {
+        self.require_byte_storage().map(Bytes::data)
     }
     /// Returns the entry name a hash key addresses. A key is a string; every
     /// other kind is rejected, naming what a key must be.
     pub(crate) fn hash_key(&self) -> Result<&[u8]> {
-        match &self.0 {
-            Kind::Bytes(bytes) => Ok(bytes.data()),
-            _ => Err(Error::new(
-                ErrorKind::Type,
-                UnsupportedKey(self).to_string(),
-            )),
-        }
+        self.hash_key_storage(None::<&str>).map(Bytes::data)
     }
     /// Like [`Self::hash_key`], naming the member input that supplied the key, as
     /// in `hash.fetch key is an`. The site is rendered only on failure.
     pub(crate) fn hash_key_for(&self, site: impl fmt::Display) -> Result<&[u8]> {
+        self.hash_key_storage(Some(site)).map(Bytes::data)
+    }
+    pub(crate) fn hash_key_storage(&self, site: Option<impl fmt::Display>) -> Result<&Bytes> {
         match &self.0 {
-            Kind::Bytes(bytes) => Ok(bytes.data()),
+            Kind::Bytes(bytes) => Ok(bytes),
             _ => Err(Error::new(
                 ErrorKind::Type,
-                format!("{site} unsupported hash key: {}", UnsupportedKey(self)),
+                match site {
+                    Some(site) => format!("{site} unsupported hash key: {}", UnsupportedKey(self)),
+                    None => UnsupportedKey(self).to_string(),
+                },
             )),
         }
     }
@@ -785,6 +812,34 @@ impl fmt::Display for UnsupportedKey<'_> {
 mod tests {
     use super::*;
     use crate::CallOptions;
+
+    #[test]
+    fn inline_bytes_and_symbols_have_no_cross_budget_storage() {
+        let raw = [0xff, 0, b'a', 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        for length in 0..=raw.len() {
+            let bytes = &raw[..length];
+            for symbol in [false, true] {
+                let mut first = CallContext::new(CallOptions::default());
+                let mut second = CallContext::new(CallOptions::default());
+                let inline = length <= Bytes::INLINE_CAPACITY;
+                if inline {
+                    first.options.limits.memory_bytes = Some(0);
+                    second.options.limits.memory_bytes = Some(0);
+                }
+                let value = Value::copy_bytes(&mut first, bytes, symbol).unwrap();
+                let imported = second.import(&value).unwrap();
+                let constant = imported.compiler_constant();
+                let copied = constant.clone();
+                drop((constant, value, imported));
+                assert_eq!(copied.as_bytes(), Some(bytes));
+                assert_eq!(copied.type_name(), if symbol { "symbol" } else { "string" });
+                assert_eq!(first.stats().peak_memory_bytes == 0, inline);
+                assert_eq!(second.stats().peak_memory_bytes == 0, inline);
+                assert_eq!(first.stats().retained_memory_bytes, 0);
+                assert_eq!(second.stats().retained_memory_bytes, 0);
+            }
+        }
+    }
 
     #[test]
     fn shared_bytes_have_independent_budget_lifetimes() {

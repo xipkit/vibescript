@@ -88,7 +88,7 @@ fn duration_parts_and_strings_retain_accounted_output_storage() {
     assert!(result.stats.retained_memory_bytes >= 8 * std::mem::size_of::<Value>());
     let rendered = run("Duration.build(days:-1,seconds:-1).iso8601");
     assert_eq!(rendered.value.as_bytes(), Some(b"-P1DT1S".as_slice()));
-    assert!(rendered.stats.retained_memory_bytes >= 7);
+    assert_eq!(rendered.stats.retained_memory_bytes, 0);
     let error = Engine::new()
         .compile("(1..1024).map {|n|n.seconds.parts}")
         .unwrap()

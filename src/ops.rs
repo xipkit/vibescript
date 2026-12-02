@@ -251,8 +251,16 @@ pub(crate) fn binary(ctx: &mut CallContext, op: &str, a: Value, b: Value) -> Res
         if !scalar(&a) || !scalar(&b) {
             return Err(unsupported(op));
         }
-        let a = to_string(ctx, &a)?;
-        let b = to_string(ctx, &b)?;
+        let a = if matches!(a.0, Kind::Bytes(_)) {
+            a
+        } else {
+            to_string(ctx, &a)?
+        };
+        let b = if matches!(b.0, Kind::Bytes(_)) {
+            b
+        } else {
+            to_string(ctx, &b)?
+        };
         let a_bytes = a.require_bytes()?;
         let b_bytes = b.require_bytes()?;
         let Some(length) = a_bytes.len().checked_add(b_bytes.len()) else {

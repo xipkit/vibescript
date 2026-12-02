@@ -5,7 +5,9 @@ use crate::{
     arguments::{Arguments, Binding, Block},
     budget::Buffer,
     builtin::Global,
-    bytecode::{ArgumentOp, Invocation, NO_SLOT, Op, Operator, Receiving, Selection, narrow},
+    bytecode::{
+        ArgumentOp, Invocation, NO_SLOT, Op, Operator, Preparation, Receiving, Selection, narrow,
+    },
     checked::{Access, Checked, violation},
     hash::Hash,
     iteration::{self, Iteration, Progress},
@@ -1116,7 +1118,8 @@ impl Run {
                         frames.at_mut(current)?.ip = next as usize;
                     }
                 }
-                Op::PrepareMember(site, mutating) => {
+                Op::PrepareMember(site, preparation) => {
+                    let mutating = preparation == Preparation::Update;
                     if mutating {
                         storage.addresses.check_top_present(ctx)?;
                     }
