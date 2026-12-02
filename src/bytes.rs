@@ -12,6 +12,12 @@ pub(crate) fn bytes_equal(ctx: &mut CallContext, a: &[u8], b: &[u8]) -> Result<b
     if a.len() != b.len() {
         return Ok(false);
     }
+    if std::ptr::eq(a.as_ptr(), b.as_ptr()) {
+        if !a.is_empty() {
+            ctx.work_bytes(a.len())?;
+        }
+        return Ok(true);
+    }
     for (a, b) in a.chunks(CHUNK).zip(b.chunks(CHUNK)) {
         ctx.work_bytes(a.len())?;
         if a != b {
@@ -73,5 +79,39 @@ mod tests {
         assert_eq!(number.bytes().unwrap(), "1".repeat(512).as_bytes());
         number.len = 513;
         assert!(number.bytes().is_err());
+    }
+
+    #[test]
+    fn identical_slices_preserve_work_charges_and_limits() {
+        let mut ctx = CallContext::new(Default::default());
+        for len in [0, 1, 15, 64, 65, CHUNK, CHUNK + 1, CHUNK * 2 + 17] {
+            let data = vec![b'k'; len];
+            let copy = data.clone();
+            let before_alias = ctx.stats().steps;
+            assert!(bytes_equal(&mut ctx, &data, &data).unwrap());
+            let alias_steps = ctx.stats().steps - before_alias;
+            let before_copy = ctx.stats().steps;
+            assert!(bytes_equal(&mut ctx, &data, &copy).unwrap());
+            let copy_steps = ctx.stats().steps - before_copy;
+            assert_eq!(alias_steps, copy_steps, "len={len}");
+            assert_eq!(alias_steps, (len as u64).div_ceil(64), "len={len}");
+        }
+
+        let large = vec![b'x'; CHUNK * 4];
+        let mut limited = CallContext::new(Default::default());
+        limited.options.limits.steps = Some(10);
+        assert_eq!(
+            bytes_equal(&mut limited, &large, &large).unwrap_err().kind,
+            crate::ErrorKind::Steps
+        );
+
+        let mut cancelled = CallContext::new(Default::default());
+        cancelled.cancellation().cancel();
+        assert_eq!(
+            bytes_equal(&mut cancelled, &large, &large)
+                .unwrap_err()
+                .kind,
+            crate::ErrorKind::Cancelled
+        );
     }
 }

@@ -7,7 +7,7 @@ use crate::{
 };
 use std::{collections::hash_map::DefaultHasher, hash::Hasher, mem::size_of, sync::Arc};
 
-const INDEX_THRESHOLD: usize = 16;
+pub(crate) const INDEX_THRESHOLD: usize = 16;
 const EMPTY: usize = usize::MAX;
 
 #[derive(Debug)]
@@ -165,6 +165,25 @@ impl Hash {
         Ok(hash)
     }
 
+    /// Builds a hash from entries whose keys are already statically distinct
+    /// and whose nesting maximum and count were tracked while collecting them.
+    pub(crate) fn from_distinct(
+        ctx: &mut CallContext,
+        buffer: Buffer<(Value, Value)>,
+        depth: usize,
+        at_max: usize,
+    ) -> Result<Self> {
+        let mut hash = Self::empty();
+        hash.buffer = buffer;
+        hash.depth = depth;
+        hash.at_max = at_max;
+        hash.check_depth(ctx)?;
+        if hash.buffer.data.len() >= INDEX_THRESHOLD {
+            hash.ensure_index(ctx, hash.buffer.data.len())?;
+        }
+        Ok(hash)
+    }
+
     pub fn into_arc(mut self, ctx: &mut CallContext) -> Result<Arc<Self>> {
         self.check_depth(ctx)?;
         self.header = ctx.reserve(size_of::<Self>() + 2 * size_of::<usize>())?;
@@ -218,6 +237,32 @@ impl Hash {
         self.find_matching(ctx, hash, |ctx, value| {
             value.require_byte_storage()?.equal(ctx, key)
         })
+    }
+
+    #[inline(never)]
+    pub(crate) fn find_key_bytes(
+        &self,
+        ctx: &mut CallContext,
+        key: &Bytes,
+    ) -> Result<Option<usize>> {
+        if self.index.is_none() {
+            return self.find_linear_bytes(ctx, key);
+        }
+        let hash = hash_key(ctx, key.data())?;
+        self.find_matching(ctx, hash, |ctx, value| {
+            value.require_byte_storage()?.equal_inline(ctx, key)
+        })
+    }
+
+    #[inline(never)]
+    fn find_linear_bytes(&self, ctx: &mut CallContext, key: &Bytes) -> Result<Option<usize>> {
+        for (i, (candidate, _)) in self.buffer.data.iter().enumerate() {
+            ctx.charge(1)?;
+            if candidate.require_byte_storage()?.equal_inline(ctx, key)? {
+                return Ok(Some(i));
+            }
+        }
+        Ok(None)
     }
 
     fn find_hashed(&self, ctx: &mut CallContext, key: &[u8], hash: usize) -> Result<Option<usize>> {
@@ -289,7 +334,19 @@ impl Hash {
         } else {
             0
         };
-        let existing = self.find_hashed(ctx, key.bytes()?, hash)?;
+        let existing = match &key {
+            Key::Value(key) => {
+                let key = key.require_byte_storage()?;
+                if self.index.is_some() {
+                    self.find_matching(ctx, hash, |ctx, value| {
+                        value.require_byte_storage()?.equal_inline(ctx, key)
+                    })?
+                } else {
+                    self.find_linear_bytes(ctx, key)?
+                }
+            }
+            Key::Name(name) => self.find_hashed(ctx, name, hash)?,
+        };
         let old_depth = existing
             .and_then(|i| self.buffer.data.get(i))
             .map(|entry| entry.1.depth() + 1)
@@ -780,5 +837,51 @@ mod tests {
         assert_eq!(second.stats().retained_memory_bytes, used);
         drop(alias);
         assert_eq!(second.stats().retained_memory_bytes, 0);
+    }
+
+    #[test]
+    fn from_distinct_preserves_order_depth_and_indexing() {
+        let mut ctx = CallContext::new(CallOptions::default());
+        let mut small_buf = Buffer::with_capacity(&mut ctx, 3).unwrap();
+        for (k, v) in [
+            ("id", Value::int(1)),
+            ("nested", Value::array(vec![Value::int(2)])),
+            ("label", ctx.bytes(b"ok").unwrap()),
+        ] {
+            let key = ctx.bytes(k.as_bytes()).unwrap();
+            small_buf.data.push((key, v));
+        }
+        let small = Hash::from_distinct(&mut ctx, small_buf, 3, 1).unwrap();
+        assert!(small.index.is_none());
+        assert_eq!(small.depth, 3);
+        assert_eq!(small.at_max, 1);
+        assert_eq!(small.find(&mut ctx, b"nested").unwrap(), Some(1));
+        drop(small);
+
+        let mut large_buf = Buffer::with_capacity(&mut ctx, INDEX_THRESHOLD + 4).unwrap();
+        for i in 0..(INDEX_THRESHOLD + 4) {
+            let key = ctx
+                .bytes(format!("long_shared_key_{i:02}").as_bytes())
+                .unwrap();
+            large_buf.data.push((key, Value::int(to_i64(i))));
+        }
+        let large = Hash::from_distinct(&mut ctx, large_buf, 1, 0).unwrap();
+        assert!(large.index.is_some());
+        for i in 0..(INDEX_THRESHOLD + 4) {
+            let key = format!("long_shared_key_{i:02}");
+            assert_eq!(large.find(&mut ctx, key.as_bytes()).unwrap(), Some(i));
+        }
+        drop(large);
+
+        let mut deep_buf = Buffer::with_capacity(&mut ctx, 1).unwrap();
+        let key = ctx.bytes(b"deep").unwrap();
+        deep_buf.data.push((key, Value::nil()));
+        assert_eq!(
+            Hash::from_distinct(&mut ctx, deep_buf, MAX_VALUE_DEPTH + 1, 1)
+                .unwrap_err()
+                .kind,
+            ErrorKind::Recursion
+        );
+        assert_eq!(ctx.stats().retained_memory_bytes, 0);
     }
 }
