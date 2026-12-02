@@ -40,11 +40,12 @@ def workloads():
                            else (500 if size < 100_000 else 64))
 
 
-def run(binary, fixture, count):
-    proc = subprocess.run(['/usr/bin/time', '-l', str(binary), str(fixture), str(count), 'timing'],
-                          check=True, capture_output=True, text=True)
+def run(binary, fixture, count, report):
+    # time writes its report to `report`, so compare's own messages reach stderr.
+    proc = subprocess.run(['/usr/bin/time', '-l', '-o', str(report), str(binary), str(fixture), str(count), 'timing'],
+                          check=True, stdout=subprocess.PIPE, text=True)
     row = json.loads(proc.stdout)
-    match = re.search(r'(\d+)\s+instructions retired', proc.stderr)
+    match = re.search(r'(\d+)\s+instructions retired', report.read_text())
     if not match:
         raise RuntimeError('macOS did not report retired instructions')
     return row, int(match[1])
@@ -72,6 +73,7 @@ def main():
                   binaries={k: dict(path=v, sha256=hashlib.sha256(Path(v).read_bytes()).hexdigest())
                             for k, v in binaries.items()}, cases=[])
     rng = random.Random(189)
+    report = args.output / 'time.txt'
     for case in workloads():
         fixture = args.output / 'case.json'
         fixture.write_text(json.dumps([case], ensure_ascii=False) + '\n')
@@ -85,7 +87,7 @@ def main():
                 n = case['iterations']
                 rows = {}
                 for count in ([n, 3*n] if repeat % 2 == 0 else [3*n, n]):
-                    row, instructions = run(binaries[label], fixture, count)
+                    row, instructions = run(binaries[label], fixture, count, report)
                     current = {k: row[k] for k in ('digest', 'steps', 'tracked_peak_bytes', 'tracked_retained_bytes')}
                     if signature is None:
                         signature = current
@@ -101,6 +103,7 @@ def main():
         (args.output / 'results.json').write_text(json.dumps(result, indent=2) + '\n')
         print(case['name'], record['medians'], flush=True)
     fixture.unlink()
+    report.unlink()
 
 
 if __name__ == '__main__':
