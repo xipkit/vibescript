@@ -346,7 +346,7 @@ fn identifier(ctx: &mut CallContext, argument: Option<&Value>) -> Result<Value> 
         );
     }
     let length = to_usize(length);
-    ctx.check_memory(Bytes::header_bytes() + length)?;
+    ctx.check_memory(Bytes::buffered_bytes(length))?;
     let mut output = Buffer::with_capacity(ctx, length)?;
     let mut scratch = [0; 1024];
     let mut stalled = 0;

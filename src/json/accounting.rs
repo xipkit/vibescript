@@ -213,6 +213,10 @@ impl Drop for Reservation {
 /// host code: it accumulates the same live peaks locally and publishes before
 /// another allocation, return or error, avoiding per-draw atomic peak updates.
 pub(super) fn copy_bytes(ctx: &mut CallContext, input: &[u8]) -> Result<Value> {
+    if let Some(inline) = Bytes::inline(input) {
+        ctx.work_bytes(input.len())?;
+        return Ok(Value(Kind::Bytes(inline)));
+    }
     let mut reservation = Reservation::new(ctx, input.len().saturating_add(Bytes::header_bytes()));
     let mut data = Vec::new();
     if !input.is_empty() {

@@ -1,6 +1,10 @@
 # Runtime string storage
 
-Runtime strings keep their `Vec<u8>` in their owning Arc and create a separate
+The measurements below describe the earlier heap representation. For the
+current 14-byte inline representation and its measurements, see
+[Inline strings and symbols](inline-strings.md).
+
+Heap-sized runtime strings keep their `Vec<u8>` in their owning Arc and create a separate
 shared vector owner only when imported into another budget. Host values and
 compiler strings use the shared representation from creation. Imports, compiled
 constants, and bytecode literal deduplication still share the original buffer;

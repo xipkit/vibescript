@@ -635,7 +635,7 @@ pub(crate) struct Program {
     /// The slot of each literal in [`Self::shared`] by whether it is a
     /// symbol and its text, which the literal's value shares, while
     /// compiling.
-    shared_slots: HashMap<(bool, crate::value::SharedBuffer), usize>,
+    shared_slots: HashMap<(bool, crate::value::Bytes), usize>,
     pub names: HashMap<String, usize>,
     pub hosts: Vec<String>,
     pub members: Vec<String>,
@@ -1531,7 +1531,7 @@ impl Compiler<'_> {
             crate::value::Kind::Symbol(bytes) => (true, bytes),
             _ => return self.constant(value),
         };
-        let text = (symbol, bytes.shared());
+        let text = (symbol, bytes.clone());
         let slot = match self.program.shared_slots.get(&text) {
             Some(&slot) => slot,
             None => {
@@ -1687,7 +1687,10 @@ impl Compiler<'_> {
                     self.constant(Value::int(n))?;
                 } else {
                     let mut digits = [0; 20];
-                    self.integer_literal(Value::bytes(decimal_digits(*n, &mut digits)?), 10)?;
+                    self.integer_literal(
+                        Value::bytes_from_slice(decimal_digits(*n, &mut digits)?.as_bytes()),
+                        10,
+                    )?;
                 }
             }
             Node::BigInteger(text, radix) => {
@@ -1740,7 +1743,7 @@ impl Compiler<'_> {
             text.extend_from_slice(self.work, part.as_bytes())?;
         }
         let index = self.program.constants.len();
-        self.program.constants.push(Value::bytes(&*text));
+        self.program.constants.push(Value::bytes_from_slice(&text));
         Ok(index)
     }
     /// The declared type and check subject of a typed local visible here.
@@ -2105,7 +2108,7 @@ impl<'a, 'x> Compiling<'a, 'x> {
                     let label = c.program.constants.len();
                     c.program
                         .constants
-                        .push(Value::bytes(param.name.as_bytes()));
+                        .push(Value::bytes_from_slice(param.name.as_bytes()));
                     c.emit(Op::Normalize(narrow(ty)?, narrow(label)?));
                 }
             }
@@ -2679,7 +2682,7 @@ impl<'a, 'x> Compiling<'a, 'x> {
                     }
                     if c.facts.keep_type_checks || c.program.types.at(ty)?.unproven() {
                         let label = c.program.constants.len();
-                        c.program.constants.push(Value::bytes(&*text));
+                        c.program.constants.push(Value::bytes_from_slice(&text));
                         c.emit(Op::Normalize(narrow(ty)?, narrow(label)?));
                     }
                     drop(text);

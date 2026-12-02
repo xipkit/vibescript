@@ -24,7 +24,7 @@ fn keys() -> &'static [Value; 7] {
             "pre_match",
             "to_s",
         ]
-        .map(|name| Value::bytes(name.as_bytes()))
+        .map(|name| Value::bytes_from_slice(name.as_bytes()))
     })
 }
 
@@ -40,8 +40,7 @@ fn empty_named() -> Value {
 
 fn window(ctx: &mut CallContext, subject: &Value, start: usize, end: usize) -> Result<Value> {
     if start == end {
-        static EMPTY: OnceLock<Value> = OnceLock::new();
-        Ok(EMPTY.get_or_init(|| Value::bytes(b"")).clone())
+        Ok(Value::bytes_from_slice(b""))
     } else {
         super::window(ctx, subject, start, end)
     }
@@ -180,7 +179,7 @@ pub(super) fn data(
             let (start, end) = *program.names.at(index)?;
             if start != end {
                 named_count += 1;
-                projected = projected.saturating_add(Bytes::header_bytes() + end - start);
+                projected = projected.saturating_add(Bytes::storage_bytes(end - start));
             }
         }
     }
@@ -273,7 +272,7 @@ pub(super) fn window_bytes(text: &[u8], start: usize, end: usize) -> usize {
     if start == ABSENT || (start == 0 && end == text.len()) {
         0
     } else {
-        Bytes::header_bytes() + end - start
+        Bytes::storage_bytes(end - start)
     }
 }
 
@@ -489,7 +488,7 @@ mod tests {
             let Kind::Bytes(copied) = &copied.0 else {
                 panic!("imported match key must be bytes")
             };
-            assert!(bytes.ptr_eq(copied));
+            assert!(bytes.same_storage(copied));
         }
         drop(original);
         drop(subject);

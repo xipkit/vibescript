@@ -95,7 +95,7 @@ fn money_arrays_and_formatted_strings_keep_their_storage_charged() {
     ] {
         let result = run(&format!("money_cents(1234,\"USD\").{member}"));
         assert_eq!(result.value.as_bytes(), Some(expected.as_bytes()));
-        assert!(result.stats.retained_memory_bytes >= expected.len());
+        assert_eq!(result.stats.retained_memory_bytes, 0);
     }
     // amount, format and string are to_s now.
     for member in ["amount", "format", "string"] {

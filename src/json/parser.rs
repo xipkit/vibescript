@@ -873,6 +873,9 @@ impl<'a, 'r, C: super::accounting::Context> Parser<'a, 'r, C> {
         let name = value
             .as_bytes()
             .ok_or(violation("decoded JSON key must be bytes"))?;
+        if name.len() <= crate::value::Bytes::INLINE_CAPACITY {
+            return Ok(value);
+        }
         let Some(slot) = records.slot(self.ctx.settled(), self.record_depth, name)? else {
             return Ok(value);
         };
@@ -904,7 +907,9 @@ impl<'a, 'r, C: super::accounting::Context> Parser<'a, 'r, C> {
         start: usize,
     ) -> Result<Value> {
         let bytes = self.input.span(start, self.pos)?;
-        if (!INDEX || !self.indexed) && !RECORDS {
+        if bytes.len() <= crate::value::Bytes::INLINE_CAPACITY
+            || ((!INDEX || !self.indexed) && !RECORDS)
+        {
             return self.ctx.bytes(bytes);
         }
         // Numbered identifiers rarely repeat and would only churn the value cache.

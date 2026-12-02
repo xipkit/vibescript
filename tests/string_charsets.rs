@@ -170,7 +170,11 @@ fn returned_storage_outlives_inputs_and_repeated_transforms_reclaim_old_values()
             .call("run", &[Value::bytes(source)], CallOptions::default())
             .unwrap();
         assert_eq!(result.value.as_bytes(), Some(expected.as_bytes()));
-        assert!(result.stats.retained_memory_bytes >= expected.len());
+        if expected.len() <= 14 {
+            assert_eq!(result.stats.retained_memory_bytes, 0);
+        } else {
+            assert!(result.stats.retained_memory_bytes >= expected.len());
+        }
         assert!(result.stats.retained_memory_bytes < expected.len() + 256);
         let imported = Engine::new()
             .compile("def run(input: string) -> string\ninput\nend")

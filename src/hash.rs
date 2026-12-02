@@ -3,6 +3,7 @@ use crate::{
     CallContext, ErrorKind, Result, Value,
     budget::{Buffer, CHUNK, Charge, MAX_VALUE_DEPTH},
     bytes::bytes_equal,
+    value::Bytes,
 };
 use std::{collections::hash_map::DefaultHasher, hash::Hasher, mem::size_of, sync::Arc};
 
@@ -208,7 +209,29 @@ impl Hash {
         self.find_hashed(ctx, key, hash)
     }
 
+    pub(crate) fn find_bytes(&self, ctx: &mut CallContext, key: &Bytes) -> Result<Option<usize>> {
+        let hash = if self.index.is_some() {
+            hash_key(ctx, key.data())?
+        } else {
+            0
+        };
+        self.find_matching(ctx, hash, |ctx, value| {
+            value.require_byte_storage()?.equal(ctx, key)
+        })
+    }
+
     fn find_hashed(&self, ctx: &mut CallContext, key: &[u8], hash: usize) -> Result<Option<usize>> {
+        self.find_matching(ctx, hash, |ctx, value| {
+            bytes_equal(ctx, value.require_bytes()?, key)
+        })
+    }
+
+    fn find_matching(
+        &self,
+        ctx: &mut CallContext,
+        hash: usize,
+        equal: impl Fn(&mut CallContext, &Value) -> Result<bool>,
+    ) -> Result<Option<usize>> {
         if let Some(index) = &self.index {
             let mask = index.buckets.data.len() - 1;
             let mut slot = hash & mask;
@@ -218,7 +241,7 @@ impl Hash {
                 if entry == EMPTY {
                     return Ok(None);
                 }
-                if bytes_equal(ctx, self.buffer.at(entry)?.0.require_bytes()?, key)? {
+                if equal(ctx, &self.buffer.at(entry)?.0)? {
                     return Ok(Some(entry));
                 }
                 slot = (slot + 1) & mask;
@@ -226,7 +249,7 @@ impl Hash {
         }
         for (i, (candidate, _)) in self.buffer.data.iter().enumerate() {
             ctx.charge(1)?;
-            if bytes_equal(ctx, candidate.require_bytes()?, key)? {
+            if equal(ctx, candidate)? {
                 return Ok(Some(i));
             }
         }

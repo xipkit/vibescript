@@ -123,9 +123,7 @@ fn concat(ctx: &mut CallContext, receiver: &Value, args: &[Value]) -> Result<Val
     if length == receiver.require_bytes()?.len() {
         return Ok(receiver.clone());
     }
-    let Some(projected) = length.checked_add(Bytes::header_bytes()) else {
-        return ctx.fail(ErrorKind::Memory, "concatenation size overflow");
-    };
+    let projected = Bytes::buffered_bytes(length);
     ctx.check_memory(projected)?;
     let mut output = Buffer::with_capacity(ctx, length)?;
     output.extend(ctx, receiver.require_bytes()?)?;
@@ -272,7 +270,7 @@ mod tests {
     #[test]
     fn symbol_conversion_shares_storage_and_imports_keep_independent_charges() {
         let mut origin = CallContext::new(CallOptions::default());
-        let input = origin.bytes(b"name\xff\0").unwrap();
+        let input = origin.bytes(b"heap symbol name\xff\0").unwrap();
         let baseline = origin.stats().retained_memory_bytes;
         origin.options.limits.memory_bytes = Some(baseline);
         let symbol = call(&mut origin, "to_sym", &input, &[], false, false)
@@ -288,11 +286,11 @@ mod tests {
         assert_eq!(origin.stats().retained_memory_bytes, baseline);
         let mut other = CallContext::new(CallOptions::default());
         let imported = other.import(&symbol).unwrap();
-        let imported_bytes = Bytes::shared_header_bytes() + 6;
+        let imported_bytes = Bytes::shared_header_bytes() + b"heap symbol name\xff\0".len();
         assert_eq!(other.stats().retained_memory_bytes, imported_bytes);
         drop(symbol);
         assert_eq!(origin.stats().retained_memory_bytes, 0);
-        assert_eq!(imported.as_bytes().unwrap(), b"name\xff\0");
+        assert_eq!(imported.as_bytes().unwrap(), b"heap symbol name\xff\0");
         assert_eq!(other.stats().retained_memory_bytes, imported_bytes);
         drop(imported);
         assert_eq!(other.stats().retained_memory_bytes, 0);
@@ -302,7 +300,7 @@ mod tests {
     fn bounds_reuse_values_and_long_comparisons_observe_work_limits() {
         let mut ctx = CallContext::new(CallOptions::default());
         let receiver = ctx.bytes(b"a").unwrap();
-        let lower = ctx.bytes(b"m").unwrap();
+        let lower = ctx.bytes(b"middle bound string").unwrap();
         let upper = ctx.bytes(b"z").unwrap();
         let baseline = ctx.stats().retained_memory_bytes;
         ctx.options.limits.memory_bytes = Some(baseline);
