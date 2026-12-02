@@ -1,28 +1,31 @@
 use crate::{
     Value,
-    types::{Scalar, Type, TypeKind},
+    types::{Field, Scalar, Type, TypeKind},
     value::Kind,
 };
 
 /// A successful, allocation-free check and its ordinary normalization charges.
 /// Unsupported schemas and mismatches use the full normalizer after parsing,
 /// preserving syntax-error precedence, enum conversion and diagnostic paths.
-pub(super) fn check(
-    ty: &Type,
+/// Shapes reuse the key orders `proofs` remembers from earlier records.
+pub(super) fn check<'a>(
+    ty: &'a Type,
     value: &Value,
     depth: usize,
     saved: Option<(&Type, u64)>,
+    proofs: &mut Proofs<'a>,
 ) -> Option<u64> {
     // A speculative proof cannot defer interruption for an unbounded walk.
-    visit(ty, value, depth, saved, &mut 4096)
+    visit(ty, value, depth, saved, &mut 4096, proofs)
 }
 
-fn visit(
-    ty: &Type,
+fn visit<'a>(
+    ty: &'a Type,
     value: &Value,
     depth: usize,
     saved: Option<(&Type, u64)>,
     fuel: &mut usize,
+    proofs: &mut Proofs<'a>,
 ) -> Option<u64> {
     *fuel = fuel.checked_sub(1)?;
     if depth >= 64 {
@@ -48,7 +51,7 @@ fn visit(
             let items = value.as_array()?;
             if let Some(element) = element {
                 for item in items {
-                    steps += visit(element, item, depth + 1, None, fuel)?;
+                    steps += visit(element, item, depth + 1, None, fuel, proofs)?;
                 }
             }
         }
@@ -57,65 +60,23 @@ fn visit(
                 return None;
             };
             let entries = &hash.buffer.data;
-            // Small records use linear hash lookup. Keep large/indexed hashes
-            // on the normalizer, including its collision accounting.
-            if entries.len() >= 16
-                || fields.len() > 16
-                || (!open && entries.len() > fields.len())
-                || fields.iter().any(|f| f.name.len() > 64)
-                || entries
-                    .iter()
-                    .any(|(k, _)| k.as_bytes().is_none_or(|k| k.len() > 64))
-            {
-                return None;
-            }
-            for (key, item) in entries {
-                let key = key.as_bytes()?;
-                let (mut lower, mut upper) = (0, fields.len());
-                let mut field = None;
-                while lower < upper {
-                    *fuel = fuel.checked_sub(1)?;
-                    steps += 1;
-                    let middle = lower + (upper - lower) / 2;
-                    let name = &fields.get(middle)?.name;
-                    steps += u64::from(!name.is_empty() && !key.is_empty());
-                    match name.as_slice().cmp(key) {
-                        std::cmp::Ordering::Less => lower = middle + 1,
-                        std::cmp::Ordering::Greater => upper = middle,
-                        std::cmp::Ordering::Equal => {
-                            field = Some(fields.get(middle)?);
-                            break;
-                        }
-                    }
+            let proof = match proofs.recall(ty, fields, entries) {
+                Some(proof) => proof,
+                None => {
+                    let proof = Proof::search(ty, fields, *open, entries, fuel)?;
+                    proofs.remember(proof);
+                    proof
                 }
-                if let Some(field) = field {
-                    steps += visit(&field.ty, item, depth + 1, saved, fuel)?;
-                } else if !open {
-                    return None;
-                }
-            }
-            for field in fields {
-                steps += 1;
-                if field.optional {
+            };
+            for ((_, item), &index) in entries.iter().zip(&proof.order) {
+                // An open shape admits any value under a key it doesn't name.
+                if index == UNKNOWN {
                     continue;
                 }
-                let mut found = false;
-                for (key, _) in entries {
-                    *fuel = fuel.checked_sub(1)?;
-                    steps += 1;
-                    let key = key.as_bytes()?;
-                    if key.len() == field.name.len() {
-                        steps += u64::from(!key.is_empty());
-                        if key == field.name {
-                            found = true;
-                            break;
-                        }
-                    }
-                }
-                if !found {
-                    return None;
-                }
+                let field = fields.get(usize::from(index))?;
+                steps += visit(&field.ty, item, depth + 1, saved, fuel, proofs)?;
             }
+            steps += proof.steps;
         }
         _ => return None,
     }
@@ -135,72 +96,147 @@ fn scalar_matches(scalar: &Scalar, value: &Value) -> bool {
     }
 }
 
-struct RecordProof<'a> {
+/// The shapes proved so far in one document, each with the key order of its
+/// latest record. Records repeat their keys in one order, and the same keys in
+/// the same order repeat every field-search and required-field charge, so a
+/// repeated shape compares its keys and checks only its values.
+#[derive(Default)]
+pub(super) struct Proofs<'a>([Option<Proof<'a>>; 8]);
+
+impl<'a> Proofs<'a> {
+    /// The proof of `ty` whose keys are exactly those of `entries`, in order.
+    fn recall(&self, ty: &Type, fields: &[Field], entries: &[(Value, Value)]) -> Option<Proof<'a>> {
+        let proof = self
+            .0
+            .iter()
+            .flatten()
+            .find(|proof| std::ptr::eq(proof.ty, ty))?;
+        if usize::from(proof.len) != entries.len() {
+            return None;
+        }
+        for ((key, _), &index) in entries.iter().zip(&proof.order) {
+            if key.as_bytes()? != fields.get(usize::from(index))?.name {
+                return None;
+            }
+        }
+        Some(*proof)
+    }
+
+    /// Keeps `proof` in place of its shape's earlier key order. A proof with
+    /// a key that names no field is never recalled, since its search charges
+    /// depend on that key, so it doesn't displace one that can be. Slots are
+    /// never evicted. Once they all hold other shapes, a new shape always
+    /// takes the full search, so a schema with many shapes keeps the benefit
+    /// for its first eight.
+    fn remember(&mut self, proof: Proof<'a>) {
+        if proof
+            .order
+            .iter()
+            .take(usize::from(proof.len))
+            .any(|&index| index == UNKNOWN)
+        {
+            return;
+        }
+        let slot = self
+            .0
+            .iter_mut()
+            .find(|slot| slot.is_none_or(|old| std::ptr::eq(old.ty, proof.ty)));
+        if let Some(slot) = slot {
+            *slot = Some(proof);
+        }
+    }
+}
+
+/// How one record's keys match its shape's fields, and what matching them
+/// costs the normalizer.
+#[derive(Clone, Copy)]
+struct Proof<'a> {
     ty: &'a Type,
+    /// The field index of each key, in source order, or [`UNKNOWN`].
     order: [u8; 15],
-    depth: usize,
+    len: u8,
+    /// The field-search and required-field charges, which depend only on
+    /// the keys and their order.
     steps: u64,
 }
 
-impl<'a> RecordProof<'a> {
-    fn new(ty: &'a Type, value: &Value, depth: usize, steps: u64) -> Option<Self> {
-        let (TypeKind::Shape(fields, false), Kind::Hash(hash)) = (&ty.kind, &value.0) else {
-            return None;
-        };
-        if fields.len() > 15
-            || fields.len() != hash.buffer.data.len()
-            || fields
+/// The index of an open shape's key that names none of its fields.
+const UNKNOWN: u8 = u8::MAX;
+
+impl<'a> Proof<'a> {
+    /// Finds each key's field as the normalizer does, failing on a closed
+    /// shape's unknown key or a missing required field.
+    fn search(
+        ty: &'a Type,
+        fields: &[Field],
+        open: bool,
+        entries: &[(Value, Value)],
+        fuel: &mut usize,
+    ) -> Option<Self> {
+        // Small records use linear hash lookup. Keep large/indexed hashes
+        // on the normalizer, including its collision accounting.
+        if entries.len() >= 16
+            || fields.len() > 16
+            || (!open && entries.len() > fields.len())
+            || fields.iter().any(|f| f.name.len() > 64)
+            || entries
                 .iter()
-                .any(|field| field.optional || !matches!(field.ty.kind, TypeKind::Scalar(_)))
+                .any(|(k, _)| k.as_bytes().is_none_or(|k| k.len() > 64))
         {
             return None;
         }
-        let mut order = [0; 15];
-        for ((key, _), slot) in hash.buffer.data.iter().zip(&mut order) {
-            let name = key.as_bytes()?;
-            *slot = u8::try_from(
-                fields
-                    .binary_search_by(|field| field.name.as_slice().cmp(name))
-                    .ok()?,
-            )
-            .ok()?;
+        let mut steps = 0;
+        let mut order = [UNKNOWN; 15];
+        for ((key, _), slot) in entries.iter().zip(&mut order) {
+            let key = key.as_bytes()?;
+            let (mut lower, mut upper) = (0, fields.len());
+            while lower < upper {
+                *fuel = fuel.checked_sub(1)?;
+                steps += 1;
+                let middle = lower + (upper - lower) / 2;
+                let name = &fields.get(middle)?.name;
+                steps += u64::from(!name.is_empty() && !key.is_empty());
+                match name.as_slice().cmp(key) {
+                    std::cmp::Ordering::Less => lower = middle + 1,
+                    std::cmp::Ordering::Greater => upper = middle,
+                    std::cmp::Ordering::Equal => {
+                        *slot = u8::try_from(middle).ok()?;
+                        break;
+                    }
+                }
+            }
+            if *slot == UNKNOWN && !open {
+                return None;
+            }
+        }
+        for field in fields {
+            steps += 1;
+            if field.optional {
+                continue;
+            }
+            let mut found = false;
+            for (key, _) in entries {
+                *fuel = fuel.checked_sub(1)?;
+                steps += 1;
+                let key = key.as_bytes()?;
+                if key.len() == field.name.len() {
+                    steps += u64::from(!key.is_empty());
+                    if key == field.name {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if !found {
+                return None;
+            }
         }
         Some(Self {
             ty,
             order,
-            depth,
+            len: u8::try_from(entries.len()).ok()?,
             steps,
         })
-    }
-
-    fn check(&self, ty: &Type, value: &Value, depth: usize) -> Option<u64> {
-        if !std::ptr::eq(ty, self.ty) || depth != self.depth {
-            return None;
-        }
-        let (TypeKind::Shape(fields, false), Kind::Hash(hash)) = (&ty.kind, &value.0) else {
-            return None;
-        };
-        if fields.len() != hash.buffer.data.len() {
-            return None;
-        }
-        for ((key, value), &index) in hash.buffer.data.iter().zip(&self.order) {
-            let field = fields.get(usize::from(index))?;
-            if key.as_bytes()? != field.name {
-                return None;
-            }
-            let TypeKind::Scalar(scalar) = &field.ty.kind else {
-                return None;
-            };
-            if !(field.ty.nullable && matches!(value.0, Kind::Nil))
-                && !scalar_matches(scalar, value)
-            {
-                return None;
-            }
-        }
-        // Matching keys in the same order reproduce every name-comparison
-        // charge; scalar normalization always costs one step. The first full
-        // proof also established the depth and bounded-work checks.
-        Some(self.steps)
     }
 }
 
@@ -210,7 +246,7 @@ pub(super) struct Stream<'a> {
     array: Option<(&'a Type, &'a Type, usize)>,
     steps: Option<u64>,
     saved: Option<(&'a Type, u64)>,
-    record: Option<RecordProof<'a>>,
+    proofs: Proofs<'a>,
 }
 
 impl<'a> Stream<'a> {
@@ -249,16 +285,7 @@ impl<'a> Stream<'a> {
         };
         if depth == array_depth {
             self.steps = self.steps.and_then(|steps| {
-                let cached = self
-                    .record
-                    .as_ref()
-                    .and_then(|record| record.check(element, value, depth));
-                let checked = cached.or_else(|| {
-                    let checked = check(element, value, depth, None)?;
-                    self.record = RecordProof::new(element, value, depth, checked);
-                    Some(checked)
-                });
-                checked.map(|n| steps + n)
+                check(element, value, depth, None, &mut self.proofs).map(|n| steps + n)
             });
         } else if depth + 1 == array_depth {
             self.saved = self.steps.map(|steps| (ty, steps));
@@ -267,8 +294,8 @@ impl<'a> Stream<'a> {
     }
 
     /// Returns the proof only after the document has parsed successfully.
-    pub fn finish(&self, value: &Value) -> Option<u64> {
-        check(self.ty?, value, 0, self.saved)
+    pub fn finish(&mut self, value: &Value) -> Option<u64> {
+        check(self.ty?, value, 0, self.saved, &mut self.proofs)
     }
 }
 
@@ -311,6 +338,30 @@ mod tests {
     fn nullable(mut ty: Type) -> Type {
         ty.nullable = true;
         ty
+    }
+
+    /// An API record with a nested shape and an array, as in the JSON
+    /// benchmarks.
+    fn row() -> Type {
+        shape(
+            vec![
+                field("active", named("bool"), false),
+                field(
+                    "detail",
+                    shape(
+                        vec![
+                            field("city", named("string"), false),
+                            field("note", named("string"), false),
+                        ],
+                        false,
+                    ),
+                    false,
+                ),
+                field("id", named("int"), false),
+                field("tags", array(named("string")), false),
+            ],
+            false,
+        )
     }
 
     /// Parses `text` as `ty` with the streaming proof and without it, then
@@ -451,6 +502,377 @@ mod tests {
         ];
         for (ty, text) in tests {
             assert_proof_matches_normalization(&ty, text);
+        }
+    }
+
+    #[test]
+    fn nested_proofs_match_normalization_and_quota_boundaries() {
+        let rows = array(row());
+        let first = r#"{"active":true,"detail":{"city":"a","note":"b"},"id":1,"tags":["x"]}"#;
+        let packet = shape(
+            vec![
+                field("cursor", named("string"), false),
+                field("records", rows.clone(), false),
+            ],
+            false,
+        );
+        let wrapped = shape(
+            vec![field(
+                "data",
+                shape(vec![field("rows", rows.clone(), false)], false),
+                false,
+            )],
+            false,
+        );
+        let order = shape(
+            vec![
+                field(
+                    "customer",
+                    shape(
+                        vec![
+                            field("name", named("string"), false),
+                            field("tier", named("string"), false),
+                        ],
+                        false,
+                    ),
+                    false,
+                ),
+                field("id", named("int"), false),
+                field(
+                    "items",
+                    array(shape(
+                        vec![
+                            field("price", named("int"), false),
+                            field("qty", named("int"), false),
+                            field("sku", named("string"), false),
+                        ],
+                        false,
+                    )),
+                    false,
+                ),
+            ],
+            false,
+        );
+        let detail = shape(
+            vec![
+                field("city", named("string"), false),
+                field("note", named("string"), false),
+            ],
+            false,
+        );
+        let optional = array(shape(
+            vec![
+                field("detail", nullable(detail), false),
+                field("id", named("int"), false),
+                field(
+                    "meta",
+                    shape(vec![field("k", named("int"), false)], true),
+                    true,
+                ),
+            ],
+            false,
+        ));
+        let blank = array(shape(
+            vec![field(
+                "r",
+                shape(
+                    vec![
+                        field("", named("string"), true),
+                        field("id", named("int"), false),
+                    ],
+                    false,
+                ),
+                false,
+            )],
+            false,
+        ));
+        // Fields of one type, so a value checked against the wrong field
+        // still passes, and optional ones, whose absence changes the
+        // required-field scan of a reordered record.
+        let ints = |open| {
+            array(shape(
+                vec![
+                    field("a", named("int"), true),
+                    field("b", named("int"), false),
+                    field("c", named("int"), true),
+                ],
+                open,
+            ))
+        };
+        // Ten nested shapes and their record outnumber the proof slots.
+        let names = (0..10).map(|n| format!("s{n}")).collect::<Vec<_>>();
+        let many = array(shape(
+            names
+                .iter()
+                .map(|name| {
+                    let leaf = shape(vec![field("v", named("int"), false)], false);
+                    field(name, leaf, false)
+                })
+                .collect(),
+            false,
+        ));
+        let many_row = |v: &str| {
+            let fields = names
+                .iter()
+                .map(|name| format!(r#""{name}":{{"v":{v}}}"#))
+                .collect::<Vec<_>>();
+            format!("{{{}}}", fields.join(","))
+        };
+        let tests = [
+            (
+                rows.clone(),
+                format!(
+                    r#"[{first},{{"active":false,"detail":{{"city":"c","note":"d"}},"id":2,"tags":[]}},{{"active":true,"detail":{{"city":"e","note":"f"}},"id":3,"tags":["y","z"]}}]"#
+                ),
+            ),
+            (
+                rows.clone(),
+                format!(
+                    r#"[{first},{{"active":false,"detail":{{"note":"d","city":"c"}},"id":2,"tags":["y"]}},{{"active":true,"detail":{{"city":"e","note":"f"}},"id":3,"tags":["z"]}}]"#
+                ),
+            ),
+            (
+                rows.clone(),
+                format!(
+                    r#"[{first},{{"tags":["y"],"id":2,"detail":{{"city":"c","note":"d"}},"active":false}},{first}]"#
+                ),
+            ),
+            (
+                rows.clone(),
+                format!(r#"[{first},{{"active":false,"detail":{{"city":"c"}},"id":2,"tags":[]}}]"#),
+            ),
+            (
+                rows.clone(),
+                format!(
+                    r#"[{first},{{"active":false,"detail":{{"city":"c","note":"d","x":1}},"id":2,"tags":[]}}]"#
+                ),
+            ),
+            (
+                rows.clone(),
+                format!(
+                    r#"[{first},{{"active":false,"detail":{{"city":1,"note":"d"}},"id":2,"tags":[]}}]"#
+                ),
+            ),
+            (
+                rows.clone(),
+                format!(
+                    r#"[{first},{{"active":false,"detail":{{"city":"c","note":"d"}},"id":2,"tags":["y",5]}}]"#
+                ),
+            ),
+            (
+                rows.clone(),
+                format!(
+                    r#"[{first},{{"active":false,"detail":{{"city":"c","city":"g","note":"d"}},"id":2,"tags":[]}},{{"active":true,"detail":{{"city":"e","note":"f"}},"id":3,"tags":[]}}]"#
+                ),
+            ),
+            (
+                rows.clone(),
+                format!(r#"[{first},{{"active":false,"detail":null,"id":2,"tags":[]}}]"#),
+            ),
+            (
+                rows.clone(),
+                format!(r#"[{first},{{"active":false,"detail":{{"city":"c","note":"d"}},"id":2}}]"#),
+            ),
+            (
+                packet.clone(),
+                format!(r#"{{"cursor":"n","records":[{first},{first}]}}"#),
+            ),
+            (
+                packet,
+                format!(
+                    r#"{{"records":[{first},{first}],"cursor":"n","records":[{first},{{"active":true,"detail":{{"city":"a","note":"b"}},"id":"bad","tags":[]}}]}}"#
+                ),
+            ),
+            (
+                wrapped.clone(),
+                format!(r#"{{"data":{{"rows":[{first},{first},{first}]}}}}"#),
+            ),
+            (
+                wrapped,
+                format!(
+                    r#"{{"data":{{"rows":[{first},{{"active":true,"detail":{{"note":"b","city":"a"}},"id":1,"tags":[]}}]}}}}"#
+                ),
+            ),
+            (
+                array(order.clone()),
+                r#"[{"customer":{"name":"a","tier":"gold"},"id":1,"items":[{"price":1,"qty":2,"sku":"x"},{"price":3,"qty":4,"sku":"y"}]},{"customer":{"name":"b","tier":"silver"},"id":2,"items":[{"price":5,"qty":6,"sku":"z"}]}]"#.into(),
+            ),
+            (
+                array(order.clone()),
+                r#"[{"customer":{"name":"a","tier":"gold"},"id":1,"items":[{"price":1,"qty":2,"sku":"x"}]},{"customer":{"tier":"silver","name":"b"},"id":2,"items":[{"sku":"z","price":5,"qty":6},{"price":7,"qty":8,"sku":"w"}]}]"#.into(),
+            ),
+            (
+                array(order),
+                r#"[{"customer":{"name":"a","tier":"gold"},"id":1,"items":[{"price":1,"qty":2,"sku":"x"}]},{"customer":{"name":"b","tier":"silver"},"id":2,"items":[{"price":5,"sku":"z"}]}]"#.into(),
+            ),
+            (
+                optional.clone(),
+                r#"[{"detail":{"city":"a","note":"b"},"id":1,"meta":{"k":1}},{"detail":null,"id":2},{"id":3,"meta":{"k":2,"x":true},"detail":{"city":"c","note":"d"}},{"detail":{"city":"e","note":"f"},"id":4,"meta":{"k":3}},{"detail":{"city":"g","note":"h"},"id":5,"meta":{"k":4,"x":false}}]"#.into(),
+            ),
+            (
+                optional,
+                r#"[{"detail":{"city":"a","note":"b"},"id":1,"meta":{"k":1}},{"detail":{"city":"c","note":"d"},"id":2,"meta":{"x":1}}]"#.into(),
+            ),
+            (
+                blank,
+                r#"[{"r":{"":"","id":1}},{"r":{"":"x","id":2}},{"r":{"id":3}},{"r":{"id":4,"":""}}]"#.into(),
+            ),
+            (
+                rows.clone(),
+                format!(
+                    r#"[{first},{{"active":false,"detail":{{"city":"c","nope":"d"}},"id":2,"tags":[]}}]"#
+                ),
+            ),
+            (
+                ints(false),
+                r#"[{"a":1,"b":2},{"c":3,"b":4},{"b":5,"a":6},{"a":7,"b":8,"c":9},{"c":1,"b":2,"a":3},{"a":4,"b":5}]"#.into(),
+            ),
+            (
+                ints(true),
+                r#"[{"xx":1,"b":2},{"a":3,"b":4},{"b":5,"x":6},{"b":7,"c":8},{"b":9}]"#.into(),
+            ),
+            (many.clone(), format!("[{},{}]", many_row("1"), many_row("2"))),
+            (
+                many,
+                format!("[{},{},{}]", many_row("1"), many_row("2"), many_row("true")),
+            ),
+        ];
+        for (ty, text) in tests {
+            assert_proof_matches_normalization(&ty, &text);
+        }
+    }
+
+    #[test]
+    fn remembered_shapes_keep_the_depth_limit() {
+        // An array of records nesting shapes 63 deep, so that the innermost
+        // value sits at the normalizer's depth limit.
+        let mut deep = named("int");
+        for _ in 0..63 {
+            deep = shape(vec![field("n", nullable(deep), false)], false);
+        }
+        let deep = array(deep);
+        let shallow = r#"{"n":{"n":null}}"#;
+        let full = format!("{}1{}", r#"{"n":"#.repeat(63), "}".repeat(63));
+        for text in [
+            format!("[{shallow},{shallow}]"),
+            format!("[{shallow},{full}]"),
+        ] {
+            assert_proof_matches_normalization(&deep, &text);
+        }
+    }
+
+    /// The steps and the fuel, the work bound, that checking `value` spends.
+    fn spend<'a>(
+        ty: &'a Type,
+        value: &Value,
+        depth: usize,
+        proofs: &mut Proofs<'a>,
+    ) -> (u64, usize) {
+        let mut fuel = 4096;
+        let steps = visit(ty, value, depth, None, &mut fuel, proofs).unwrap();
+        (steps, 4096 - fuel)
+    }
+
+    #[test]
+    fn repeated_nested_records_reuse_their_shape_proofs() {
+        let row = row();
+        let mut ctx = CallContext::new(CallOptions::default());
+        let mut parse = |text: &str| crate::json::parse(&mut ctx, text.as_bytes()).unwrap();
+        let first =
+            parse(r#"{"id":1,"active":true,"tags":["a"],"detail":{"note":"n","city":"c"}}"#);
+        let again =
+            parse(r#"{"id":2,"active":false,"tags":["b","c"],"detail":{"note":"m","city":"d"}}"#);
+        let swapped = parse(r#"{"id":3,"active":true,"tags":[],"detail":{"city":"e","note":"o"}}"#);
+        let unproved = |value| spend(&row, value, 1, &mut Proofs::default());
+        let mut proofs = Proofs::default();
+        assert_eq!(spend(&row, &first, 1, &mut proofs), unproved(&first));
+        // With both shapes' key orders proved, each value costs one unit of
+        // fuel: no field searches and no required-field scans.
+        assert_eq!(spend(&row, &again, 1, &mut proofs), (unproved(&again).0, 9));
+        // A nested shape in a new key order takes the full check again, while
+        // its record keeps its proof.
+        let (steps, fuel) = spend(&row, &swapped, 1, &mut proofs);
+        assert_eq!(steps, unproved(&swapped).0);
+        assert!(7 < fuel && fuel < unproved(&swapped).1, "{fuel}");
+        // The new order replaces the old one.
+        assert_eq!(spend(&row, &swapped, 1, &mut proofs), (steps, 7));
+    }
+
+    #[test]
+    fn unknown_keys_of_open_shapes_keep_the_shapes_proof() {
+        let open = shape(vec![field("id", named("int"), false)], true);
+        let mut ctx = CallContext::new(CallOptions::default());
+        let mut parse = |text: &str| crate::json::parse(&mut ctx, text.as_bytes()).unwrap();
+        let known = parse(r#"{"id":1}"#);
+        let extra = parse(r#"{"id":1,"x":2}"#);
+        let mut proofs = Proofs::default();
+        spend(&open, &known, 0, &mut proofs);
+        let unproved = spend(&open, &extra, 0, &mut proofs);
+        assert_eq!(spend(&open, &extra, 0, &mut proofs), unproved);
+        // The record with the unknown key left the earlier key order in place.
+        assert_eq!(spend(&open, &known, 0, &mut proofs).1, 2);
+    }
+
+    #[test]
+    fn large_nested_documents_prove_through_shared_records() {
+        let ty = array(row());
+        let rows = (0..40)
+            .map(|i| {
+                format!(
+                    r#"{{"active":{},"detail":{{"city":"Montréal","note":"line \"{i}\""}},"id":{i},"tags":["api","ready"]}}"#,
+                    i % 3 != 0
+                )
+            })
+            .collect::<Vec<_>>();
+        let text = format!("[{}]", rows.join(","));
+        assert!(text.len() >= super::super::parser::RECORD_MIN_BYTES);
+        // Charge the proof, or normalize the same parse instead.
+        let run = |prove: bool, limit| {
+            let mut ctx = CallContext::new(CallOptions {
+                limits: Limits {
+                    steps: limit,
+                    ..Limits::default()
+                },
+                ..CallOptions::default()
+            });
+            let (value, proof) =
+                crate::json::parse_typed(&mut ctx, text.as_bytes(), "JSON.parse_as", Some(&ty))
+                    .unwrap();
+            let parsed = ctx.stats().steps;
+            let proof = proof.unwrap();
+            let result = (|| {
+                let prepared =
+                    types::prepare(&mut ctx, &ty, |_, _| panic!("unexpected test fixture"))?;
+                if prove {
+                    ctx.charge_each(proof)?;
+                    Ok(value)
+                } else {
+                    prepared.normalize_with(&mut ctx, value, types::Context::Json)
+                }
+            })();
+            let stats = ctx.stats();
+            let result = result
+                .map(|v| {
+                    let mut encoder = CallContext::new(CallOptions::default());
+                    crate::json::stringify(&mut encoder, &v)
+                        .unwrap()
+                        .as_bytes()
+                        .unwrap()
+                        .to_vec()
+                })
+                .map_err(|e: crate::Error| (e.kind, e.message));
+            assert_eq!(ctx.stats().retained_memory_bytes, 0);
+            (parsed, (result, stats.steps, stats.peak_memory_bytes))
+        };
+        let (parsed, baseline) = run(false, None);
+        assert!(baseline.0.is_ok());
+        assert_eq!(run(true, None).1, baseline);
+        for limit in parsed..=baseline.1 {
+            assert_eq!(
+                run(true, Some(limit)).1,
+                run(false, Some(limit)).1,
+                "{limit}"
+            );
         }
     }
 }
