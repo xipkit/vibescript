@@ -8,7 +8,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'mixed-text-placement'))
-from relink import symbols
+from relink import run_link, symbols
 
 SUFFIXES = {'string': 'json6writer12write_string',
             'prefix': 'scan10run_prefix', 'run': '6Output7put_run'}
@@ -40,9 +40,7 @@ def run(link, reference, output, target):
         command = args.copy()
         command[command.index('-o') + 1] = str(binary)
         command += [str(work / 'pad.o'), '-Wl,-order_file,' + str(work / 'order.txt')]
-        process = subprocess.run(['cc', *command], capture_output=True, text=True)
-        (work / 'link.log').write_text(process.stdout + process.stderr)
-        process.check_returncode()
+        run_link(command, work)
         current = {s: v for s, v in symbols(binary).items() if not s.startswith('_vibe201_')}
         if current.keys() != original.keys():
             raise ValueError('relink changed symbol inventory')
