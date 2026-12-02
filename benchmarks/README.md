@@ -92,6 +92,8 @@ The [startup parser report](startup-parser.md) revisits borrowed signature token
 and compact positions with paired measurements and controls for runtime outliers.
 The [performance improvement roadmap](roadmap.md) charts prioritized memory and
 runtime optimization lanes (`VIBE-212`–`VIBE-223`) from current baselines.
+The [script frame return design](script-frame-returns.md) isolates the cost of direct
+calls and ordinary returns on M4 and Intel for the R2 follow-up.
 
 ## History
 
