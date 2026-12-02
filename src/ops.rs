@@ -269,11 +269,8 @@ pub(crate) fn binary(ctx: &mut CallContext, op: &str, a: Value, b: Value) -> Res
         if length <= crate::value::Bytes::INLINE_CAPACITY {
             let a_bytes = a.require_bytes()?;
             let mut inline = [0u8; crate::value::Bytes::INLINE_CAPACITY];
-            if let Some(head) = inline.get_mut(..a_len) {
-                head.copy_from_slice(a_bytes);
-            }
-            if let Some(tail) = inline.get_mut(a_len..length) {
-                tail.copy_from_slice(b_bytes);
+            for (slot, &byte) in inline.iter_mut().zip(a_bytes.iter().chain(b_bytes)) {
+                *slot = byte;
             }
             if !a_bytes.is_empty() {
                 ctx.work_bytes(a_bytes.len())?;

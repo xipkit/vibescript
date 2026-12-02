@@ -35,11 +35,10 @@ impl<T> PackedArc<T> {
     }
 
     fn into_arc(self) -> Arc<T> {
-        let raw = self.0;
-        std::mem::forget(self);
-        // SAFETY: `self` owned one strong reference created by `Arc::into_raw`,
-        // and `forget` prevents `Drop` from releasing it a second time.
-        unsafe { Arc::from_raw(raw) }
+        let this = std::mem::ManuallyDrop::new(self);
+        // SAFETY: `this` owned one strong reference created by `Arc::into_raw`,
+        // and `ManuallyDrop` prevents `Drop` from releasing it a second time.
+        unsafe { Arc::from_raw(this.0) }
     }
 
     fn strong_count(&self) -> usize {
