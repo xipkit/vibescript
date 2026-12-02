@@ -184,6 +184,18 @@ The [differential tests](../../docs/checker-diff.md), extended to hosts, nested 
 
 ## Counter log
 
+- Root capability and global bindings now live in a flat `Hash` on `Storage`
+  instead of allocating an `objects::Heap` environment instance, `CallContext`
+  no longer allocates a separate `capability_names` buffer, and pure,
+  export-safe `Capability::from_value` grants matching their `Engine::declare_capability`
+  template defer import until first access. Across 197,937 paired engine cases
+  against `a50cff9a`, 629 stable cases (550 `conformance`, 30 `compatibility`,
+  49 `replay`) drop in steps, 527 also drop in tracked peak bytes (by ~1.7–2.1 KiB
+  per call that binds capabilities or globals), and none rise in steps, peak or
+  retained bytes; all observations and quota outcomes stay unchanged aside from
+  the four pre-existing clock- and UUID-dependent replay cases. Only those 629
+  counter deltas were applied.
+
 - Strings and symbols up to 14 bytes now fit in the Value slot. Across
   233,902 paired engine and parser cases, 113,840 successful calls use a lower
   tracked peak and 58,382 retain fewer bytes. Every call that succeeded in both

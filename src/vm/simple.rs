@@ -26,7 +26,9 @@ pub(super) fn run(
     }
     // Root bindings, such as a capability's name, and host globals take the
     // place of a local that no slot binds, which the general loop resolves.
-    let shadowed = storage.bindings.is_some() || !ctx.options.globals.is_empty();
+    let shadowed = !storage.bindings.buffer.data.is_empty()
+        || !ctx.options.globals.is_empty()
+        || !ctx.options.capabilities.is_empty();
     loop {
         match *function.code.at(frame.ip)? {
             Op::Nil => {
@@ -376,7 +378,7 @@ pub(super) fn run(
             Op::RootCall(_, expanded) => {
                 // Without host bindings a resolved call needs no pending target.
                 if expanded
-                    || !ctx.capability_names.data.is_empty()
+                    || !ctx.options.capabilities.is_empty()
                     || !ctx.options.globals.is_empty()
                 {
                     return Ok(());
@@ -811,6 +813,7 @@ fn update(
             guard: None,
             locals: &mut storage.locals.data,
             globals: &mut storage.globals.data,
+            bindings: &mut storage.bindings.buffer.data,
             namespaces: &mut storage.namespaces.data,
         },
         &mut storage.addresses.data,
@@ -842,6 +845,7 @@ fn append_loop_tail(
             guard: None,
             locals: &mut storage.locals.data,
             globals: &mut storage.globals.data,
+            bindings: &mut storage.bindings.buffer.data,
             namespaces: &mut storage.namespaces.data,
         },
         &mut storage.addresses.data,
@@ -868,6 +872,7 @@ fn assign(
             guard: None,
             locals: &mut storage.locals.data,
             globals: &mut storage.globals.data,
+            bindings: &mut storage.bindings.buffer.data,
             namespaces: &mut storage.namespaces.data,
         },
         &mut storage.addresses.data,
