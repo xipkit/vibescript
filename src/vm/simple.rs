@@ -1,4 +1,5 @@
-//! The interpreter's tight loop for local operations and same-program calls.
+//! A tight loop for the instructions that need no scope lookup, frame change or
+//! operator dispatch.
 //!
 //! Each instruction here advances, charges and behaves exactly as its arm in
 //! [`Run::advance`], which runs every instruction this loop declines, including
@@ -13,501 +14,389 @@ use crate::bytecode::{Extended, Function, Method, Operator};
 pub(super) fn run(
     ctx: &mut CallContext,
     program: &Program,
-    frames: &mut Buffer<Frame>,
+    function: &Function,
+    outer: &[Frame],
+    frame: &mut Frame,
     storage: &mut Storage,
     stack: &mut Buffer<Value>,
-    floor: usize,
 ) -> Result<()> {
+    // A required file's own bindings live in its scope rather than in slots.
     if program.file {
         return Ok(());
     }
     // Root bindings, such as a capability's name, and host globals take the
     // place of a local that no slot binds, which the general loop resolves.
     let shadowed = storage.bindings.is_some() || !ctx.options.globals.is_empty();
-    'frames: loop {
-        let (frame, outer) = frames
-            .data
-            .split_last_mut()
-            .ok_or(violation("run requires a frame"))?;
-        let function = program.functions.at(frame.required_function()?)?;
-        loop {
-            match *function.code.at(frame.ip)? {
-                Op::Nil => {
-                    step(ctx, frame)?;
-                    push(ctx, stack, Value::nil())?;
+    loop {
+        match *function.code.at(frame.ip)? {
+            Op::Nil => {
+                step(ctx, frame)?;
+                push(ctx, stack, Value::nil())?;
+            }
+            Op::Pop => {
+                step(ctx, frame)?;
+                discard(stack.pop()?);
+            }
+            Op::Dup => {
+                step(ctx, frame)?;
+                let value = copy(stack.top()?);
+                push(ctx, stack, value)?;
+            }
+            Op::Constant(n) => {
+                step(ctx, frame)?;
+                let value = program.constants.at(n as usize)?;
+                let value = if matches!(
+                    value.0,
+                    Kind::Nil | Kind::Bool(_) | Kind::Int(_) | Kind::Float(_)
+                ) {
+                    ctx.charge(1)?;
+                    copy(value)
+                } else {
+                    import_constant(ctx, value)?
+                };
+                push(ctx, stack, value)?;
+            }
+            Op::Shared(slot) => {
+                step(ctx, frame)?;
+                let value = shared(ctx, program, storage, slot as usize)?;
+                push(ctx, stack, value)?;
+            }
+            Op::Load(n) => {
+                let Some(slot) = local(ctx, outer, function, frame, storage, n as usize, shadowed)?
+                else {
+                    return Ok(());
+                };
+                let mut value = storage
+                    .locals
+                    .at(slot)?
+                    .as_ref()
+                    .map_or_else(Value::nil, copy);
+                if matches!(value.0, Kind::Offset(_) | Kind::Builtin(_)) {
+                    value = special_value(ctx, &value)?;
                 }
-                Op::Pop => {
+                push(ctx, stack, value)?;
+            }
+            Op::LoadOptional(n, _, _) => {
+                let own = frame.local_base() + n as usize;
+                let slot = if storage.locals.at(own)?.is_some() {
                     step(ctx, frame)?;
-                    discard(stack.pop()?);
-                }
-                Op::Dup => {
-                    step(ctx, frame)?;
-                    let value = copy(stack.top()?);
-                    push(ctx, stack, value)?;
-                }
-                Op::Constant(n) => {
-                    step(ctx, frame)?;
-                    let value = program.constants.at(n as usize)?;
-                    let value = if matches!(
-                        value.0,
-                        Kind::Nil | Kind::Bool(_) | Kind::Int(_) | Kind::Float(_)
-                    ) {
-                        ctx.charge(1)?;
-                        copy(value)
-                    } else {
-                        import_constant(ctx, value)?
-                    };
-                    push(ctx, stack, value)?;
-                }
-                Op::Shared(slot) => {
-                    step(ctx, frame)?;
-                    let value = shared(ctx, program, storage, slot as usize)?;
-                    push(ctx, stack, value)?;
-                }
-                Op::Load(n) => {
-                    let Some(slot) =
-                        local(ctx, outer, function, frame, storage, n as usize, shadowed)?
-                    else {
-                        return Ok(());
-                    };
-                    let mut value = storage
-                        .locals
-                        .at(slot)?
-                        .as_ref()
-                        .map_or_else(Value::nil, copy);
-                    if matches!(value.0, Kind::Offset(_) | Kind::Builtin(_)) {
-                        value = special_value(ctx, &value)?;
+                    own
+                } else {
+                    match bound(ctx, outer, function, frame, storage, n as usize)? {
+                        Some(slot) => slot,
+                        None => return Ok(()),
                     }
-                    push(ctx, stack, value)?;
+                };
+                let value = storage
+                    .locals
+                    .at(slot)?
+                    .as_ref()
+                    .ok_or(violation("local must be bound"))?;
+                let value = if matches!(value.0, Kind::Offset(_) | Kind::Builtin(_)) {
+                    special_value(ctx, value)?
+                } else {
+                    copy(value)
+                };
+                push(ctx, stack, value)?;
+            }
+            Op::ReceiverBound(n, next) => {
+                let Some(value) = storage.locals.at(frame.local_base() + n as usize)?.as_ref()
+                else {
+                    return Ok(());
+                };
+                step(ctx, frame)?;
+                let value = copy(value);
+                push(ctx, stack, value)?;
+                frame.ip = next as usize;
+            }
+            Op::Declare(n) => {
+                let Some(slot) = local(ctx, outer, function, frame, storage, n as usize, shadowed)?
+                else {
+                    return Ok(());
+                };
+                storage.locals.at_mut(slot)?.get_or_insert_with(Value::nil);
+            }
+            Op::Store(n) => {
+                let Some(slot) = local(ctx, outer, function, frame, storage, n as usize, shadowed)?
+                else {
+                    return Ok(());
+                };
+                let value = stack.top()?;
+                address::refresh(ctx, slot, value, &mut storage.addresses.data, &[])?;
+                store(storage, slot, copy(value))?;
+            }
+            Op::AddStore(n, number) => {
+                if !number && !plain_operand(stack) {
+                    return Ok(());
                 }
-                Op::LoadOptional(n, _, _) => {
-                    let own = frame.local_base() + n as usize;
-                    let slot = if storage.locals.at(own)?.is_some() {
-                        step(ctx, frame)?;
-                        own
-                    } else {
-                        match bound(ctx, outer, function, frame, storage, n as usize)? {
-                            Some(slot) => slot,
-                            None => return Ok(()),
-                        }
-                    };
-                    let value = storage
-                        .locals
-                        .at(slot)?
-                        .as_ref()
-                        .ok_or(violation("local must be bound"))?;
-                    let value = if matches!(value.0, Kind::Offset(_) | Kind::Builtin(_)) {
-                        special_value(ctx, value)?
-                    } else {
-                        copy(value)
-                    };
-                    push(ctx, stack, value)?;
-                }
-                Op::ReceiverBound(n, next) => {
-                    let Some(value) = storage.locals.at(frame.local_base() + n as usize)?.as_ref()
-                    else {
-                        return Ok(());
-                    };
-                    step(ctx, frame)?;
-                    let value = copy(value);
-                    push(ctx, stack, value)?;
-                    frame.ip = next as usize;
-                }
-                Op::Declare(n) => {
-                    let Some(slot) =
-                        local(ctx, outer, function, frame, storage, n as usize, shadowed)?
-                    else {
-                        return Ok(());
-                    };
-                    storage.locals.at_mut(slot)?.get_or_insert_with(Value::nil);
-                }
-                Op::Store(n) => {
-                    let Some(slot) =
-                        local(ctx, outer, function, frame, storage, n as usize, shadowed)?
-                    else {
-                        return Ok(());
-                    };
-                    let value = stack.top()?;
-                    address::refresh(ctx, slot, value, &mut storage.addresses.data, &[])?;
-                    store(storage, slot, copy(value))?;
-                }
-                Op::AddStore(n, number) => {
-                    if !number && !plain_operand(stack) {
-                        return Ok(());
+                let Some(slot) = local(ctx, outer, function, frame, storage, n as usize, shadowed)?
+                else {
+                    return Ok(());
+                };
+                let b = stack.pop()?;
+                let a = stack.pop()?;
+                let value = match ops::immediate(ctx, Operator::Add, &a, &b)? {
+                    Some(value) => {
+                        discard(a);
+                        discard(b);
+                        value
                     }
-                    let Some(slot) =
-                        local(ctx, outer, function, frame, storage, n as usize, shadowed)?
-                    else {
-                        return Ok(());
-                    };
-                    let b = stack.pop()?;
-                    let a = stack.pop()?;
-                    let value = match ops::immediate(ctx, Operator::Add, &a, &b)? {
-                        Some(value) => {
-                            discard(a);
-                            discard(b);
-                            value
-                        }
-                        None => {
-                            *storage.locals.at_mut(slot)? = None;
-                            ops::binary(ctx, "+", a, b)?
-                        }
-                    };
-                    if !storage.addresses.data.is_empty() {
-                        address::refresh(ctx, slot, &value, &mut storage.addresses.data, &[])?;
+                    None => {
+                        *storage.locals.at_mut(slot)? = None;
+                        ops::binary(ctx, "+", a, b)?
                     }
-                    store(storage, slot, copy(&value))?;
-                    push(ctx, stack, value)?;
+                };
+                if !storage.addresses.data.is_empty() {
+                    address::refresh(ctx, slot, &value, &mut storage.addresses.data, &[])?;
                 }
-                Op::Binary(op, number) => {
-                    if !number && !plain_operand(stack) {
-                        return Ok(());
+                store(storage, slot, copy(&value))?;
+                push(ctx, stack, value)?;
+            }
+            Op::Binary(op, number) => {
+                if !number && !plain_operand(stack) {
+                    return Ok(());
+                }
+                step(ctx, frame)?;
+                let b = stack.pop()?;
+                let a = stack.pop()?;
+                let value = match ops::immediate(ctx, op, &a, &b)? {
+                    Some(value) => {
+                        discard(a);
+                        discard(b);
+                        value
                     }
-                    step(ctx, frame)?;
-                    let b = stack.pop()?;
-                    let a = stack.pop()?;
-                    let value = match ops::immediate(ctx, op, &a, &b)? {
-                        Some(value) => {
-                            discard(a);
-                            discard(b);
-                            value
-                        }
-                        None => ops::binary(ctx, op.name(), a, b)?,
-                    };
-                    if let Kind::Bool(value) = value.0 {
-                        match *function.code.at(frame.ip)? {
-                            Op::Dup => {
-                                if let [
-                                    Op::Dup,
-                                    branch @ (Op::JumpFalse(_) | Op::JumpTrue(_)),
-                                    Op::Pop,
-                                    ..,
-                                ] = function.code.tail(frame.ip)?
-                                {
-                                    let (target, taken) = match *branch {
-                                        Op::JumpFalse(target) => (target, !value),
-                                        Op::JumpTrue(target) => (target, value),
-                                        _ => {
-                                            return Err(crate::checked::internal(
-                                                "fused boolean branch requires JumpFalse or JumpTrue",
-                                            ));
-                                        }
-                                    };
-                                    // Binary already freed two operand slots, so neither
-                                    // temporary boolean push could reserve storage.
-                                    step(ctx, frame)?;
-                                    step(ctx, frame)?;
-                                    if taken {
-                                        push(ctx, stack, Value::boolean(value))?;
-                                        frame.ip = target as usize;
-                                    } else {
-                                        step(ctx, frame)?;
+                    None => ops::binary(ctx, op.name(), a, b)?,
+                };
+                if let Kind::Bool(value) = value.0 {
+                    match *function.code.at(frame.ip)? {
+                        Op::Dup => {
+                            if let [
+                                Op::Dup,
+                                branch @ (Op::JumpFalse(_) | Op::JumpTrue(_)),
+                                Op::Pop,
+                                ..,
+                            ] = function.code.tail(frame.ip)?
+                            {
+                                let (target, taken) = match *branch {
+                                    Op::JumpFalse(target) => (target, !value),
+                                    Op::JumpTrue(target) => (target, value),
+                                    _ => {
+                                        return Err(crate::checked::internal(
+                                            "fused boolean branch requires JumpFalse or JumpTrue",
+                                        ));
                                     }
-                                    continue;
-                                }
-                            }
-                            Op::JumpFalse(target) => {
+                                };
+                                // Binary already freed two operand slots, so neither
+                                // temporary boolean push could reserve storage.
                                 step(ctx, frame)?;
-                                if !value {
+                                step(ctx, frame)?;
+                                if taken {
+                                    push(ctx, stack, Value::boolean(value))?;
                                     frame.ip = target as usize;
+                                } else {
+                                    step(ctx, frame)?;
                                 }
                                 continue;
                             }
-                            Op::JumpTrue(target) => {
-                                step(ctx, frame)?;
-                                if value {
-                                    frame.ip = target as usize;
-                                }
-                                continue;
-                            }
-                            Op::LoopTest => {
-                                step(ctx, frame)?;
-                                if !value {
-                                    frame.ip = storage.loops.top()?.end;
-                                }
-                                continue;
-                            }
-                            _ => (),
                         }
-                    }
-                    push(ctx, stack, value)?;
-                }
-                Op::Index(n) => {
-                    // Exported values need their depth checked after indexing,
-                    // unless the checker proved the result plain.
-                    if matches!(
-                        stack.at(stack.data.len() - n as usize - 1)?.0,
-                        Kind::Instance(_)
-                    ) || (ctx.has_exports && !function.plain_values.contains(frame.ip))
-                    {
-                        return Ok(());
-                    }
-                    step(ctx, frame)?;
-                    index(ctx, function, frame, storage, stack, n as usize)?;
-                }
-                Op::IndexLiteral(slot) => {
-                    if !index_literal(ctx, program, function, frame, stack, slot as usize)? {
-                        return Ok(());
-                    }
-                }
-                Op::Array(n) => {
-                    step(ctx, frame)?;
-                    array(ctx, stack, n as usize)?;
-                }
-                Op::Direct(site, n) => {
-                    // Exported values need their arguments and result checked,
-                    // unless the checker proved them plain.
-                    let checked = ctx.has_exports
-                        && !(function.plain_values.contains(frame.ip)
-                            && function.plain_inputs.contains(frame.ip));
-                    if checked || !direct(ctx, program, frame, stack, site, n as usize)? {
-                        return Ok(());
-                    }
-                }
-                Op::AddressBound(n, next) => {
-                    let own = frame.local_base() + n as usize;
-                    let slot = if storage.locals.at(own)?.is_some() {
-                        step(ctx, frame)?;
-                        own
-                    } else {
-                        match bound(ctx, outer, function, frame, storage, n as usize)? {
-                            Some(slot) => slot,
-                            None => return Ok(()),
-                        }
-                    };
-                    let value = storage
-                        .locals
-                        .at(slot)?
-                        .as_ref()
-                        .ok_or(violation("local must be bound"))?
-                        .clone();
-                    storage
-                        .addresses
-                        .push(ctx, Address::new(Some(slot), value))?;
-                    frame.ip = next as usize;
-                }
-                Op::PrepareMember(_, mutating) => {
-                    // A hash's fields can take a member's place.
-                    let receiver = if mutating {
-                        storage.addresses.data.last().map(|address| &address.value)
-                    } else {
-                        stack.data.last()
-                    };
-                    if matches!(
-                        receiver
-                            .ok_or(violation("member receiver must be present"))?
-                            .0,
-                        Kind::Hash(_)
-                    ) {
-                        return Ok(());
-                    }
-                    step(ctx, frame)?;
-                    if mutating {
-                        storage.addresses.top()?.check_present(ctx)?;
-                    }
-                }
-                Op::Shadow(slot) => {
-                    step(ctx, frame)?;
-                    store(storage, frame.local_base() + slot as usize, Value::nil())?;
-                }
-                Op::BlockArg(index, autosplat) => {
-                    // Exported values need their depth checked when read, unless
-                    // the checker proved the block's parameters plain.
-                    if ctx.has_exports && !function.plain_values.contains(frame.ip) {
-                        return Ok(());
-                    }
-                    step(ctx, frame)?;
-                    let value = block_arg(frame, stack, index as usize, autosplat)?
-                        .map_or_else(Value::nil, copy);
-                    // Plain block parameters already have their own shadowed slot.
-                    // Keep each instruction's charge and location, while avoiding
-                    // the temporary operand and the Store/Pop dispatches.
-                    if let [Op::Store(slot), Op::Pop, ..] = function.code.tail(frame.ip)? {
-                        let slot = frame.local_base() + *slot as usize;
-                        if storage.locals.at(slot)?.is_some() {
+                        Op::JumpFalse(target) => {
                             step(ctx, frame)?;
-                            address::refresh(ctx, slot, &value, &mut storage.addresses.data, &[])?;
-                            store(storage, slot, value)?;
-                            step(ctx, frame)?;
+                            if !value {
+                                frame.ip = target as usize;
+                            }
                             continue;
                         }
+                        Op::JumpTrue(target) => {
+                            step(ctx, frame)?;
+                            if value {
+                                frame.ip = target as usize;
+                            }
+                            continue;
+                        }
+                        Op::LoopTest => {
+                            step(ctx, frame)?;
+                            if !value {
+                                frame.ip = storage.loops.top()?.end;
+                            }
+                            continue;
+                        }
+                        _ => (),
                     }
-                    push(ctx, stack, value)?;
                 }
-                Op::IterNext => {
-                    let plain = !ctx.has_exports || function.plain_values.contains(frame.ip);
+                push(ctx, stack, value)?;
+            }
+            Op::Index(n) => {
+                // Exported values need their depth checked after indexing,
+                // unless the checker proved the result plain.
+                if matches!(
+                    stack.at(stack.data.len() - n as usize - 1)?.0,
+                    Kind::Instance(_)
+                ) || (ctx.has_exports && !function.plain_values.contains(frame.ip))
+                {
+                    return Ok(());
+                }
+                step(ctx, frame)?;
+                index(ctx, function, frame, storage, stack, n as usize)?;
+            }
+            Op::IndexLiteral(slot) => {
+                if !index_literal(ctx, program, function, frame, stack, slot as usize)? {
+                    return Ok(());
+                }
+            }
+            Op::Array(n) => {
+                step(ctx, frame)?;
+                array(ctx, stack, n as usize)?;
+            }
+            Op::Direct(site, n) => {
+                // Exported values need their arguments and result checked,
+                // unless the checker proved them plain.
+                let checked = ctx.has_exports
+                    && !(function.plain_values.contains(frame.ip)
+                        && function.plain_inputs.contains(frame.ip));
+                if checked || !direct(ctx, program, frame, stack, site, n as usize)? {
+                    return Ok(());
+                }
+            }
+            Op::AddressBound(n, next) => {
+                let own = frame.local_base() + n as usize;
+                let slot = if storage.locals.at(own)?.is_some() {
                     step(ctx, frame)?;
-                    iterate(ctx, frame, storage, stack, plain)?;
-                }
-                Op::Jump(target) => {
-                    step(ctx, frame)?;
-                    frame.ip = target as usize;
-                }
-                Op::JumpFalse(target) => {
-                    step(ctx, frame)?;
-                    if !truthy(stack.pop()?) {
-                        frame.ip = target as usize;
+                    own
+                } else {
+                    match bound(ctx, outer, function, frame, storage, n as usize)? {
+                        Some(slot) => slot,
+                        None => return Ok(()),
                     }
+                };
+                let value = storage
+                    .locals
+                    .at(slot)?
+                    .as_ref()
+                    .ok_or(violation("local must be bound"))?
+                    .clone();
+                storage
+                    .addresses
+                    .push(ctx, Address::new(Some(slot), value))?;
+                frame.ip = next as usize;
+            }
+            Op::PrepareMember(_, mutating) => {
+                // A hash's fields can take a member's place.
+                let receiver = if mutating {
+                    storage.addresses.data.last().map(|address| &address.value)
+                } else {
+                    stack.data.last()
+                };
+                if matches!(
+                    receiver
+                        .ok_or(violation("member receiver must be present"))?
+                        .0,
+                    Kind::Hash(_)
+                ) {
+                    return Ok(());
                 }
-                Op::JumpTrue(target) => {
-                    step(ctx, frame)?;
-                    if truthy(stack.pop()?) {
-                        frame.ip = target as usize;
-                    }
+                step(ctx, frame)?;
+                if mutating {
+                    storage.addresses.top()?.check_present(ctx)?;
                 }
-                Op::JumpNil(target) => {
-                    step(ctx, frame)?;
-                    if matches!(stack.top()?.0, Kind::Nil) {
-                        frame.ip = target as usize;
-                    }
+            }
+            Op::Shadow(slot) => {
+                step(ctx, frame)?;
+                store(storage, frame.local_base() + slot as usize, Value::nil())?;
+            }
+            Op::BlockArg(index, autosplat) => {
+                // Exported values need their depth checked when read, unless
+                // the checker proved the block's parameters plain.
+                if ctx.has_exports && !function.plain_values.contains(frame.ip) {
+                    return Ok(());
                 }
-                Op::LoopTest => {
-                    step(ctx, frame)?;
-                    if !truthy(stack.pop()?) {
-                        frame.ip = storage.loops.top()?.end;
-                    }
-                }
-                Op::LoopBody => {
-                    step(ctx, frame)?;
-                    let state = storage.loops.top_mut()?;
-                    discard(std::mem::replace(&mut state.last, stack.pop()?));
-                    frame.ip = state.next;
-                    if stack.data.len() > state.base
-                        || storage.addresses.data.len() > state.address_base
-                        || storage.bypasses.data.len() > state.bypass_base
-                        || storage.texts.data.len() > state.text_base
-                        || storage.arguments.data.len() > state.argument_base
-                    {
-                        clean_loop(storage, stack)?;
-                    }
-                }
-                Op::RootCall(_, expanded) => {
-                    // Without host bindings a resolved call needs no pending target.
-                    if expanded
-                        || !ctx.capability_names.data.is_empty()
-                        || !ctx.options.globals.is_empty()
-                    {
-                        return Ok(());
-                    }
-                    step(ctx, frame)?;
-                }
-                Op::Extended(_) => {
-                    if !addressed(ctx, program, function, frame, storage, stack)? {
-                        return Ok(());
-                    }
-                }
-                Op::Call(callee, count) => {
-                    if !call(
-                        ctx,
-                        program,
-                        frames,
-                        storage,
-                        stack,
-                        callee as usize,
-                        count as usize,
-                    )? {
-                        return Ok(());
-                    }
-                    continue 'frames;
-                }
-                op @ (Op::Return | Op::Finish) => {
-                    if matches!(op, Op::Finish)
-                        && outer.last().is_some_and(Frame::pooled_iteration)
-                        && finish_pooled(ctx, function, outer, frame, storage, stack)?
-                    {
+                step(ctx, frame)?;
+                let value = block_arg(frame, stack, index as usize, autosplat)?
+                    .map_or_else(Value::nil, copy);
+                // Plain block parameters already have their own shadowed slot.
+                // Keep each instruction's charge and location, while avoiding
+                // the temporary operand and the Store/Pop dispatches.
+                if let [Op::Store(slot), Op::Pop, ..] = function.code.tail(frame.ip)? {
+                    let slot = frame.local_base() + *slot as usize;
+                    if storage.locals.at(slot)?.is_some() {
+                        step(ctx, frame)?;
+                        address::refresh(ctx, slot, &value, &mut storage.addresses.data, &[])?;
+                        store(storage, slot, value)?;
+                        step(ctx, frame)?;
                         continue;
                     }
-                    if !finish(ctx, function, frames, storage, stack, op, floor)? {
-                        return Ok(());
-                    }
-                    continue 'frames;
                 }
-                _ => return Ok(()),
+                push(ctx, stack, value)?;
             }
-        }
-    }
-}
-
-#[inline(never)]
-fn call(
-    ctx: &mut CallContext,
-    program: &Program,
-    frames: &mut Buffer<Frame>,
-    storage: &mut Storage,
-    stack: &mut Buffer<Value>,
-    callee: usize,
-    count: usize,
-) -> Result<bool> {
-    if !storage.activations.data.is_empty()
-        || !ctx.options.globals.is_empty()
-        || !ctx.capability_names.data.is_empty()
-        || !program
-            .functions
-            .get(callee)
-            .is_some_and(|fun| fun.plain || fun.proven.is_some())
-    {
-        return Ok(false);
-    }
-    step(ctx, frames.top_mut()?)?;
-    let base = stack.data.len() - count;
-    enter(
-        program,
-        ctx,
-        frames,
-        storage,
-        callee,
-        stack.span_mut(base, stack.data.len())?,
-        base,
-    )?;
-    stack.data.truncate(base);
-    Ok(true)
-}
-
-#[inline(never)]
-fn finish(
-    ctx: &mut CallContext,
-    function: &Function,
-    frames: &mut Buffer<Frame>,
-    storage: &mut Storage,
-    stack: &mut Buffer<Value>,
-    op: Op,
-    floor: usize,
-) -> Result<bool> {
-    let (frame, outer) = frames
-        .data
-        .split_last_mut()
-        .ok_or(violation("return requires a frame"))?;
-    let Some(caller) = outer.last() else {
-        return Ok(false);
-    };
-    if !storage.activations.data.is_empty()
-        || outer.len() <= floor
-        || caller.program != frame.program
-        || caller.host
-        || caller.function().is_none()
-        || (matches!(op, Op::Return) && frame.parent().is_some())
-        || !plain_return(function, frame, storage, outer.len())
-    {
-        return Ok(false);
-    }
-    step(ctx, frame)?;
-    let value = return_value(ctx, function, frame, stack, op)?;
-    if frame.program == 0 && !frame.binding {
-        while stack.data.len() > frame.base() {
-            discard(stack.pop()?);
-        }
-        while storage.locals.data.len() > frame.local_base() {
-            if let Some(local) = storage.locals.pop()? {
-                discard(local);
+            Op::IterNext => {
+                let plain = !ctx.has_exports || function.plain_values.contains(frame.ip);
+                step(ctx, frame)?;
+                iterate(ctx, frame, storage, stack, plain)?;
             }
+            Op::Jump(target) => {
+                step(ctx, frame)?;
+                frame.ip = target as usize;
+            }
+            Op::JumpFalse(target) => {
+                step(ctx, frame)?;
+                if !truthy(stack.pop()?) {
+                    frame.ip = target as usize;
+                }
+            }
+            Op::JumpTrue(target) => {
+                step(ctx, frame)?;
+                if truthy(stack.pop()?) {
+                    frame.ip = target as usize;
+                }
+            }
+            Op::JumpNil(target) => {
+                step(ctx, frame)?;
+                if matches!(stack.top()?.0, Kind::Nil) {
+                    frame.ip = target as usize;
+                }
+            }
+            Op::LoopTest => {
+                step(ctx, frame)?;
+                if !truthy(stack.pop()?) {
+                    frame.ip = storage.loops.top()?.end;
+                }
+            }
+            Op::LoopBody => {
+                step(ctx, frame)?;
+                let state = storage.loops.top_mut()?;
+                discard(std::mem::replace(&mut state.last, stack.pop()?));
+                frame.ip = state.next;
+                if stack.data.len() > state.base
+                    || storage.addresses.data.len() > state.address_base
+                    || storage.bypasses.data.len() > state.bypass_base
+                    || storage.texts.data.len() > state.text_base
+                    || storage.arguments.data.len() > state.argument_base
+                {
+                    clean_loop(storage, stack)?;
+                }
+            }
+            Op::RootCall(_, expanded) => {
+                // Without host bindings a resolved call needs no pending target.
+                if expanded
+                    || !ctx.capability_names.data.is_empty()
+                    || !ctx.options.globals.is_empty()
+                {
+                    return Ok(());
+                }
+                step(ctx, frame)?;
+            }
+            Op::Extended(_) => {
+                if !addressed(ctx, program, function, frame, storage, stack)? {
+                    return Ok(());
+                }
+            }
+            Op::Finish => {
+                if !finish_pooled(ctx, function, outer, frame, storage, stack)? {
+                    return Ok(());
+                }
+            }
+            _ => return Ok(()),
         }
-        clean_auxiliary(frame, storage);
-        frames.data.pop();
-    } else {
-        unwind(frames, storage, stack, frames.data.len() - 1)?;
     }
-    push(ctx, stack, value)?;
-    Ok(true)
 }
 
 /// Finishes a block turn and starts the next element of an enclosing pooled
@@ -560,7 +449,15 @@ fn finish_pooled(
             discard(previous);
         }
     }
-    clean_auxiliary(frame, storage);
+    if storage.loops.data.len() > frame.loop_base()
+        || storage.arguments.data.len() > frame.argument_base()
+        || storage.iterations.data.len() > frame.iteration_base()
+        || storage.addresses.data.len() > frame.address_base()
+        || storage.bypasses.data.len() > frame.bypass_base()
+        || storage.texts.data.len() > frame.text_base()
+    {
+        clean_pooled_frame(frame, storage);
+    }
     // While the parent driver advances and re-enters the block, the old block
     // frame has logically unwound; marking it `Iteration` hides it from any
     // error diagnostic and tells `Run::advance` to unwind it if a quota fails.
@@ -599,22 +496,9 @@ fn finish_pooled(
     Ok(true)
 }
 
-#[inline]
-fn clean_auxiliary(frame: &Frame, storage: &mut Storage) {
-    if storage.loops.data.len() > frame.loop_base()
-        || storage.arguments.data.len() > frame.argument_base()
-        || storage.iterations.data.len() > frame.iteration_base()
-        || storage.addresses.data.len() > frame.address_base()
-        || storage.bypasses.data.len() > frame.bypass_base()
-        || storage.texts.data.len() > frame.text_base()
-    {
-        truncate_auxiliary(frame, storage);
-    }
-}
-
 #[cold]
 #[inline(never)]
-fn truncate_auxiliary(frame: &Frame, storage: &mut Storage) {
+fn clean_pooled_frame(frame: &Frame, storage: &mut Storage) {
     storage.loops.data.truncate(frame.loop_base());
     storage.arguments.data.truncate(frame.argument_base());
     storage.iterations.data.truncate(frame.iteration_base());

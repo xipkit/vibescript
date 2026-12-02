@@ -632,20 +632,22 @@ impl Run {
                     }
                     continue;
                 }
+                settled = frames.data.len();
             }
+            let current = frames.data.len() - 1;
             let program = &**active;
             let hosts = &program.code.hosts;
-            if let Err(error) = simple::run(ctx, program, frames, storage, stack, floor) {
-                if frames.top()?.function().is_none() {
-                    unwind(frames, storage, stack, frames.data.len() - 1)?;
+            let (outer, rest) = frames.data.split_at_mut(current);
+            let frame = rest.at_mut(0)?;
+            let function = program.functions.at(frame.required_function()?)?;
+            if let Err(error) = simple::run(ctx, program, function, outer, frame, storage, stack) {
+                if frames.at(current)?.function().is_none() {
+                    unwind(frames, storage, stack, current)?;
                 }
                 return Err(error);
             }
-            settled = frames.data.len();
-            let current = settled - 1;
-            let frame = frames.top_mut()?;
-            let function = program.functions.at(frame.required_function()?)?;
             let op = *function.code.at(frame.ip)?;
+            let frame = frames.at_mut(current)?;
             frame.ip += 1;
             // Returns, and calls without host bindings, need nothing from the
             // prologue below.
@@ -683,7 +685,13 @@ impl Run {
                 }
                 Op::Return | Op::Finish => {
                     ctx.charge(1)?;
-                    let value = return_value(ctx, function, frame, stack, op)?;
+                    let mut value = stack.pop()?;
+                    if function.returns_nil && matches!(op, Op::Finish) {
+                        value = Value::nil();
+                    }
+                    if ctx.has_exports && !function.plain_values.contains(frame.ip - 1) {
+                        crate::exports::check(ctx, &value)?;
+                    }
                     let target = if matches!(op, Op::Return)
                         && frame.parent().is_some()
                         && !function.initializer
@@ -704,7 +712,12 @@ impl Run {
                     // releasable program or run boundary, so it unwinds here.
                     if target == current
                         && current > floor
-                        && plain_return(function, frame, storage, current)
+                        && matches!(frame.return_to, ReturnTo::Stack)
+                        && !frame.constructor
+                        && function.return_check.is_none()
+                        && !function.initializer
+                        && !handlers::guards(storage, current)
+                        && !storage.releasing
                         && !(program.index != 0 && program.file && program.environment.is_some())
                     {
                         unwind(frames, storage, stack, current)?;
@@ -3746,37 +3759,6 @@ fn diagnose(
     error
 }
 
-fn plain_return(
-    function: &crate::bytecode::Function,
-    frame: &Frame,
-    storage: &Storage,
-    current: usize,
-) -> bool {
-    matches!(frame.return_to, ReturnTo::Stack)
-        && !frame.constructor
-        && function.return_check.is_none()
-        && !function.initializer
-        && !handlers::guards(storage, current)
-        && !storage.releasing
-}
-
-fn return_value(
-    ctx: &mut CallContext,
-    function: &crate::bytecode::Function,
-    frame: &Frame,
-    stack: &mut Buffer<Value>,
-    op: Op,
-) -> Result<Value> {
-    let mut value = stack.pop()?;
-    if function.returns_nil && matches!(op, Op::Finish) {
-        value = Value::nil();
-    }
-    if ctx.has_exports && !function.plain_values.contains(frame.ip - 1) {
-        crate::exports::check(ctx, &value)?;
-    }
-    Ok(value)
-}
-
 fn normalize_return(
     ctx: &mut CallContext,
     frames: &Buffer<Frame>,
@@ -3785,6 +3767,7 @@ fn normalize_return(
     value: Value,
 ) -> Result<Value> {
     let returning = frames.at(frame)?;
+    let program = returning.program(storage)?.clone();
     if returning.constructor {
         return Ok(returning
             .receiver
@@ -3795,11 +3778,9 @@ fn normalize_return(
     let Some(function) = returning.function() else {
         return Ok(value);
     };
-    let program = returning.program(storage)?;
     let Some(ty) = program.functions.at(function)?.return_check else {
         return Ok(value);
     };
-    let program = program.clone();
     let context = crate::types::Context::Return(&program.functions.at(function)?.trace_name);
     match normalize_type(&program, ctx, frames, storage, frame, (ty, context), value) {
         Ok(value) => Ok(value),
@@ -4677,15 +4658,13 @@ fn enter(
     if args.len() != fun.params.len() {
         return Err(call_arity_error(fun, args.len()));
     }
-    let local_base = open_locals(ctx, storage, fun.locals)?;
+    let local_base = open_locals(ctx, program, storage, Some(function))?;
     if program.index != 0 {
         programs::root(ctx, storage, program.index)?;
     }
-    for (params, values) in fun.params.chunks(16).zip(args.chunks_mut(16)) {
-        ctx.charge_each(values.len() as u64)?;
-        for (param, arg) in params.iter().zip(values) {
-            *storage.locals.at_mut(local_base + param.slot)? = Some(std::mem::take(arg));
-        }
+    for (param, arg) in fun.params.iter().zip(args) {
+        ctx.charge(1)?;
+        *storage.locals.at_mut(local_base + param.slot)? = Some(std::mem::take(arg));
     }
     // Built within the push, which spares the frame an intermediate copy.
     push_frame(
@@ -4932,7 +4911,7 @@ fn bind(
     }
     let block = arguments.block;
     let binding = Binding::new(ctx, &fun.params, arguments)?;
-    let mut frame = new_frame(ctx, program.index, storage, Some(function), base)?;
+    let mut frame = new_frame(ctx, program, storage, Some(function), base)?;
     frame.home = if function != 0 && !fun.initializer {
         std::num::NonZeroU32::new(narrow(frames.data.len() + 1)?)
     } else {
@@ -4972,7 +4951,7 @@ fn enter_iteration(
         if frames.data.len() >= ctx.options.limits.recursion {
             return recursion_exceeded(ctx);
         }
-        let mut frame = new_frame(ctx, program.index, storage, None, base)?;
+        let mut frame = new_frame(ctx, program, storage, None, base)?;
         frame.block = args.block;
         storage.arguments.push(ctx, args)?;
         if pooled {
@@ -4993,44 +4972,43 @@ fn enter_iteration(
 #[inline(always)]
 fn new_frame(
     ctx: &mut CallContext,
-    program: usize,
+    program: &Program,
     storage: &mut Storage,
     function: Option<usize>,
     base: usize,
 ) -> Result<Frame> {
-    let locals = match function {
-        Some(f) => {
-            storage
-                .programs
-                .at(program)?
-                .program
-                .functions
-                .at(f)?
-                .locals
-        }
-        None => 0,
-    };
-    let local_base = open_locals(ctx, storage, locals)?;
-    if program != 0 {
-        programs::root(ctx, storage, program)?;
+    let local_base = open_locals(ctx, program, storage, function)?;
+    if program.index != 0 {
+        programs::root(ctx, storage, program.index)?;
     }
-    Ok(Frame::new(program, storage, function, base, local_base)?)
+    Ok(Frame::new(
+        program.index,
+        storage,
+        function,
+        base,
+        local_base,
+    )?)
 }
 
 /// Adds a function's unbound locals to storage, returning where they start.
-fn open_locals(ctx: &mut CallContext, storage: &mut Storage, locals: usize) -> Result<usize> {
+fn open_locals(
+    ctx: &mut CallContext,
+    program: &Program,
+    storage: &mut Storage,
+    function: Option<usize>,
+) -> Result<usize> {
     let local_base = storage.locals.data.len();
+    let locals = match function {
+        Some(index) => program.functions.at(index)?.locals,
+        None => 0,
+    };
     let Some(capacity) = local_base.checked_add(locals) else {
         return ctx.fail(ErrorKind::Memory, "allocation size overflow");
     };
     storage.locals.ensure(ctx, capacity)?;
-    while storage.locals.data.len() < capacity {
-        let count = (capacity - storage.locals.data.len()).min(16);
-        ctx.charge_each(count as u64)?;
-        storage
-            .locals
-            .data
-            .resize_with(storage.locals.data.len() + count, || None);
+    for _ in 0..locals {
+        ctx.charge(1)?;
+        storage.locals.data.push(None);
     }
     Ok(local_base)
 }
@@ -5271,13 +5249,8 @@ fn enter_block(
     let base = stack.data.len() - count;
     let parent = frames.at(block.parent())?;
     let (receiver, home, outer) = (parent.receiver.clone(), parent.home, parent.block);
-    let mut frame = new_frame(
-        ctx,
-        parent.program as usize,
-        storage,
-        Some(block.function()),
-        base,
-    )?;
+    let program = parent.program(storage)?.clone();
+    let mut frame = new_frame(ctx, &program, storage, Some(block.function()), base)?;
     frame.receiver = receiver;
     frame.parent = Some(narrow(block.parent())?);
     frame.home = home;
@@ -5368,29 +5341,22 @@ fn block_arg<'a>(
 }
 
 /// Keeps a loaded program rooted while any frame can return to it.
-#[inline(always)]
 fn push_frame(
     ctx: &mut CallContext,
     frames: &mut Buffer<Frame>,
     storage: &mut Storage,
     frame: Frame,
 ) -> Result<()> {
-    if frames.data.len() == frames.data.capacity() {
-        let capacity = if frames.data.is_empty() {
-            4
-        } else {
-            frames
-                .data
-                .len()
-                .checked_mul(2)
-                .ok_or_else(|| Error::new(ErrorKind::Memory, "allocation size overflow"))?
-        };
-        frames.ensure(ctx, capacity)?;
+    if frames.data.capacity() == 0 {
+        frames.ensure(ctx, 4)?;
     }
-    if frame.program != 0 {
-        storage.programs.at_mut(frame.program as usize)?.frames += 1;
+    let index = frame.program;
+    if index == 0 {
+        return frames.push(ctx, frame);
     }
-    frames.data.push(frame);
+    let entry = storage.programs.at_mut(index as usize)?;
+    frames.push(ctx, frame)?;
+    entry.frames += 1;
     Ok(())
 }
 

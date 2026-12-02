@@ -28,7 +28,7 @@ impl Call {
                 if frames.data.len() >= ctx.options.limits.recursion {
                     return super::recursion_exceeded(ctx);
                 }
-                let mut frame = new_frame(ctx, program.index, storage, None, stack.data.len())?;
+                let mut frame = new_frame(ctx, program, storage, None, stack.data.len())?;
                 frame.host = true;
                 frame.block = args.block;
                 frame.return_to = return_to;
