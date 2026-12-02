@@ -127,13 +127,14 @@ capacity. Growth clamps to exact `new_len` whenever doubling would exceed the
 call's remaining memory headroom, so a program that fits under exact growth
 does not fail under amortized growth.
 
-Strings that acquire slack track a per-call count and are shrunk back to exact
-capacity when a call completes (and before escaping into host callbacks or
-object cleanup), stopping as soon as no live grown strings remain. Returned
+Calls that grow a string past exact capacity record a flag on `CallContext` and
+shrink uniquely-owned over-provisioned strings back to exact capacity on call
+completion (and before escaping into host callbacks or object cleanup). Returned
 strings therefore keep exact retained capacity rather than retaining growth
-history. If a call completes near its memory limit so the temporary shrink
-reservation does not fit, shrinking is skipped without failing the call,
-leaving that string's retained capacity at its grown size.
+history, while calls that never grow a string pay no completion walk. If a call
+completes near its memory limit so the temporary shrink reservation does not
+fit, shrinking is skipped without failing the call, leaving that string's
+retained capacity at its grown size.
 
 ## Typed arithmetic
 

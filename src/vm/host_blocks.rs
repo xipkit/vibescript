@@ -154,7 +154,7 @@ impl Run {
         )?;
         let program = self.frames.at(current)?.program.clone();
         self.host_arguments(ctx, &program, &method, &mut args)?;
-        if ctx.grown_strings() > 0 {
+        if ctx.has_grown_strings() {
             for value in &mut args.positional.data {
                 value.shrink_grown_strings(ctx);
             }

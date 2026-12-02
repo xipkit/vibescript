@@ -188,6 +188,9 @@ pub(crate) enum Extended {
     Shovel(CallSite, bool),
     AddressTarget(u32, bool),
     AddressStore,
+    TextStart,
+    TextPart,
+    TextEnd(bool),
 }
 
 impl Extended {
@@ -199,6 +202,9 @@ impl Extended {
             Self::Shovel(site, last) => Op::Shovel(site, last),
             Self::AddressTarget(count, read) => Op::AddressTarget(count, read),
             Self::AddressStore => Op::AddressStore,
+            Self::TextStart => Op::TextStart,
+            Self::TextPart => Op::TextPart,
+            Self::TextEnd(symbol) => Op::TextEnd(symbol),
         }
     }
 }
@@ -1475,6 +1481,9 @@ impl Compiler<'_> {
             Op::Shovel(site, last) => Some(Extended::Shovel(site, last)),
             Op::AddressTarget(count, read) => Some(Extended::AddressTarget(count, read)),
             Op::AddressStore => Some(Extended::AddressStore),
+            Op::TextStart => Some(Extended::TextStart),
+            Op::TextPart => Some(Extended::TextPart),
+            Op::TextEnd(symbol) => Some(Extended::TextEnd(symbol)),
             _ => None,
         };
         let op = if let Some(extended) = extended {

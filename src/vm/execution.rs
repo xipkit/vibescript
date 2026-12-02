@@ -251,11 +251,9 @@ impl Execution {
         crate::objects::finish(&mut self.context)?;
         self.context.code_roots = None;
         self.context.host_roots = None;
-        if self.context.grown_strings() > 0 {
+        if self.context.has_grown_strings() {
             value.shrink_grown_strings(&self.context);
-            if self.context.grown_strings() > 0 {
-                shrink_extra(&self.context);
-            }
+            shrink_extra(&self.context);
         }
         self.context.checkpoint()?;
         Ok(Outcome {

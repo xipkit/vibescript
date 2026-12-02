@@ -464,9 +464,9 @@ impl Value {
     }
 
     /// Shrinks uniquely-owned strings that grew with amortized slack back to
-    /// their exact length, stopping as soon as none remain live in `ctx`.
+    /// their exact length.
     pub(crate) fn shrink_grown_strings(&mut self, ctx: &CallContext) {
-        if ctx.grown_strings() == 0 {
+        if !ctx.has_grown_strings() {
             return;
         }
         match &mut self.0 {
@@ -479,9 +479,6 @@ impl Value {
         }
         let mut pending = vec![self];
         while let Some(value) = pending.pop() {
-            if ctx.grown_strings() == 0 {
-                return;
-            }
             match &mut value.0 {
                 Kind::Bytes(bytes) | Kind::Symbol(bytes) => {
                     bytes.shrink_to_exact(ctx);

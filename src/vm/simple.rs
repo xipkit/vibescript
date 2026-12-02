@@ -33,22 +33,6 @@ pub(super) fn run(
                 step(ctx, frame)?;
                 push(ctx, stack, Value::nil())?;
             }
-            Op::TextStart => {
-                step(ctx, frame)?;
-                storage.texts.start(ctx)?;
-            }
-            Op::TextPart => {
-                if matches!(stack.top()?.0, Kind::Instance(_)) {
-                    return Ok(());
-                }
-                step(ctx, frame)?;
-                text_part(ctx, storage, stack)?;
-            }
-            Op::TextEnd(symbol) => {
-                step(ctx, frame)?;
-                let value = text_end(ctx, storage, symbol)?;
-                push(ctx, stack, value)?;
-            }
             Op::Pop => {
                 step(ctx, frame)?;
                 discard(stack.pop()?);
@@ -379,12 +363,12 @@ pub(super) fn run(
                 step(ctx, frame)?;
                 let state = storage.loops.top_mut()?;
                 let value = stack.pop()?;
-                if state.unused && matches!(value.0, Kind::Bytes(_)) {
-                    discard(value);
-                    discard(std::mem::replace(&mut state.last, Value::nil()));
+                let dropped = if state.unused && matches!(value.0, Kind::Bytes(_)) {
+                    value
                 } else {
-                    discard(std::mem::replace(&mut state.last, value));
-                }
+                    std::mem::replace(&mut state.last, value)
+                };
+                discard(dropped);
                 frame.ip = state.next;
                 if stack.data.len() > state.base
                     || storage.addresses.data.len() > state.address_base
@@ -529,18 +513,40 @@ fn clean_pooled_frame(frame: &Frame, storage: &mut Storage) {
 }
 
 #[inline(never)]
-fn text_part(
-    ctx: &mut CallContext,
-    storage: &mut Storage,
-    stack: &mut Buffer<Value>,
-) -> Result<()> {
-    let value = stack.pop()?;
-    crate::text::append(ctx, &value, storage.texts.top_mut()?)
+fn text_start(ctx: &mut CallContext, frame: &mut Frame, storage: &mut Storage) -> Result<bool> {
+    step(ctx, frame)?;
+    storage.texts.start(ctx)?;
+    Ok(true)
 }
 
 #[inline(never)]
-fn text_end(ctx: &mut CallContext, storage: &mut Storage, symbol: bool) -> Result<Value> {
-    storage.texts.finish(ctx, symbol)
+fn text_part(
+    ctx: &mut CallContext,
+    frame: &mut Frame,
+    storage: &mut Storage,
+    stack: &mut Buffer<Value>,
+) -> Result<bool> {
+    if matches!(stack.top()?.0, Kind::Instance(_)) {
+        return Ok(false);
+    }
+    step(ctx, frame)?;
+    let value = stack.pop()?;
+    crate::text::append(ctx, &value, storage.texts.top_mut()?)?;
+    Ok(true)
+}
+
+#[inline(never)]
+fn text_end(
+    ctx: &mut CallContext,
+    frame: &mut Frame,
+    storage: &mut Storage,
+    stack: &mut Buffer<Value>,
+    symbol: bool,
+) -> Result<bool> {
+    step(ctx, frame)?;
+    let value = storage.texts.finish(ctx, symbol)?;
+    push(ctx, stack, value)?;
+    Ok(true)
 }
 
 #[inline(never)]
@@ -584,6 +590,9 @@ fn addressed(
         Extended::Shovel(..) => shovel(ctx, program, function, frame, storage, stack),
         Extended::AddressTarget(n, read) => address_target(ctx, frame, storage, stack, n, read),
         Extended::AddressStore => address_store(ctx, frame, storage, stack),
+        Extended::TextStart => text_start(ctx, frame, storage),
+        Extended::TextPart => text_part(ctx, frame, storage, stack),
+        Extended::TextEnd(symbol) => text_end(ctx, frame, storage, stack, symbol),
     }
 }
 

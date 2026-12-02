@@ -127,8 +127,6 @@ pub(crate) struct Memory {
     #[cfg(target_arch = "x86_64")]
     released: AtomicUsize,
     peak: AtomicUsize,
-    /// Live strings whose capacity grew past their exact length via in-place append.
-    grown_strings: AtomicUsize,
     #[cfg(feature = "tokio")]
     pub(crate) interrupted: AtomicBool,
 }
@@ -166,7 +164,6 @@ impl Memory {
             #[cfg(target_arch = "x86_64")]
             released: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
-            grown_strings: AtomicUsize::new(0),
             #[cfg(feature = "tokio")]
             interrupted: AtomicBool::new(false),
         }
@@ -247,14 +244,6 @@ impl Charge {
         self.memory.used.fetch_sub(bytes, Ordering::Relaxed);
     }
 
-    pub(crate) fn acquire_grown_string(&self) {
-        self.memory.grown_strings.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub(crate) fn release_grown_string(&self) {
-        self.memory.grown_strings.fetch_sub(1, Ordering::Relaxed);
-    }
-
     pub(crate) fn merge(into: &mut Option<Self>, other: Option<Self>) {
         if let Some(mut other) = other {
             if let Some(charge) = into {
@@ -296,6 +285,7 @@ pub struct CallContext {
     pub(crate) namespace_depth: usize,
     pub(crate) scoped_sources: bool,
     pub(crate) has_exports: bool,
+    pub(crate) grown_strings: bool,
     pub(crate) code_roots: Option<Buffer<Arc<crate::code::Code>>>,
     pub(crate) host_roots: Option<Buffer<crate::capability::Root>>,
     pub(crate) capability_names: Buffer<Value>,
@@ -322,6 +312,7 @@ impl CallContext {
             namespace_depth: 0,
             scoped_sources: false,
             has_exports: false,
+            grown_strings: false,
             code_roots: None,
             host_roots: None,
             capability_names: Buffer::empty(),
@@ -686,8 +677,12 @@ impl CallContext {
         self.memory.used()
     }
 
-    pub(crate) fn grown_strings(&self) -> usize {
-        self.memory.grown_strings.load(Ordering::Relaxed)
+    pub(crate) fn has_grown_strings(&self) -> bool {
+        self.grown_strings
+    }
+
+    pub(crate) fn mark_grown_string(&mut self) {
+        self.grown_strings = true;
     }
 
     pub(crate) fn owns(&self, charge: &Option<Charge>) -> bool {
