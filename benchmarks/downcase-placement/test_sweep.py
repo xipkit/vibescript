@@ -1,4 +1,5 @@
-"""Tests for sweep.py's layout and variant order and its accounting check, with a fake compare."""
+"""Tests for sweep.py's layout and variant order and its accounting check, with a fake compare,
+and that a failing compare's message reaches stderr."""
 import json
 import os
 import pathlib
