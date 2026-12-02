@@ -608,3 +608,23 @@ def read_bridge -> int;Bridge.read;end
         Some(1)
     );
 }
+
+#[test]
+fn nested_script_returns_release_the_loaded_program_environment() {
+    let files = Files::new(&[(
+        "counter.vibe",
+        "n=2\ndef read -> int; n; end\ndef twice -> int; read + read; end",
+    )]);
+    let script = files
+        .engine()
+        .compile("def run -> int; require('counter').twice; end")
+        .unwrap();
+    let mut execution = Execution::new(&script, "run", &[], &[], requiring()).unwrap();
+    let run = execution.run.as_mut().unwrap();
+    assert_eq!(run.run(&mut execution.context).unwrap().as_int(), Some(4));
+
+    let [_, loaded] = run.storage.programs.data.as_slice() else {
+        panic!("expected the root program and the required file");
+    };
+    assert!(!loaded.program.environment.as_ref().unwrap().rooted());
+}

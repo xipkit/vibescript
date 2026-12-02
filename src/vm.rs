@@ -713,7 +713,21 @@ impl Run {
                         && !storage.releasing
                         && !(program.index != 0 && program.file && program.environment.is_some())
                     {
-                        unwind(frames, storage, stack, current)?;
+                        if frame.program.index == 0
+                            && !frame.binding
+                            && storage.loops.data.len() == frame.loop_base()
+                            && storage.arguments.data.len() == frame.argument_base()
+                            && storage.iterations.data.len() == frame.iteration_base()
+                            && storage.addresses.data.len() == frame.address_base()
+                            && storage.bypasses.data.len() == frame.bypass_base()
+                            && storage.texts.data.len() == frame.text_base()
+                        {
+                            stack.data.truncate(frame.base());
+                            storage.locals.data.truncate(frame.local_base());
+                            frames.data.truncate(current);
+                        } else {
+                            unwind(frames, storage, stack, current)?;
+                        }
                         stack.push(ctx, value)?;
                         continue;
                     }
