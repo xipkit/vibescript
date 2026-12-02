@@ -104,7 +104,10 @@ pub(crate) enum Op {
     TextStart,
     TextPart,
     TextEnd(bool),
-    Hash(u32),
+    /// Builds a hash literal from `.0` key-value pairs on the stack; `.1` is
+    /// set when all keys are statically distinct strings below the index
+    /// threshold, letting the VM skip duplicate-key scans.
+    Hash(u32, bool),
     RangeStart,
     Range(bool, bool, bool),
     Index(u32),
@@ -187,6 +190,7 @@ pub(crate) enum Extended {
     Shovel(CallSite, bool),
     AddressTarget(u32, bool),
     AddressStore,
+    Hash(u32, bool),
 }
 
 impl Extended {
@@ -198,8 +202,26 @@ impl Extended {
             Self::Shovel(site, last) => Op::Shovel(site, last),
             Self::AddressTarget(count, read) => Op::AddressTarget(count, read),
             Self::AddressStore => Op::AddressStore,
+            Self::Hash(count, distinct) => Op::Hash(count, distinct),
         }
     }
+}
+
+/// Returns whether a hash literal's compile-time keys are all distinct and
+/// stay below [`crate::hash::INDEX_THRESHOLD`], so the VM can build the hash
+/// directly without duplicate-key scans or extra compiler working storage.
+fn distinct_hash_keys(values: &[(crate::compilation::Bytes, Expr)]) -> bool {
+    if values.len() >= crate::hash::INDEX_THRESHOLD {
+        return false;
+    }
+    for (i, (key, _)) in values.iter().enumerate() {
+        for (other, _) in values.iter().take(i) {
+            if **key == **other {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Narrows an index to the 32 bits instructions and frames keep: a
@@ -1469,6 +1491,7 @@ impl Compiler<'_> {
             Op::Shovel(site, last) => Some(Extended::Shovel(site, last)),
             Op::AddressTarget(count, read) => Some(Extended::AddressTarget(count, read)),
             Op::AddressStore => Some(Extended::AddressStore),
+            Op::Hash(count, distinct) => Some(Extended::Hash(count, distinct)),
             _ => None,
         };
         let op = if let Some(extended) = extended {
@@ -2808,7 +2831,8 @@ impl<'a, 'x> Compiling<'a, 'x> {
                     self.c().literal(k.compiler_constant())?;
                     self.expr(v).await?;
                 }
-                self.c().emit(Op::Hash(narrow(values.len())?));
+                let distinct = distinct_hash_keys(values);
+                self.c().emit(Op::Hash(narrow(values.len())?, distinct));
             }
             Node::Unary(op, v) => {
                 self.expr(v).await?;
