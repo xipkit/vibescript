@@ -11,6 +11,8 @@ order of every code section, and checks that the same functions are present.
 
 Each layout goes to OUTPUT/pad-NNNNN/compare or OUTPUT/seed-NNNNN/compare, with
 debug sections stripped, and OUTPUT/manifest.json records where the code went.
+Everything the linker printed for a layout, warnings included, is in link.log
+beside it; a link that fails stops the run with the end of that log.
 """
 import argparse
 import hashlib
@@ -28,6 +30,8 @@ WATCHED = {
     'ascii_run': re.compile(r'10vibescript4scan9ascii_run$'),
     'copy': re.compile(r'10vibescript4text4case9transforms_0B7_$'),
 }
+# The lines of a failed link's output to show; its link.log keeps them all.
+LOG_TAIL = 20
 
 
 def text_range(binary):
@@ -68,13 +72,26 @@ def text_bytes(binary, scratch):
 
 
 def link(captured, binary, extra):
-    """Replays the captured link into `binary`, without debug sections, adding `extra` arguments."""
+    """Replays the captured link into `binary`, without debug sections, adding `extra` arguments.
+
+    The linker's output goes to link.log beside `binary`, and a failed link
+    stops the run with the end of it.
+    """
     command = list(captured)
     command[command.index('-o') + 1] = str(binary)
     # Debug sections are never loaded; leaving them out keeps hundreds of
     # layouts small without moving any code.
     command.append('-Wl,--strip-debug')
-    subprocess.run(['cc', *command, *extra], check=True, capture_output=True, text=True)
+    log = binary.parent / 'link.log'
+    with log.open('wb') as output:
+        status = subprocess.run(['cc', *command, *extra], stdout=output, stderr=subprocess.STDOUT,
+                                check=False).returncode
+    if status:
+        reason = f'was killed by signal {-status}' if status < 0 else f'exited with status {status}'
+        tail = log.read_text(encoding='utf-8', errors='replace').splitlines()[-LOG_TAIL:]
+        if not tail:
+            raise SystemExit(f'{binary.parent.name}: the link {reason}; {log} is empty')
+        raise SystemExit('\n'.join([f'{binary.parent.name}: the link {reason}; the end of {log}:', *tail]))
 
 
 def front(captured, work, pad):

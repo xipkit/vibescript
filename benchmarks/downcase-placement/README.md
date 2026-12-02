@@ -193,7 +193,8 @@ python3 "$TOOLS/relink.py" "$BUILD/link/link.json" "$BUILD/compare" "$BUILD/layo
 ```
 
 Relinking needs `cc`, `as`, `nm`, `readelf` and `objcopy`; each link takes
-about a second. Write the case's fixture from `scripts/fixtures.py`, then time
+about a second. Each layout's `link.log` holds what its link printed, and a
+link that fails stops the run with the end of that log. Write the case's fixture from `scripts/fixtures.py`, then time
 and summarize:
 
 ```sh
