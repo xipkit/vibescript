@@ -32,6 +32,12 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
+      # The runner image has binutils but not lld, which relink.py's order
+      # file and shuffled sections need.
+      - name: Install lld
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends lld
       # The real-link tests skip when a tool is missing, so fail here instead.
       - name: Print tool versions
         run: |
