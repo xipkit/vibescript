@@ -564,3 +564,14 @@ success exceeds its memory limit, and 1,654 memory failures move to another
 point. No compile outcomes change. These remain accounting drift against the
 preserved observations. The [string storage report](../../benchmarks/string-storage.md)
 includes measured allocation savings, timing tradeoffs, and the full audit.
+
+## Script call frames, 2026-12-01
+
+A 64-bit call frame now occupies 128 bytes. Reserving the first four costs
+512 bytes, down from 544. Among 197,937 paired engine cases, 130,689 stable
+successful calls used less peak memory. Their step and retained-byte counts
+matched. The four varying cases keep their previous records. Recorded only
+the measured peak deltas on existing counters, preserving baseline offsets.
+
+Under tight replay quotas, 32 former memory failures completed and 66 failed
+at a different point. The recorded observations are preserved.
