@@ -372,7 +372,7 @@ fn stored_child(ctx: &mut CallContext, value: &Value, key: &Value) -> Result<Opt
         .and_then(|i| h.buffer.data.get(i))
         .cloned()),
         Kind::Hash(h) => Ok(h
-            .find(ctx, key.hash_key()?)?
+            .find_key_bytes(ctx, key.hash_key_storage(None::<&str>)?)?
             .map(|i| h.buffer.at(i).map(|pair| pair.1.clone()))
             .transpose()?),
         _ => Ok(None),
