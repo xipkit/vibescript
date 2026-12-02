@@ -8,6 +8,7 @@ import subprocess
 
 
 def symbols(binary):
+    """Return {name: (address, kind)} from `nm -n` for the given Mach-O binary."""
     result = {}
     for line in subprocess.check_output(['nm', '-n', str(binary)], text=True).splitlines():
         fields = line.split()
@@ -17,16 +18,64 @@ def symbols(binary):
     return result
 
 
-def run(link, reference, output, count, front_step):
+def text_addresses(table):
+    """Return shifted text symbol addresses, excluding the Mach-O header."""
+    addresses = {s: addr for s, (addr, kind) in table.items()
+                 if kind.lower() == 't' and s != '__mh_execute_header'}
+    if not addresses:
+        raise ValueError('expected at least one text symbol to audit')
+    return addresses
+
+
+def write_padding(work, pads, order):
+    """Assemble padding symbols and write the linker order file."""
+    assembly = '.section __TEXT,__text,regular,pure_instructions\n'
+    for name, length in pads:
+        assembly += f'.p2align 2\n.globl {name}\n.no_dead_strip {name}\n{name}:\n'
+        if length > 0:
+            assembly += f'.rept {length // 4}\nnop\n.endr\n'
+    assembly += '.subsections_via_symbols\n'
+    (work / 'pad.s').write_text(assembly)
+    (work / 'order.txt').write_text('\n'.join(order) + '\n')
+    subprocess.run(['cc', '-c', '-arch', 'arm64', '-mmacosx-version-min=11.0.0',
+                    str(work / 'pad.s'), '-o', str(work / 'pad.o')], check=True)
+
+
+def audit_step(mode, current, prior, selected, front_step):
+    """Verify exact symbol displacement against the preceding placement."""
+    differences = {s: current[s][0] - prior[s][0] for s in current}
+    if mode == 'local':
+        unexpected = {s: d for s, d in differences.items() if d != (4 if s == selected else 0)}
+    else:
+        # Check the actual increment; reject linker alignment rounding.
+        unexpected = {s: d for s, d in differences.items()
+                      if (current[s][1].lower() == 't' or prior[s][1].lower() == 't')
+                      and s != '__mh_execute_header' and d != front_step}
+    if unexpected:
+        raise ValueError(f'{mode} placement audit failed: {unexpected}')
+
+
+def run(link, reference, output, count=32, front_step=16, front_only=False):
+    """Relink across audited placements and emit `variants.json` for `measure.py`."""
+    if not isinstance(count, int) or isinstance(count, bool) or not 1 <= count <= 256:
+        raise ValueError('count must be 1..256')
+    if not isinstance(front_step, int) or isinstance(front_step, bool) or front_step <= 0 or front_step % 4 != 0:
+        raise ValueError('front_step must be a positive multiple of 4')
+    link = pathlib.Path(link)
+    reference = pathlib.Path(reference)
+    output = pathlib.Path(output)
     args = json.loads(link.read_text())
     original = symbols(reference)
-    selected = [s for s in original if re.search(r'json6writer10write_text$', s)]
-    if len(selected) != 1:
-        raise ValueError(f'expected one write_text symbol: {selected}')
-    selected = selected[0]
+    selected = None
+    if not front_only:
+        matches = [s for s in original if re.search(r'json6writer10write_text$', s)]
+        if len(matches) != 1:
+            raise ValueError(f'expected one write_text symbol: {matches}')
+        selected = matches[0]
     output.mkdir(parents=True, exist_ok=True)
     variants = {}
-    for mode in ['local', 'front']:
+    modes = ['front'] if front_only else ['local', 'front']
+    for mode in modes:
         prior = None
         for index in range(1, count + 1):
             work = output / f'{mode}-{index:02}'
@@ -37,36 +86,23 @@ def run(link, reference, output, count, front_step):
             if mode == 'local':
                 pads.append(('_vibe199_pad_b', 4 * (count + 32) - size))
                 order.extend([selected, '_vibe199_pad_b'])
-            assembly = '.section __TEXT,__text,regular,pure_instructions\n'
-            for name, length in pads:
-                assembly += f'.p2align 2\n.globl {name}\n.no_dead_strip {name}\n{name}:\n'
-                assembly += 'nop\n' * (length // 4)
-            assembly += '.subsections_via_symbols\n'
-            (work / 'pad.s').write_text(assembly)
-            (work / 'order.txt').write_text('\n'.join(order) + '\n')
-            subprocess.run(['cc', '-c', '-arch', 'arm64', '-mmacosx-version-min=11.0.0',
-                            str(work / 'pad.s'), '-o', str(work / 'pad.o')], check=True)
-            binary = work / 'compare'
+            write_padding(work, pads, order)
+            binary = work / reference.name
             command = args.copy()
             command[command.index('-o') + 1] = str(binary)
             command += [str(work / 'pad.o'), '-Wl,-order_file,' + str(work / 'order.txt')]
             subprocess.run(['cc', *command], capture_output=True, text=True, check=True)
             current = {s: v for s, v in symbols(binary).items() if not s.startswith('_vibe199_')}
-            if current.keys() != original.keys():
+            if current.keys() != original.keys() or any(current[s][1] != original[s][1] for s in current):
                 raise ValueError('relink changed symbol inventory')
+            text = text_addresses(current)
             if prior is not None:
-                differences = {s: current[s][0] - prior[s][0] for s in current}
-                if mode == 'local':
-                    unexpected = {s: d for s, d in differences.items() if d != (4 if s == selected else 0)}
-                else:
-                    # Check the actual increment; reject linker alignment rounding.
-                    unexpected = {s: d for s, d in differences.items()
-                                  if current[s][1].lower() == 't' and s != '__mh_execute_header' and d != front_step}
-                if unexpected:
-                    raise ValueError(f'{mode} placement audit failed: {unexpected}')
+                audit_step(mode, current, prior, selected, front_step)
             prior = current
+            address_key, address_value = (('text_address', min(text.values()))
+                                          if front_only else ('address', current[selected][0]))
             variants[f'{mode}/{index:02}'] = {
-                'path': str(binary), 'address': current[selected][0], 'pad_bytes': size,
+                'path': str(binary), address_key: address_value, 'pad_bytes': size,
             }
         print(f'{output.name}: {mode}, {count} placements audited', flush=True)
     (output / 'variants.json').write_text(json.dumps(variants, indent=2) + '\n')
@@ -78,8 +114,14 @@ if __name__ == '__main__':
     parser.add_argument('reference', type=pathlib.Path)
     parser.add_argument('output', type=pathlib.Path)
     parser.add_argument('--count', type=int, default=32)
-    parser.add_argument('--front-step', type=int, choices=[4, 16], default=16)
+    parser.add_argument('--front-step', type=int, default=16,
+                        help='instruction-aligned front-pad stride in bytes (positive multiple of 4)')
+    parser.add_argument('--front-only', action='store_true',
+                        help='run only the whole-code front-padding sweep without a JSON writer symbol')
     options = parser.parse_args()
     if not 1 <= options.count <= 256:
         parser.error('count must be 1..256')
-    run(options.link.resolve(), options.reference.resolve(), options.output.resolve(), options.count, options.front_step)
+    if options.front_step <= 0 or options.front_step % 4 != 0:
+        parser.error('front-step must be a positive multiple of 4')
+    run(options.link.resolve(), options.reference.resolve(), options.output.resolve(),
+        options.count, options.front_step, front_only=options.front_only)
