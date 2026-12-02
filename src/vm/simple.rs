@@ -378,7 +378,12 @@ pub(super) fn run(
             Op::LoopBody => {
                 step(ctx, frame)?;
                 let state = storage.loops.top_mut()?;
-                discard(std::mem::replace(&mut state.last, stack.pop()?));
+                let value = stack.pop()?;
+                if state.expression {
+                    discard(value);
+                } else {
+                    discard(std::mem::replace(&mut state.last, value));
+                }
                 frame.ip = state.next;
                 if stack.data.len() > state.base
                     || storage.addresses.data.len() > state.address_base

@@ -2925,7 +2925,10 @@ impl Run {
                 }
                 Op::LoopBody => {
                     let state = storage.loops.top_mut()?;
-                    state.last = stack.pop()?;
+                    let value = stack.pop()?;
+                    if !state.expression {
+                        state.last = value;
+                    }
                     stack.data.truncate(state.base);
                     storage.addresses.data.truncate(state.address_base);
                     storage.bypasses.data.truncate(state.bypass_base);
@@ -5310,6 +5313,9 @@ fn enter_block(
 /// Drops an unused loop-tail array alias before the next append to that array.
 fn take_loop_alias(storage: &mut Storage, receiver: &Value) -> Access<bool> {
     let state = storage.loops.top_mut()?;
+    if state.expression {
+        return Ok(true);
+    }
     if let (Kind::Array(last), Kind::Array(receiver)) = (&state.last.0, &receiver.0)
         && Arc::ptr_eq(last, receiver)
     {
