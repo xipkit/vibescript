@@ -193,6 +193,43 @@ class CommandLineTests(unittest.TestCase):
                 measure.assert_not_called()
 
 
+class ValidationTests(unittest.TestCase):
+    def validate(self, out, accounts, *arguments):
+        """Validates a fixture for each name in `accounts`, where each build charges the counters listed for it; returns stdout."""
+        names = list(accounts["rust-portable"])
+        cases = [{"name": name, "source": "", "args": [], "expected": 1} for name in names]
+
+        def invoke(variant, fixtures, iterations, mode, path):
+            return [{"name": name, "digest": "digest", "result_json": "1",
+                     **dict(zip(compare.ACCOUNTING, accounts[variant][name]))} for name in names]
+
+        stdout = io.StringIO()
+        with patch.object(compare, "conformance_cases", return_value=cases), \
+             patch.object(compare, "benchmark_cases", return_value=[]), \
+             patch.object(compare, "json_benchmark_cases", return_value=[]), \
+             patch.object(compare, "text_benchmark_cases", return_value=[]), \
+             patch.object(compare, "parse_benchmark_cases", return_value=[]), \
+             patch.object(compare, "VARIANTS", list(accounts)), \
+             patch.object(compare, "invoke", side_effect=invoke), \
+             patch.object(compare.golden, "main", return_value=0), \
+             contextlib.redirect_stdout(stdout):
+            compare.validate(out, *arguments)
+        return stdout.getvalue()
+
+    def test_portable_and_simd_builds_must_charge_alike(self):
+        accounts = {"rust-portable": {"a": (1, 2, 3), "b": (4, 5, 6)},
+                    "rust-simd": {"a": (1, 2, 3), "b": (4, 5, 6)}}
+        with tempfile.TemporaryDirectory() as directory:
+            stdout = self.validate(Path(directory), accounts)
+        self.assertIn("rust-simd: 2 shared cases match expected results\n", stdout)
+        for field in range(3):
+            changed = list(accounts["rust-portable"]["b"])
+            changed[field] += 1
+            with self.subTest(field=compare.ACCOUNTING[field]), tempfile.TemporaryDirectory() as directory, \
+                 self.assertRaisesRegex(AssertionError, "Rust accounting differs between portable and SIMD"):
+                self.validate(Path(directory), {**accounts, "rust-simd": {**accounts["rust-simd"], "b": tuple(changed)}})
+
+
 class MeasurementReportTests(unittest.TestCase):
     def test_measure_saves_and_prints_each_binary_and_warns_only_when_unreliable(self):
         for noisy in (False, True):

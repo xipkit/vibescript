@@ -30,6 +30,8 @@ CARGO=ROOT/"scripts/cargo"
 VARIANTS=["rust-portable","rust-simd"]
 # The golden corpora each Rust build is validated against.
 GOLDEN_CORPORA="conformance,language,rejections,compatibility"
+# The counters a validation record charges for its call: logical steps and tracked memory.
+ACCOUNTING=["steps","tracked_peak_bytes","tracked_retained_bytes"]
 # The case generators that --suite chooses between.
 SUITES={"core":benchmark_cases,"site":site_benchmark_cases,"json":json_benchmark_cases,"text":text_benchmark_cases,"parse":parse_benchmark_cases}
 
@@ -87,7 +89,7 @@ def validate(out):
     path.write_text(json.dumps(expected,ensure_ascii=False,sort_keys=True)+"\n")
     reference={case["name"]:case["expected"] for case in expected}
     output_reference={case["name"]:case for case in expected}
-    digests={}
+    digests={};accounts={}
     for variant in VARIANTS:
         records=invoke(variant,path,1,"validate",out/f"validation-{variant}.jsonl")
         assert len(records)==len(reference),(variant,len(records),len(reference))
@@ -99,15 +101,12 @@ def validate(out):
                 if case.get(field.removesuffix("_hex")):
                     assert record[field]==case[field],(variant,record["name"],field,record[field][:500],case[field][:500])
         digests[variant]={record["name"]:record["digest"] for record in records}
+        accounts[variant]={record["name"]:tuple(record[field] for field in ACCOUNTING) for record in records}
         print(f"{variant}: {len(records)} shared cases match expected results",flush=True)
     for name in [c["name"] for c in benchmark_cases()]:
         assert len({digests[v][name] for v in VARIANTS})==1,(name,"output digest differs")
     # Both Rust implementations must charge identical work and allocation capacity.
-    rust=[]
-    for variant in ["rust-portable","rust-simd"]:
-        records=[json.loads(line) for line in (out/f"validation-{variant}.jsonl").read_text().splitlines()]
-        rust.append({r["name"]:tuple(r[k] for k in ["steps","tracked_peak_bytes","tracked_retained_bytes"]) for r in records})
-    assert rust[0]==rust[1],"Rust accounting differs between portable and SIMD"
+    assert accounts["rust-portable"]==accounts["rust-simd"],"Rust accounting differs between portable and SIMD"
     for flavor in ["portable","simd"]:
         print(f"golden-{flavor}:",flush=True)
         assert golden.main(["--no-build","--harness",str(BINS/f"golden-{flavor}"),"--corpus",GOLDEN_CORPORA])==0,f"golden-{flavor} differs from the goldens"
