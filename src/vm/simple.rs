@@ -279,19 +279,18 @@ pub(super) fn run(
                     .push(ctx, Address::new(Some(slot), value))?;
                 frame.ip = next as usize;
             }
-            Op::PrepareMember(_, mutating) => {
-                // A hash's fields can take a member's place.
+            Op::PrepareMember(_, preparation) => {
+                let mutating = preparation == Preparation::Update;
                 let receiver = if mutating {
                     storage.addresses.data.last().map(|address| &address.value)
                 } else {
                     stack.data.last()
                 };
-                if matches!(
-                    receiver
-                        .ok_or(violation("member receiver must be present"))?
-                        .0,
-                    Kind::Hash(_)
-                ) {
+                let receiver = receiver.ok_or(violation("member receiver must be present"))?;
+                // Only an object's fields can shadow a known hash builtin.
+                if let Kind::Hash(hash) = &receiver.0
+                    && (preparation != Preparation::HashBuiltin || hash.object)
+                {
                     return Ok(());
                 }
                 step(ctx, frame)?;

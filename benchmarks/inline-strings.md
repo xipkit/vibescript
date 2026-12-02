@@ -108,3 +108,48 @@ therefore depends on placement. [Loop disassembly and paired placement samples](
 Routing heap-key probes back to the slice comparison moved the 19-byte-key
 control from +7.53% to +6.07%, but worsened the short-key control from +2.28%
 to +10.80%. The measured implementation retains fixed-width key comparison.
+
+## Indexed fetch on Apple M4
+
+Preparing a statically bound hash builtin used to leave the VM's simple loop
+on every call. The compiler now marks these preparations so an ordinary hash
+can stay in the loop and charge the instruction there. Objects still resolve
+fields before evaluating arguments.
+
+| Metered fixture | With inline strings | With direct preparation | Paired change across 32 placements |
+| --- | ---: | ---: | ---: |
+| 1,000 fetches from 64 keys | 87.48 µs | 75.95 µs | −13.06% (−16.32% to −11.07%) |
+| 128 fetches from eight keys | 14.20 µs | 12.86 µs | −9.39% (−11.04% to −6.39%) |
+| Sum 1,000 integers | 9.41 µs | 9.39 µs | 0.00% |
+
+These are release builds of `837a6b25` and `b27b5253`. Each of four
+counterbalanced rounds visited 32 text placements, audited with `nm`,
+64 bytes apart. Times are medians of the per-call timings from 128 batches per build. Percent changes
+are medians of the 32 within-placement paired changes. Against the pre-inline
+build (`20247675`), indexed fetch improved 10.92% and linear fetch improved
+17.87%. Both improved at every placement.
+
+The pre-inline disassembly reads a tag and heap pointer from the key slot.
+With inline strings, the VM moves the 16-byte value onto the operand stack,
+and the probe reads the representation and length from that slot before
+hashing. Copying the inline key into a fresh 16-byte-aligned local before
+the probe took 1.90% longer for literal keys and 2.41% longer for pre-bound
+keys in 12 paired rounds. That experiment leaves the hardware cause unresolved.
+
+A diagnostic binary selected the old or new preparation at compile time for
+the same script. Indexed fetch improved 10.97% across its 32 placements.
+The 19-byte heap key and the pre-bound short key improved 9.78% and 12.07%
+in stock placement. Importing the 64-entry argument alone and doing its first
+fetch were within 0.4% in both key sizes.
+
+A separate 32-placement sweep interleaved each build with a second run of
+the identical baseline binary for all 20 fixtures. Indexed fetch improved
+13.49%, with a +0.16% baseline repeat. All seven direct hash builtins
+improved. The object fallback changed +0.36% in a separate same-binary check.
+
+Across 392 site cases, the median paired time was 4.56% lower with SIMD and
+4.59% lower with the portable scanner than before inline strings. Against
+the preceding inline build the SIMD suite changed +0.55%. All 233,902 golden
+cases kept their counters and diagnostics. Four previously variable replay
+cases differed only in their returned value.
+[Raw samples, binary hashes, disassembly and import controls](results/inline-strings/arm64-fetch.json.gz).

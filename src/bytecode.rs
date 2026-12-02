@@ -56,7 +56,7 @@ pub(crate) enum Op {
     FileValue(u32, u32, Receiving),
     FileAddress(u32, u32),
     RootAddress(u32, u32),
-    PrepareMember(CallSite, bool),
+    PrepareMember(CallSite, Preparation),
     StoreDeclaration(u32),
     Regex(u32),
     TypeShadowed(u32, u32),
@@ -385,6 +385,14 @@ pub(crate) struct CallSite {
     pub iteration: Option<crate::iteration::MethodKind>,
     pub auto: bool,
     pub scope: bool,
+}
+
+/// How a member call checks for a field before evaluating its arguments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Preparation {
+    Read,
+    Update,
+    HashBuiltin,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -3138,7 +3146,14 @@ impl<'a, 'x> Compiling<'a, 'x> {
             // Preparing a member reads fields only of a hash receiver.
             let prepared = direct.is_none_or(|base| base == crate::members::direct::Base::Hash);
             if name != "call" && (mutating || form != CallForm::Auto) && prepared {
-                c.emit(Op::PrepareMember(site, mutating));
+                let preparation = if mutating {
+                    Preparation::Update
+                } else if direct == Some(crate::members::direct::Base::Hash) {
+                    Preparation::HashBuiltin
+                } else {
+                    Preparation::Read
+                };
+                c.emit(Op::PrepareMember(site, preparation));
             }
             (skip, site, direct)
         };
