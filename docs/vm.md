@@ -114,6 +114,27 @@ do not acquire spare capacity. Only the removed element-copy work and array
 header allocation disappear; the append and loop instructions keep their charges.
 Loops whose last result is returned keep that result and the original update.
 
+## Copy-on-write string appends
+
+String concatenation (`+` and `AddStore`) reuses its left operand's buffer in
+place when it is a uniquely-owned, unshared runtime string charged to the
+current call (`Arc::get_mut` succeeds, `shared` is uninitialized, and the
+call owns its charge). Unlike array loop tails, which use exact-capacity
+reallocation (`push_exact`), in-place string append uses amortized doubling
+(`new_len.max(old_cap * 2)`) so repeated `s += ...` loops avoid O(N²)
+reallocation volume while one-shot concatenations continue to allocate exact
+capacity. Growth clamps to exact `new_len` whenever doubling would exceed the
+call's remaining memory headroom, so a program that fits under exact growth
+does not fail under amortized growth.
+
+Strings that acquire slack track a per-call count and are shrunk back to exact
+capacity when a call completes (and before escaping into host callbacks or
+object cleanup), stopping as soon as no live grown strings remain. Returned
+strings therefore keep exact retained capacity rather than retaining growth
+history. If a call completes near its memory limit so the temporary shrink
+reservation does not fit, shrinking is skipped without failing the call,
+leaving that string's retained capacity at its grown size.
+
 ## Typed arithmetic
 
 The checker records when both operands have the same numeric type. Binary operations and fused addition stores carry that proof and skip the dynamic operator-overload probe. Unions and unchecked expressions retain the probe. The arithmetic implementation stays shared: compact integers and floats run inline, while big integers, overflow promotion and other operands use the general operator. Storage tags still matter because an `int` can use either compact or big storage. Scalar three-way comparisons retain their comparison charge and use the existing float total order, including NaN and signed zero.

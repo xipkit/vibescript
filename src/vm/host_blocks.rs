@@ -154,6 +154,14 @@ impl Run {
         )?;
         let program = self.frames.at(current)?.program.clone();
         self.host_arguments(ctx, &program, &method, &mut args)?;
+        if ctx.grown_strings() > 0 {
+            for value in &mut args.positional.data {
+                value.shrink_grown_strings(ctx);
+            }
+            for (_, value) in &mut args.keywords.buffer.data {
+                value.shrink_grown_strings(ctx);
+            }
+        }
         Ok(HostRequest {
             current,
             args,

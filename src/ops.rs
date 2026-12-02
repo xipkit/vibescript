@@ -261,15 +261,48 @@ pub(crate) fn binary(ctx: &mut CallContext, op: &str, a: Value, b: Value) -> Res
         } else {
             to_string(ctx, &b)?
         };
-        let a_bytes = a.require_bytes()?;
         let b_bytes = b.require_bytes()?;
-        let Some(length) = a_bytes.len().checked_add(b_bytes.len()) else {
+        let a_len = a.require_bytes()?.len();
+        let Some(length) = a_len.checked_add(b_bytes.len()) else {
             return ctx.fail(ErrorKind::Memory, "concatenation size overflow");
+        };
+        if length <= crate::value::Bytes::INLINE_CAPACITY {
+            let a_bytes = a.require_bytes()?;
+            let mut inline = [0u8; crate::value::Bytes::INLINE_CAPACITY];
+            if let Some(head) = inline.get_mut(..a_len) {
+                head.copy_from_slice(a_bytes);
+            }
+            if let Some(tail) = inline.get_mut(a_len..length) {
+                tail.copy_from_slice(b_bytes);
+            }
+            if !a_bytes.is_empty() {
+                ctx.work_bytes(a_bytes.len())?;
+            }
+            if !b_bytes.is_empty() {
+                ctx.work_bytes(b_bytes.len())?;
+            }
+            ctx.checkpoint()?;
+            let bytes = inline
+                .get(..length)
+                .and_then(crate::value::Bytes::inline)
+                .ok_or(crate::checked::violation(
+                    "inline concatenation must fit inline capacity",
+                ))?;
+            return Ok(Value(Kind::Bytes(bytes)));
+        }
+        let Kind::Bytes(a_storage) = a.0 else {
+            return Err(Error::from(crate::checked::violation(
+                "expected string operand",
+            )));
+        };
+        let a_storage = match a_storage.try_append_in_place(ctx, b_bytes)? {
+            Ok(appended) => return Ok(Value(Kind::Bytes(appended))),
+            Err(unmodified) => unmodified,
         };
         // Reserve the full length up front, so one allocation holds the
         // result instead of growing through a second that copies `a` again.
         let mut out = Buffer::with_capacity(ctx, length)?;
-        out.extend(ctx, a_bytes)?;
+        out.extend(ctx, a_storage.data())?;
         out.extend(ctx, b_bytes)?;
         return Value::from_bytes(ctx, out);
     }

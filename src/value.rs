@@ -462,6 +462,64 @@ impl Value {
     pub(crate) fn from_bytes(ctx: &mut CallContext, bytes: Buffer<u8>) -> Result<Self> {
         Ok(Self(Kind::Bytes(Bytes::new(ctx, bytes)?)))
     }
+
+    /// Shrinks uniquely-owned strings that grew with amortized slack back to
+    /// their exact length, stopping as soon as none remain live in `ctx`.
+    pub(crate) fn shrink_grown_strings(&mut self, ctx: &CallContext) {
+        if ctx.grown_strings() == 0 {
+            return;
+        }
+        match &mut self.0 {
+            Kind::Bytes(bytes) | Kind::Symbol(bytes) => {
+                bytes.shrink_to_exact(ctx);
+                return;
+            }
+            Kind::Array(_) | Kind::Hash(_) => {}
+            _ => return,
+        }
+        let mut pending = vec![self];
+        while let Some(value) = pending.pop() {
+            if ctx.grown_strings() == 0 {
+                return;
+            }
+            match &mut value.0 {
+                Kind::Bytes(bytes) | Kind::Symbol(bytes) => {
+                    bytes.shrink_to_exact(ctx);
+                }
+                Kind::Array(array) => {
+                    if let Some(heap) = Arc::get_mut(array) {
+                        for item in &mut heap.buffer.data {
+                            if matches!(
+                                item.0,
+                                Kind::Bytes(_) | Kind::Symbol(_) | Kind::Array(_) | Kind::Hash(_)
+                            ) {
+                                pending.push(item);
+                            }
+                        }
+                    }
+                }
+                Kind::Hash(hash) => {
+                    if let Some(table) = Arc::get_mut(hash) {
+                        for (key, val) in &mut table.buffer.data {
+                            if matches!(
+                                key.0,
+                                Kind::Bytes(_) | Kind::Symbol(_) | Kind::Array(_) | Kind::Hash(_)
+                            ) {
+                                pending.push(key);
+                            }
+                            if matches!(
+                                val.0,
+                                Kind::Bytes(_) | Kind::Symbol(_) | Kind::Array(_) | Kind::Hash(_)
+                            ) {
+                                pending.push(val);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     pub(crate) fn compiler_constant(&self) -> Self {
         let (Kind::Bytes(bytes) | Kind::Symbol(bytes)) = &self.0 else {
             return self.clone();

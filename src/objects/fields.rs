@@ -63,6 +63,33 @@ impl Fields {
         }
     }
 
+    pub fn shrink_grown_strings(&mut self, ctx: &CallContext) {
+        if ctx.grown_strings() == 0 {
+            return;
+        }
+        match self {
+            Self::Named(named) => {
+                for (key, value) in &mut named.buffer.data {
+                    key.shrink_grown_strings(ctx);
+                    value.shrink_grown_strings(ctx);
+                    if ctx.grown_strings() == 0 {
+                        return;
+                    }
+                }
+            }
+            Self::Slots { values, .. } => {
+                for slot in &mut values.data {
+                    if slot.next != ABSENT {
+                        slot.value.shrink_grown_strings(ctx);
+                        if ctx.grown_strings() == 0 {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub fn get(&self, slot: usize) -> Option<&Value> {
         match self {
             Self::Named(named) => named.buffer.data.get(slot).map(|(_, v)| v),

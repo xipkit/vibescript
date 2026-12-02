@@ -127,6 +127,8 @@ pub(crate) struct Memory {
     #[cfg(target_arch = "x86_64")]
     released: AtomicUsize,
     peak: AtomicUsize,
+    /// Live strings whose capacity grew past their exact length via in-place append.
+    grown_strings: AtomicUsize,
     #[cfg(feature = "tokio")]
     pub(crate) interrupted: AtomicBool,
 }
@@ -164,6 +166,7 @@ impl Memory {
             #[cfg(target_arch = "x86_64")]
             released: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
+            grown_strings: AtomicUsize::new(0),
             #[cfg(feature = "tokio")]
             interrupted: AtomicBool::new(false),
         }
@@ -242,6 +245,14 @@ impl Charge {
         self.memory.released.fetch_add(bytes, Ordering::Relaxed);
         #[cfg(not(target_arch = "x86_64"))]
         self.memory.used.fetch_sub(bytes, Ordering::Relaxed);
+    }
+
+    pub(crate) fn acquire_grown_string(&self) {
+        self.memory.grown_strings.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn release_grown_string(&self) {
+        self.memory.grown_strings.fetch_sub(1, Ordering::Relaxed);
     }
 
     pub(crate) fn merge(into: &mut Option<Self>, other: Option<Self>) {
@@ -648,6 +659,35 @@ impl CallContext {
             memory: self.memory.clone(),
             bytes,
         }
+    }
+
+    /// Reserves temporary cleanup storage without latching exhaustion if the
+    /// memory limit would be exceeded.
+    pub(crate) fn reserve_cleanup(&self, bytes: usize) -> Option<Charge> {
+        let used = self.memory.used();
+        let next = used.checked_add(bytes)?;
+        if self
+            .options
+            .limits
+            .memory_bytes
+            .is_some_and(|limit| next > limit)
+        {
+            return None;
+        }
+        let actual = self.memory.reserve(bytes);
+        self.memory.publish_peak(actual);
+        Some(Charge {
+            memory: self.memory.clone(),
+            bytes,
+        })
+    }
+
+    pub(crate) fn memory_used(&self) -> usize {
+        self.memory.used()
+    }
+
+    pub(crate) fn grown_strings(&self) -> usize {
+        self.memory.grown_strings.load(Ordering::Relaxed)
     }
 
     pub(crate) fn owns(&self, charge: &Option<Charge>) -> bool {

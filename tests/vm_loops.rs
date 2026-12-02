@@ -159,3 +159,88 @@ fn pooled_iterator_block_turns_preserve_step_and_memory_boundaries_and_control_f
         }
     }
 }
+
+#[test]
+fn string_in_place_append_preserves_values_aliases_and_exact_retained_bytes() {
+    let header = vibescript::Engine::new()
+        .compile("def run -> string\n\"0123456789\" + \"abcdef\"\nend")
+        .unwrap()
+        .call("run", &[], CallOptions::default())
+        .unwrap()
+        .stats
+        .retained_memory_bytes
+        - 16;
+
+    // Returned string grown via += shrinks back to exact retained capacity.
+    let script = Engine::new()
+        .compile("def run -> string\ns = \"\"\ni = 0\nwhile i < 64\ns += \"abc\"\ni += 1\nend\ns\nend")
+        .unwrap();
+    let outcome = script.call("run", &[], CallOptions::default()).unwrap();
+    assert_eq!(outcome.value.as_bytes().unwrap(), "abc".repeat(64).as_bytes());
+    assert_eq!(outcome.stats.retained_memory_bytes, 192 + header);
+
+    // Grown strings returned inside an array, hash, and instance also shrink.
+    let container = Engine::new()
+        .compile(
+            "class Box\n@v: string\ndef initialize(v: string)\n@v = v\nend\ndef v -> string\n@v\nend\nend\n\
+             def build(tag: string) -> string\ns = tag\ni = 0\nwhile i < 30\ns += \"xy\"\ni += 1\nend\ns\nend\n\
+             def run -> array<any>\n[build(\"a-\"), { k: build(\"b-\") }, Box.new(build(\"c-\"))]\nend",
+        )
+        .unwrap();
+    let exact = Engine::new()
+        .compile(
+            "class Box\n@v: string\ndef initialize(v: string)\n@v = v\nend\ndef v -> string\n@v\nend\nend\n\
+             def run -> array<any>\n[\"a-\" + \"xy\" * 30, { k: \"b-\" + \"xy\" * 30 }, Box.new(\"c-\" + \"xy\" * 30)]\nend",
+        )
+        .unwrap();
+    let grown_out = container.call("run", &[], CallOptions::default()).unwrap();
+    let exact_out = exact.call("run", &[], CallOptions::default()).unwrap();
+    assert_eq!(
+        grown_out.stats.retained_memory_bytes,
+        exact_out.stats.retained_memory_bytes
+    );
+
+    // Self-append (s += s) and saved snapshots must never alias-corrupt.
+    let aliased = Engine::new()
+        .compile(
+            "def run -> array<string>\ns = \"0123456789abcdef\"\nsaved: array<string> = [s]\ns += s\nsaved << s\ns += \"!\"\nsaved << s\nsaved\nend",
+        )
+        .unwrap();
+    let out = aliased.call("run", &[], CallOptions::default()).unwrap();
+    let items = out.value.as_array().unwrap();
+    assert_eq!(items[0].as_bytes().unwrap(), b"0123456789abcdef");
+    assert_eq!(
+        items[1].as_bytes().unwrap(),
+        b"0123456789abcdef0123456789abcdef"
+    );
+    assert_eq!(
+        items[2].as_bytes().unwrap(),
+        b"0123456789abcdef0123456789abcdef!"
+    );
+
+    // Tight memory limit: amortized growth clamps to remaining headroom so a
+    // script that fits under exact growth does not fail early.
+    let tight_src = "def run -> string\ns = \"0123456789abcdef\"\ns += \"0123456789abcdef\"\ns += \"0123456789abcdef\"\ns\nend";
+    let tight = Engine::new().compile(tight_src).unwrap();
+    // Exact peak for the final 32 -> 48 append is below the 2x (32 -> 64) peak.
+    let unlimited = tight.call("run", &[], CallOptions::default()).unwrap();
+    let tight_limit = unlimited.stats.peak_memory_bytes - 16;
+    let clamped = tight
+        .call(
+            "run",
+            &[],
+            CallOptions {
+                limits: Limits {
+                    memory_bytes: Some(tight_limit),
+                    ..Limits::default()
+                },
+                ..CallOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        clamped.value.as_bytes().unwrap(),
+        b"0123456789abcdef0123456789abcdef0123456789abcdef"
+    );
+    assert_eq!(clamped.stats.retained_memory_bytes, 48 + header);
+}

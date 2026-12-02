@@ -1,6 +1,6 @@
 use crate::{
-    CallContext, Result,
-    budget::{Buffer, Charge},
+    CallContext, ErrorKind, Result,
+    budget::{Buffer, CHUNK, Charge},
 };
 use std::{
     ops::Deref,
@@ -17,6 +17,9 @@ enum Repr {
     Short { len: u8, data: [u8; 13] },
     Full([u8; 14]),
     Owned(PackedArc<Owned>),
+    /// Like `Owned`, but its buffer grew past exact length via in-place append
+    /// and is counted in `Memory::grown_strings` until shrunk or dropped.
+    Grown(PackedArc<Owned>),
     Shared(PackedArc<Shared>),
 }
 
@@ -28,6 +31,18 @@ struct PackedArc<T>(*const T);
 impl<T> PackedArc<T> {
     fn new(value: T) -> Self {
         Self(Arc::into_raw(Arc::new(value)))
+    }
+
+    fn from_arc(arc: Arc<T>) -> Self {
+        Self(Arc::into_raw(arc))
+    }
+
+    fn into_arc(self) -> Arc<T> {
+        let raw = self.0;
+        std::mem::forget(self);
+        // SAFETY: `self` owned one strong reference created by `Arc::into_raw`,
+        // and `forget` prevents `Drop` from releasing it a second time.
+        unsafe { Arc::from_raw(raw) }
     }
 
     fn strong_count(&self) -> usize {
@@ -118,7 +133,7 @@ impl Bytes {
     #[inline]
     pub(crate) fn same_storage(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
-            (Repr::Owned(a), Repr::Owned(b)) => a.0 == b.0,
+            (Repr::Owned(a) | Repr::Grown(a), Repr::Owned(b) | Repr::Grown(b)) => a.0 == b.0,
             (Repr::Shared(a), Repr::Shared(b)) => a.0 == b.0,
             _ => self.is_inline() && other.is_inline() && self.data() == other.data(),
         }
@@ -155,7 +170,7 @@ impl Bytes {
 
     pub(crate) fn strong_count(&self) -> Option<usize> {
         match &self.0 {
-            Repr::Owned(bytes) => Some(bytes.strong_count()),
+            Repr::Owned(bytes) | Repr::Grown(bytes) => Some(bytes.strong_count()),
             Repr::Shared(bytes) => Some(bytes.strong_count()),
             _ => None,
         }
@@ -234,7 +249,7 @@ impl Bytes {
         match &self.0 {
             Repr::Short { len, data } => data.get(..usize::from(*len)).unwrap_or_default(),
             Repr::Full(data) => data,
-            Repr::Owned(bytes) => &bytes.data,
+            Repr::Owned(bytes) | Repr::Grown(bytes) => &bytes.data,
             Repr::Shared(bytes) => &bytes.data,
         }
     }
@@ -248,7 +263,7 @@ impl Bytes {
 
     pub(super) fn charge(&self) -> &Option<Charge> {
         match &self.0 {
-            Repr::Owned(bytes) => &bytes.charge,
+            Repr::Owned(bytes) | Repr::Grown(bytes) => &bytes.charge,
             Repr::Shared(bytes) => &bytes.charge,
             _ => &None,
         }
@@ -256,7 +271,7 @@ impl Bytes {
 
     fn share(&self, charge: Option<Charge>) -> Self {
         let data = match &self.0 {
-            Repr::Owned(bytes) => bytes.data.shared(),
+            Repr::Owned(bytes) | Repr::Grown(bytes) => bytes.data.shared(),
             Repr::Shared(bytes) => bytes.data.clone(),
             _ => return self.clone(),
         };
@@ -270,7 +285,7 @@ impl Bytes {
             return Ok(bytes.clone());
         }
         let capacity = match &bytes.0 {
-            Repr::Owned(bytes) => bytes.data.capacity(),
+            Repr::Owned(bytes) | Repr::Grown(bytes) => bytes.data.capacity(),
             Repr::Shared(bytes) => bytes.data.capacity(),
             _ => return Ok(bytes.clone()),
         };
@@ -278,6 +293,211 @@ impl Bytes {
         let header = ctx.reserve(Self::shared_header_bytes())?;
         Charge::merge(&mut storage, header);
         Ok(bytes.share(storage))
+    }
+
+    /// Appends `suffix` in place when this handle is the sole, unshared owner
+    /// charged to `ctx`. Returns `Ok(Err(self))` when copying is required.
+    pub(crate) fn try_append_in_place(
+        mut self,
+        ctx: &mut CallContext,
+        suffix: &[u8],
+    ) -> Result<std::result::Result<Self, Self>> {
+        if !matches!(self.0, Repr::Owned(_) | Repr::Grown(_)) {
+            return Ok(Err(self));
+        }
+        let repr = std::mem::replace(
+            &mut self.0,
+            Repr::Short {
+                len: 0,
+                data: [0; 13],
+            },
+        );
+        let (packed, was_grown) = match repr {
+            Repr::Owned(packed) => (packed, false),
+            Repr::Grown(packed) => (packed, true),
+            other => {
+                self.0 = other;
+                return Ok(Err(self));
+            }
+        };
+        let mut active = ActiveOwned {
+            arc: Some(packed.into_arc()),
+            grown: was_grown,
+        };
+        let can_mutate = active
+            .arc
+            .as_mut()
+            .and_then(Arc::get_mut)
+            .is_some_and(|owned| owned.data.shared.get().is_none() && ctx.owns(&owned.charge));
+        if !can_mutate {
+            return Ok(Err(active.into_bytes()));
+        }
+        let Some(owned) = active.arc.as_mut().and_then(Arc::get_mut) else {
+            return Ok(Err(active.into_bytes()));
+        };
+        let old_len = owned.data.original.len();
+        let Some(new_len) = old_len.checked_add(suffix.len()) else {
+            return ctx.fail(ErrorKind::Memory, "concatenation size overflow");
+        };
+        if suffix.is_empty() {
+            ctx.checkpoint()?;
+            return Ok(Ok(active.into_bytes()));
+        }
+        let old_cap = owned.data.original.capacity();
+        if new_len > old_cap {
+            let mut target = new_len.max(old_cap.saturating_mul(2));
+            if let Some(limit) = ctx.options.limits.memory_bytes {
+                let headroom = limit.saturating_sub(ctx.memory_used());
+                if target > headroom {
+                    target = new_len;
+                }
+            }
+            let mut storage = ctx.reserve(target)?;
+            if owned.data.original.try_reserve_exact(target - old_len).is_err() {
+                return ctx.fail(ErrorKind::Memory, "allocation failed");
+            }
+            let actual_cap = owned.data.original.capacity();
+            if actual_cap != target {
+                storage = ctx.reserve(actual_cap)?;
+            }
+            if let Some(charge) = &mut owned.charge {
+                charge.release(old_cap);
+            }
+            Charge::merge(&mut owned.charge, storage);
+        }
+        for chunk in suffix.chunks(CHUNK) {
+            ctx.work_bytes(chunk.len())?;
+            owned.data.original.extend_from_slice(chunk);
+        }
+        let now_grown = owned.data.original.capacity() > owned.data.original.len();
+        if now_grown && !active.grown {
+            if let Some(charge) = &owned.charge {
+                charge.acquire_grown_string();
+            }
+            active.grown = true;
+        } else if !now_grown && active.grown {
+            if let Some(charge) = &owned.charge {
+                charge.release_grown_string();
+            }
+            active.grown = false;
+        }
+        Ok(Ok(active.into_bytes()))
+    }
+
+    /// Shrinks a uniquely-owned grown buffer back to its exact byte length and
+    /// releases its slack from the call's charge.
+    pub(crate) fn shrink_to_exact(&mut self, ctx: &CallContext) {
+        if !matches!(self.0, Repr::Grown(_)) {
+            return;
+        }
+        let repr = std::mem::replace(
+            &mut self.0,
+            Repr::Short {
+                len: 0,
+                data: [0; 13],
+            },
+        );
+        let Repr::Grown(packed) = repr else {
+            return;
+        };
+        let mut arc = packed.into_arc();
+        let shrunk = if let Some(owned) = Arc::get_mut(&mut arc)
+            && owned.data.shared.get().is_none()
+            && ctx.owns(&owned.charge)
+        {
+            let old_cap = owned.data.original.capacity();
+            let len = owned.data.original.len();
+            if old_cap > len {
+                if let Some(temporary) = ctx.reserve_cleanup(len) {
+                    owned.data.original.shrink_to_fit();
+                    let new_cap = owned.data.original.capacity();
+                    if let Some(charge) = &mut owned.charge
+                        && let Some(freed) = old_cap.checked_sub(new_cap)
+                        && freed > 0
+                    {
+                        charge.release(freed);
+                    }
+                    drop(temporary);
+                }
+            }
+            if owned.data.original.capacity() == owned.data.original.len() {
+                if let Some(charge) = &owned.charge {
+                    charge.release_grown_string();
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let packed = PackedArc::from_arc(arc);
+        self.0 = if shrunk {
+            Repr::Owned(packed)
+        } else {
+            Repr::Grown(packed)
+        };
+    }
+}
+
+struct ActiveOwned {
+    arc: Option<Arc<Owned>>,
+    grown: bool,
+}
+
+impl ActiveOwned {
+    fn into_bytes(mut self) -> Bytes {
+        let Some(arc) = self.arc.take() else {
+            return Bytes(Repr::Short {
+                len: 0,
+                data: [0; 13],
+            });
+        };
+        let packed = PackedArc::from_arc(arc);
+        Bytes(if self.grown {
+            Repr::Grown(packed)
+        } else {
+            Repr::Owned(packed)
+        })
+    }
+}
+
+impl Drop for ActiveOwned {
+    fn drop(&mut self) {
+        if let Some(arc) = self.arc.take() {
+            if self.grown {
+                if let Ok(owned) = Arc::try_unwrap(arc) {
+                    if let Some(charge) = &owned.charge {
+                        charge.release_grown_string();
+                    }
+                    drop(owned);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Bytes {
+    #[inline]
+    fn drop(&mut self) {
+        if matches!(self.0, Repr::Grown(_)) {
+            let repr = std::mem::replace(
+                &mut self.0,
+                Repr::Short {
+                    len: 0,
+                    data: [0; 13],
+                },
+            );
+            if let Repr::Grown(packed) = repr {
+                let arc = packed.into_arc();
+                if let Ok(owned) = Arc::try_unwrap(arc) {
+                    if let Some(charge) = &owned.charge {
+                        charge.release_grown_string();
+                    }
+                    drop(owned);
+                }
+            }
+        }
     }
 }
 
@@ -484,5 +704,131 @@ mod tests {
             assert_eq!(data.as_ptr(), address);
             assert_eq!(data.as_slice(), vec![42; length]);
         }
+    }
+
+    #[test]
+    fn in_place_append_reuses_unique_storage_and_shrinks_to_exact() {
+        let mut ctx = CallContext::new(Default::default());
+        let mut buf = Buffer::with_capacity(&mut ctx, 16).unwrap();
+        buf.extend(&mut ctx, b"0123456789abcdef").unwrap();
+        let bytes = Bytes::new(&mut ctx, buf).unwrap();
+        assert_eq!(ctx.grown_strings(), 0);
+
+        let bytes = bytes.try_append_in_place(&mut ctx, b"gh").unwrap().unwrap();
+        assert_eq!(bytes.data(), b"0123456789abcdefgh");
+        assert_eq!(ctx.grown_strings(), 1);
+        let ptr_after_grow = bytes.data().as_ptr();
+
+        // Subsequent append fits in amortized capacity without reallocating.
+        let mut bytes = bytes.try_append_in_place(&mut ctx, b"ij").unwrap().unwrap();
+        assert_eq!(bytes.data(), b"0123456789abcdefghij");
+        assert_eq!(bytes.data().as_ptr(), ptr_after_grow);
+        assert_eq!(ctx.grown_strings(), 1);
+
+        bytes.shrink_to_exact(&ctx);
+        assert_eq!(ctx.grown_strings(), 0);
+        assert_eq!(
+            ctx.stats().retained_memory_bytes,
+            20 + Bytes::header_bytes()
+        );
+        assert_eq!(bytes.data(), b"0123456789abcdefghij");
+        drop(bytes);
+        assert_eq!(ctx.stats().retained_memory_bytes, 0);
+    }
+
+    #[test]
+    fn in_place_append_declines_aliased_shared_and_foreign_handles() {
+        let mut ctx = CallContext::new(Default::default());
+        let mut buf = Buffer::with_capacity(&mut ctx, 16).unwrap();
+        buf.extend(&mut ctx, b"0123456789abcdef").unwrap();
+        let bytes = Bytes::new(&mut ctx, buf).unwrap();
+
+        // Aliased handle (strong_count == 2) must not mutate in place.
+        let alias = bytes.clone();
+        let bytes = bytes
+            .try_append_in_place(&mut ctx, b"x")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(alias.data(), b"0123456789abcdef");
+        drop(alias);
+
+        // Promoted handle (shared OnceLock initialized) must not mutate in place
+        // even when strong_count == 1 on the Owned handle.
+        let shared = bytes.share(None);
+        let bytes = bytes
+            .try_append_in_place(&mut ctx, b"x")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(shared.data(), b"0123456789abcdef");
+        drop(shared);
+        drop(bytes);
+
+        // Foreign budget handle must not mutate under another context.
+        let mut other = CallContext::new(Default::default());
+        let mut buf = Buffer::with_capacity(&mut other, 16).unwrap();
+        buf.extend(&mut other, b"0123456789abcdef").unwrap();
+        let foreign = Bytes::new(&mut other, buf).unwrap();
+        let foreign = foreign
+            .try_append_in_place(&mut ctx, b"x")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(foreign.data(), b"0123456789abcdef");
+        drop(foreign);
+        assert_eq!(ctx.stats().retained_memory_bytes, 0);
+        assert_eq!(other.stats().retained_memory_bytes, 0);
+    }
+
+    #[test]
+    fn in_place_append_clamps_growth_against_remaining_headroom() {
+        let mut ctx = CallContext::new(Default::default());
+        let mut buf = Buffer::with_capacity(&mut ctx, 32).unwrap();
+        buf.extend(&mut ctx, &[b'a'; 32]).unwrap();
+        let bytes = Bytes::new(&mut ctx, buf).unwrap();
+        // Currently used = 32 + header_bytes. Exact growth to 36 reserves 36 bytes
+        // transiently (total 68 + header_bytes), while 2x growth would need 64.
+        let exact_limit = 32 + Bytes::header_bytes() + 36;
+        ctx.options.limits.memory_bytes = Some(exact_limit);
+
+        let bytes = bytes
+            .try_append_in_place(&mut ctx, b"bbbb")
+            .unwrap()
+            .unwrap();
+        assert_eq!(bytes.data().len(), 36);
+        assert_eq!(ctx.grown_strings(), 0);
+        assert_eq!(
+            ctx.stats().retained_memory_bytes,
+            36 + Bytes::header_bytes()
+        );
+
+        // One byte below exact growth must fail with Memory and preserve accounting.
+        ctx.options.limits.memory_bytes = Some(36 + Bytes::header_bytes() + 39);
+        let err = bytes
+            .try_append_in_place(&mut ctx, b"cccc")
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Memory);
+        assert_eq!(ctx.stats().retained_memory_bytes, 0);
+        assert_eq!(ctx.grown_strings(), 0);
+    }
+
+    #[test]
+    #[cfg(not(target_os = "wasi"))]
+    fn dropping_grown_clones_across_threads_releases_counter_once() {
+        let mut ctx = CallContext::new(Default::default());
+        let mut buf = Buffer::with_capacity(&mut ctx, 16).unwrap();
+        buf.extend(&mut ctx, b"0123456789abcdef").unwrap();
+        let bytes = Bytes::new(&mut ctx, buf).unwrap();
+        let grown = bytes.try_append_in_place(&mut ctx, b"gh").unwrap().unwrap();
+        assert_eq!(ctx.grown_strings(), 1);
+        let clones: Vec<_> = (0..8).map(|_| grown.clone()).collect();
+        drop(grown);
+        assert_eq!(ctx.grown_strings(), 1);
+        crate::threads::parallel(clones.into_iter().map(|clone| {
+            move || {
+                assert_eq!(clone.data(), b"0123456789abcdefgh");
+                drop(clone);
+            }
+        }));
+        assert_eq!(ctx.grown_strings(), 0);
+        assert_eq!(ctx.stats().retained_memory_bytes, 0);
     }
 }
