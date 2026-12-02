@@ -830,6 +830,7 @@ pub(crate) fn compile_parsed(
             outer: Buffer::new(),
             reads: Table::new(),
             assigned: Table::new(),
+            handler_depth: 0,
             handler_locals: None,
         });
         let additions = Additions {
@@ -1130,6 +1131,9 @@ struct Compiler<'a> {
     outer: Buffer<Table<usize>>,
     reads: Table<()>,
     assigned: Table<()>,
+    /// Enclosing `begin`/`rescue`/`ensure` handlers in the current function that
+    /// could still observe this function's own locals if a later subexpression raises.
+    handler_depth: usize,
     /// The reservation of the locals each `begin`'s handlers reset, which
     /// the generated code keeps. Nested `begin`s each list the locals of
     /// every level inside them, so the lists can grow with the square of
@@ -1163,6 +1167,7 @@ struct Scope {
     outer: Buffer<Table<usize>>,
     reads: Table<()>,
     assigned: Table<()>,
+    handler_depth: usize,
 }
 
 // A syntax item still to visit, walked on an explicit stack because syntax
@@ -1903,6 +1908,7 @@ impl Compiler<'_> {
             outer,
             reads: Table::new(),
             assigned: Table::new(),
+            handler_depth: 0,
         }))
     }
     fn swap_scope(&mut self, mut scope: Scope) -> Scope {
@@ -1920,6 +1926,7 @@ impl Compiler<'_> {
         std::mem::swap(&mut self.outer, &mut scope.outer);
         std::mem::swap(&mut self.reads, &mut scope.reads);
         std::mem::swap(&mut self.assigned, &mut scope.assigned);
+        std::mem::swap(&mut self.handler_depth, &mut scope.handler_depth);
         scope
     }
     // Finish the block generated since `begin_block` and restore its parent.
@@ -2241,34 +2248,35 @@ impl<'a, 'x> Compiling<'a, 'x> {
         Ok(())
     }
 
-    async fn assignment_rhs(&self, target: &'x Target, values: &[&'x Expr]) -> Result<()> {
-        let slots = {
-            let mut c = self.c();
-            let work = c.work;
-            work.charge(1)?;
-            let mut names = Buffer::new();
-            target_names(target, &mut names, work)?;
-            let mut calls = Table::new();
-            for value in values {
-                call_names(value, &mut calls, work)?;
-            }
-            let mut seen = Table::new();
-            let mut slots = Buffer::new();
-            for name in names {
-                if let Some(&slot) = c.locals.get(work, name)? {
-                    if calls.contains(work, name)? && seen.insert(work, name.clone(), ())?.is_none()
-                    {
-                        slots.push(work, slot)?;
-                    }
+    fn begin_assignment_rhs(&self, target: &'x Target, values: &[&'x Expr]) -> Result<usize> {
+        let mut c = self.c();
+        let work = c.work;
+        work.charge(1)?;
+        let mut names = Buffer::new();
+        target_names(target, &mut names, work)?;
+        let mut calls = Table::new();
+        for value in values {
+            call_names(value, &mut calls, work)?;
+        }
+        let mut seen = Table::new();
+        let mut slots = Buffer::new();
+        for name in names {
+            if let Some(&slot) = c.locals.get(work, name)? {
+                if calls.contains(work, name)? && seen.insert(work, name.clone(), ())?.is_none() {
+                    slots.push(work, slot)?;
                 }
             }
-            drop(calls);
-            drop(seen);
-            for &slot in &slots {
-                c.emit(Op::Bypass(narrow(slot)?));
-            }
-            slots.len()
-        };
+        }
+        drop(calls);
+        drop(seen);
+        for &slot in &slots {
+            c.emit(Op::Bypass(narrow(slot)?));
+        }
+        Ok(slots.len())
+    }
+
+    async fn assignment_rhs(&self, target: &'x Target, values: &[&'x Expr]) -> Result<()> {
+        let slots = self.begin_assignment_rhs(target, values)?;
         for value in values {
             self.expr(value).await?;
         }
@@ -2546,6 +2554,21 @@ impl<'a, 'x> Compiling<'a, 'x> {
                 let fused = !self.c().program.file && !typed;
                 if binary.is_none() && fused {
                     if let Node::Binary("+", left, right) = &rhs.node {
+                        let chain = self.c().chained_add_store(name, rhs, left)?;
+                        if let Some((leaf, steps)) = chain {
+                            let slots = self.begin_assignment_rhs(binding_target, &[left, right])?;
+                            self.expr(leaf).await?;
+                            for (add_expr, left_expr, right_expr) in steps {
+                                self.expr(right_expr).await?;
+                                let mut c = self.c();
+                                let instruction = c.number_store(slot, left_expr, right_expr)?;
+                                *c.locations.at_mut(instruction)? = add_expr.offset;
+                            }
+                            if slots != 0 {
+                                self.c().emit(Op::BypassEnd(narrow(slots)?));
+                            }
+                            return Ok(());
+                        }
                         self.assignment_rhs(binding_target, &[left, right]).await?;
                         let mut c = self.c();
                         let instruction = c.number_store(slot, left, right)?;

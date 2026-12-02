@@ -293,3 +293,61 @@ fn interpolation_scratch_reuse_handles_nesting_custom_to_s_and_unwind() {
     assert_eq!(items[2].as_bytes().unwrap(), b"after-123");
     assert_eq!(items[3].as_bytes().unwrap(), b"x-0|x-1|x-2");
 }
+
+#[test]
+fn chained_string_add_store_preserves_self_reads_calls_and_handlers() {
+    let script = Engine::new()
+        .compile(
+            "def piece(i: int) -> string\n\
+               \"p\" + i.to_s\n\
+             end\n\
+             def boom -> string\n\
+               raise \"boom\"\n\
+               \"\"\n\
+             end\n\
+             def run -> array<string>\n\
+               # Normal chained append with a function call in the tail.\n\
+               song = \"\"\n\
+               for i in 0..4\n\
+                 if song == \"\"\n\
+                   song = piece(i)\n\
+                 else\n\
+                   song = song + \"-\" + piece(i)\n\
+                 end\n\
+               end\n\
+               # Self-read in tail must read pre-statement x, not x + \"-\".\n\
+               dup = \"0123456789abcdef\"\n\
+               dup = dup + \"-\" + dup\n\
+               guarded = \"0123456789abcdef\"\n\
+               begin\n\
+                 guarded = guarded + \"-\" + boom\n\
+               rescue\n\
+                 nil\n\
+               end\n\
+               ensured = \"0123456789abcdef\"\n\
+               seen = \"\"\n\
+               begin\n\
+                 begin\n\
+                   raise \"first\"\n\
+                 rescue\n\
+                   ensured = ensured + \"-\" + boom\n\
+                 ensure\n\
+                   seen = ensured\n\
+                 end\n\
+               rescue\n\
+                 nil\n\
+               end\n\
+               [song, dup, guarded, seen]\n\
+             end",
+        )
+        .unwrap();
+    let outcome = script.call("run", &[], CallOptions::default()).unwrap();
+    let items = outcome.value.as_array().unwrap();
+    assert_eq!(items[0].as_bytes().unwrap(), b"p0-p1-p2-p3-p4");
+    assert_eq!(
+        items[1].as_bytes().unwrap(),
+        b"0123456789abcdef-0123456789abcdef"
+    );
+    assert_eq!(items[2].as_bytes().unwrap(), b"0123456789abcdef");
+    assert_eq!(items[3].as_bytes().unwrap(), b"0123456789abcdef");
+}
