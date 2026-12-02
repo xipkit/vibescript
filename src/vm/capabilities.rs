@@ -47,11 +47,28 @@ pub(super) fn bind(
     let capabilities = std::mem::take(&mut ctx.options.capabilities);
     let result = (|| {
         for (index, capability) in capabilities.iter().enumerate() {
-            let name = ctx.bytes(capability.name.as_bytes())?;
-            let mut names = std::mem::replace(&mut ctx.capability_names, Buffer::empty());
-            let inserted = names.push(ctx, name);
-            ctx.capability_names = names;
-            inserted?;
+            let pure_declared = capability.template_with_id().is_some_and(|(id, _)| {
+                crate::declared::is_pure_template(declared, &capability.name, id)
+            });
+            if pure_declared {
+                ctx.checkpoint()?;
+                ctx.charge(1)?;
+                if !globals::input_contains(ctx, &capability.name)? {
+                    let replaced = if index + 1 < capabilities.len() {
+                        ctx.charge((capabilities.len() - index) as u64)?;
+                        capabilities
+                            .tail(index + 1)?
+                            .iter()
+                            .any(|later| later.name == capability.name)
+                    } else {
+                        false
+                    };
+                    if !replaced {
+                        storage.deferred_capabilities = true;
+                    }
+                }
+                continue;
+            }
             let value = capability.bind(ctx)?;
             if !matches!(value.0, Kind::Host(_)) {
                 crate::exports::check(ctx, &value)?;
@@ -60,23 +77,53 @@ pub(super) fn bind(
             if !globals::input_contains(ctx, &capability.name)? {
                 // A later grant of the name replaces this one. A host that
                 // declares nothing pays for no check.
-                if !declared.is_empty() {
+                let replaced = if index + 1 < capabilities.len() {
                     ctx.charge((capabilities.len() - index) as u64)?;
-                    let replaced = capabilities
+                    capabilities
                         .tail(index + 1)?
                         .iter()
-                        .any(|later| later.name == capability.name);
-                    if !replaced {
+                        .any(|later| later.name == capability.name)
+                } else {
+                    false
+                };
+                if !replaced {
+                    if !declared.is_empty() {
                         crate::declared::check_capability(ctx, declared, &capability.name, &value)?;
                     }
+                    requires::set(ctx, storage, &capability.name, &value)?;
                 }
-                requires::set(ctx, storage, &capability.name, &value)?;
             }
         }
         Ok(())
     })();
     ctx.options.capabilities = capabilities;
     result
+}
+
+/// Materializes a deferred, pure-declared `Capability::from_value` binding on
+/// first access, importing it into this call's budget and grant identity.
+pub(super) fn materialize(
+    ctx: &mut CallContext,
+    storage: &mut Storage,
+    name: &str,
+) -> Result<Option<Value>> {
+    let capabilities = std::mem::take(&mut ctx.options.capabilities);
+    let found = (|| -> Result<Option<Value>> {
+        for capability in capabilities.iter().rev() {
+            ctx.charge(1)?;
+            if capability.name == name {
+                return Ok(capability.template().cloned());
+            }
+        }
+        Ok(None)
+    })();
+    ctx.options.capabilities = capabilities;
+    let Some(template) = found? else {
+        return Ok(None);
+    };
+    let value = ctx.import(&template)?;
+    requires::set(ctx, storage, name, &value)?;
+    Ok(Some(value))
 }
 
 /// Selects the member receiver a host callback may snapshot.
