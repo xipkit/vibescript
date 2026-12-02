@@ -285,6 +285,7 @@ pub struct CallContext {
     pub(crate) namespace_depth: usize,
     pub(crate) scoped_sources: bool,
     pub(crate) has_exports: bool,
+    pub(crate) grown_strings: bool,
     pub(crate) code_roots: Option<Buffer<Arc<crate::code::Code>>>,
     pub(crate) host_roots: Option<Buffer<crate::capability::Root>>,
     pub(crate) enum_rebind: crate::enums::Rebind,
@@ -310,6 +311,7 @@ impl CallContext {
             namespace_depth: 0,
             scoped_sources: false,
             has_exports: false,
+            grown_strings: false,
             code_roots: None,
             host_roots: None,
             enum_rebind: crate::enums::Rebind::default(),
@@ -648,6 +650,39 @@ impl CallContext {
         }
     }
 
+    /// Reserves temporary cleanup storage without latching exhaustion if the
+    /// memory limit would be exceeded.
+    pub(crate) fn reserve_cleanup(&self, bytes: usize) -> Option<Charge> {
+        let used = self.memory.used();
+        let next = used.checked_add(bytes)?;
+        if self
+            .options
+            .limits
+            .memory_bytes
+            .is_some_and(|limit| next > limit)
+        {
+            return None;
+        }
+        let actual = self.memory.reserve(bytes);
+        self.memory.publish_peak(actual);
+        Some(Charge {
+            memory: self.memory.clone(),
+            bytes,
+        })
+    }
+
+    pub(crate) fn memory_used(&self) -> usize {
+        self.memory.used()
+    }
+
+    pub(crate) fn has_grown_strings(&self) -> bool {
+        self.grown_strings
+    }
+
+    pub(crate) fn mark_grown_string(&mut self) {
+        self.grown_strings = true;
+    }
+
     pub(crate) fn owns(&self, charge: &Option<Charge>) -> bool {
         charge
             .as_ref()
@@ -745,6 +780,50 @@ impl<T> Buffer<T> {
         }
         self.data.push(value);
         Ok(())
+    }
+
+    /// Pushes `value` using cleanup-budgeted storage, returning `false` without
+    /// latching exhaustion if the memory limit or allocator cannot accommodate
+    /// the growth.
+    pub fn try_push_cleanup(&mut self, ctx: &CallContext, value: T) -> bool {
+        if self.data.len() == self.data.capacity() {
+            let capacity = if self.data.capacity() == 0 && size_of::<T>() > LARGE {
+                4
+            } else {
+                let Some(next) = self.data.capacity().max(4).checked_mul(2) else {
+                    return false;
+                };
+                next
+            };
+            let Some(bytes) = capacity.checked_mul(size_of::<T>()) else {
+                return false;
+            };
+            let Some(mut charge) = ctx.reserve_cleanup(bytes) else {
+                return false;
+            };
+            if self
+                .data
+                .try_reserve_exact(capacity - self.data.len())
+                .is_err()
+            {
+                return false;
+            }
+            if self.data.capacity() != capacity {
+                drop(charge);
+                let Some(actual_bytes) = self.data.capacity().checked_mul(size_of::<T>()) else {
+                    *self = Self::empty();
+                    return false;
+                };
+                let Some(actual) = ctx.reserve_cleanup(actual_bytes) else {
+                    *self = Self::empty();
+                    return false;
+                };
+                charge = actual;
+            }
+            self.charge = Some(charge);
+        }
+        self.data.push(value);
+        true
     }
 
     pub fn shrink(&mut self, ctx: &mut CallContext) -> Result<()> {

@@ -364,12 +364,20 @@ pub(super) fn run(
             Op::LoopBody => {
                 step(ctx, frame)?;
                 let state = storage.loops.top_mut()?;
-                discard(std::mem::replace(&mut state.last, stack.pop()?));
+                let value = stack.pop()?;
+                if state.unused && matches!(value.0, Kind::Bytes(_)) {
+                    discard(value);
+                    if !matches!(state.last.0, Kind::Nil) {
+                        discard(std::mem::take(&mut state.last));
+                    }
+                } else {
+                    discard(std::mem::replace(&mut state.last, value));
+                }
                 frame.ip = state.next;
                 if stack.data.len() > state.base
                     || storage.addresses.data.len() > state.address_base
                     || storage.bypasses.data.len() > state.bypass_base
-                    || storage.texts.data.len() > state.text_base
+                    || storage.texts.len() > state.text_base
                     || storage.arguments.data.len() > state.argument_base
                 {
                     clean_loop(storage, stack)?;
@@ -455,7 +463,7 @@ fn finish_pooled(
         || storage.iterations.data.len() > frame.iteration_base()
         || storage.addresses.data.len() > frame.address_base()
         || storage.bypasses.data.len() > frame.bypass_base()
-        || storage.texts.data.len() > frame.text_base()
+        || storage.texts.len() > frame.text_base()
     {
         clean_pooled_frame(frame, storage);
     }
@@ -505,7 +513,44 @@ fn clean_pooled_frame(frame: &Frame, storage: &mut Storage) {
     storage.iterations.data.truncate(frame.iteration_base());
     storage.addresses.data.truncate(frame.address_base());
     storage.bypasses.data.truncate(frame.bypass_base());
-    storage.texts.data.truncate(frame.text_base());
+    storage.texts.truncate(frame.text_base());
+}
+
+#[inline(never)]
+fn text_start(ctx: &mut CallContext, frame: &mut Frame, storage: &mut Storage) -> Result<bool> {
+    step(ctx, frame)?;
+    storage.texts.start(ctx)?;
+    Ok(true)
+}
+
+#[inline(never)]
+fn text_part(
+    ctx: &mut CallContext,
+    frame: &mut Frame,
+    storage: &mut Storage,
+    stack: &mut Buffer<Value>,
+) -> Result<bool> {
+    if matches!(stack.top()?.0, Kind::Instance(_)) {
+        return Ok(false);
+    }
+    step(ctx, frame)?;
+    let value = stack.pop()?;
+    crate::text::append(ctx, &value, storage.texts.top_mut()?)?;
+    Ok(true)
+}
+
+#[inline(never)]
+fn text_end(
+    ctx: &mut CallContext,
+    frame: &mut Frame,
+    storage: &mut Storage,
+    stack: &mut Buffer<Value>,
+    symbol: bool,
+) -> Result<bool> {
+    step(ctx, frame)?;
+    let value = storage.texts.finish(ctx, symbol)?;
+    push(ctx, stack, value)?;
+    Ok(true)
 }
 
 #[inline(never)]
@@ -549,6 +594,9 @@ fn addressed(
         Extended::Shovel(..) => shovel(ctx, program, function, frame, storage, stack),
         Extended::AddressTarget(n, read) => address_target(ctx, frame, storage, stack, n, read),
         Extended::AddressStore => address_store(ctx, frame, storage, stack),
+        Extended::TextStart => text_start(ctx, frame, storage),
+        Extended::TextPart => text_part(ctx, frame, storage, stack),
+        Extended::TextEnd(symbol) => text_end(ctx, frame, storage, stack, symbol),
         Extended::Hash(n, distinct) => hash(ctx, frame, stack, n, distinct),
     }
 }
@@ -694,7 +742,7 @@ fn clean_loop(storage: &mut Storage, stack: &mut Buffer<Value>) -> Access<()> {
     stack.data.truncate(state.base);
     storage.addresses.data.truncate(state.address_base);
     storage.bypasses.data.truncate(state.bypass_base);
-    storage.texts.data.truncate(state.text_base);
+    storage.texts.truncate(state.text_base);
     storage.arguments.data.truncate(state.argument_base);
     Ok(())
 }

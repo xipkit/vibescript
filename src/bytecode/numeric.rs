@@ -1,5 +1,11 @@
 use super::*;
 
+pub(super) struct AddStep<'x> {
+    pub(super) add: &'x Expr,
+    pub(super) left: &'x Expr,
+    pub(super) right: &'x Expr,
+}
+
 impl Compiler<'_> {
     fn number_pair(&self, a: &Expr, b: &Expr) -> bool {
         self.facts
@@ -27,6 +33,145 @@ impl Compiler<'_> {
     ) -> crate::checked::Access<usize> {
         Ok(self.emit(Op::AddStore(narrow(slot)?, self.number_pair(a, b))))
     }
+
+    /// Recognizes a left-associated `name = name + e1 + e2 + ...` chain on an
+    /// own uncaptured local outside any local handler when no tail operand
+    /// (`e2..`) can observe `name`, invoke a block, or jump/unwind locally.
+    pub(super) fn chained_add_store<'x>(
+        &self,
+        name: &Name,
+        rhs: &'x Expr,
+        left: &'x Expr,
+    ) -> Result<Option<(&'x Expr, Buffer<AddStep<'x>>)>> {
+        if !matches!(left.node, Node::Binary("+", ..))
+            || self.handler_depth != 0
+            || self.facts.number(rhs).is_some()
+            || self.outer_binding(name)?.is_some()
+        {
+            return Ok(None);
+        }
+        let mut steps = Buffer::new();
+        let mut current = rhs;
+        while let Node::Binary("+", l, r) = &current.node {
+            steps.push(
+                self.work,
+                AddStep {
+                    add: current,
+                    left: l.as_ref(),
+                    right: r.as_ref(),
+                },
+            )?;
+            current = l;
+        }
+        let Node::Var(var) = &current.node else {
+            return Ok(None);
+        };
+        if var != name || steps.len() < 2 {
+            return Ok(None);
+        }
+        steps.reverse();
+        for step in steps.iter().skip(1) {
+            if !chain_tail_isolated(self.work, step.right, name)? {
+                return Ok(None);
+            }
+        }
+        Ok(Some((current, steps)))
+    }
+}
+
+/// Reports whether `expr` cannot read or call `target_name`, invoke a block,
+/// install a handler, or transfer control within the enclosing function.
+fn chain_tail_isolated(
+    work: &dyn crate::compilation::Work,
+    expr: &Expr,
+    target_name: &Name,
+) -> Result<bool> {
+    let mut pending = Buffer::new();
+    pending.push(work, expr)?;
+    while let Some(node) = pending.pop() {
+        work.checkpoint()?;
+        match &node.node {
+            Node::Integer(_) | Node::BigInteger(..) | Node::Literal(_) | Node::Regex(..) => {}
+            Node::Var(var) => {
+                if var == target_name {
+                    return Ok(false);
+                }
+            }
+            Node::Template(parts, _) | Node::Array(parts) => {
+                for part in parts {
+                    pending.push(work, part)?;
+                }
+            }
+            Node::Hash(entries) => {
+                for (_, value) in entries {
+                    pending.push(work, value)?;
+                }
+            }
+            Node::Unary(_, inner) | Node::Member(inner, _) | Node::SafeMember(inner, _) => {
+                pending.push(work, inner)?;
+            }
+            Node::Binary(_, a, b) => {
+                pending.push(work, a)?;
+                pending.push(work, b)?;
+            }
+            Node::Range(a, b, _) => {
+                if let Some(a) = a {
+                    pending.push(work, a)?;
+                }
+                if let Some(b) = b {
+                    pending.push(work, b)?;
+                }
+            }
+            Node::Conditional(branches, alt) => {
+                for (cond, value) in branches {
+                    pending.push(work, cond)?;
+                    pending.push(work, value)?;
+                }
+                pending.push(work, alt)?;
+            }
+            Node::Call(callee, args, _) => {
+                if callee == target_name {
+                    return Ok(false);
+                }
+                for arg in args {
+                    pending.push(work, &arg.value)?;
+                }
+            }
+            Node::ComputedCall(callee, args) => {
+                pending.push(work, callee)?;
+                for arg in args {
+                    pending.push(work, &arg.value)?;
+                }
+            }
+            Node::Method(receiver, _, args, _) | Node::SafeMethod(receiver, _, args, _) => {
+                pending.push(work, receiver)?;
+                for arg in args {
+                    pending.push(work, &arg.value)?;
+                }
+            }
+            Node::Scope(receiver, _, args) => {
+                pending.push(work, receiver)?;
+                if let Some(args) = args {
+                    for arg in args {
+                        pending.push(work, &arg.value)?;
+                    }
+                }
+            }
+            Node::Index(receiver, indices) => {
+                pending.push(work, receiver)?;
+                for index in indices {
+                    pending.push(work, index)?;
+                }
+            }
+            Node::Try(_)
+            | Node::Shape(..)
+            | Node::Case(..)
+            | Node::Compound(_)
+            | Node::BlockCall(..)
+            | Node::Yield(_) => return Ok(false),
+        }
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
