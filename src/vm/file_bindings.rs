@@ -198,15 +198,7 @@ pub(super) fn global_address(
         return Ok(Address::global(slot, value));
     }
     if requires::get(ctx, storage, name)?.is_some() {
-        return crate::objects::address(
-            ctx,
-            storage
-                .bindings
-                .as_ref()
-                .ok_or(violation("global binding must be present"))?,
-            name,
-        )
-        .and_then(|address| Ok(address.in_environment()?));
+        return requires::binding_address(ctx, storage, name);
     }
     let mut value = global_value(program, ctx, storage, index)?;
     if read {

@@ -322,6 +322,7 @@ fn invoke(
                 guard,
                 locals: &mut storage.locals.data,
                 globals: &mut storage.globals.data,
+                bindings: &mut storage.bindings.buffer.data,
                 namespaces: &mut storage.namespaces.data,
             },
             |ctx, receiver| members::call_keywords(ctx, site, name, receiver, &args),

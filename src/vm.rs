@@ -137,7 +137,8 @@ enum Bypass {
 struct Storage {
     pins: Buffer<crate::loading::Pin>,
     modules: Buffer<requires::Module>,
-    bindings: Option<Arc<crate::objects::Instance>>,
+    bindings: Hash,
+    deferred_capabilities: bool,
     programs: Buffer<programs::Entry>,
     releasing: bool,
     activations: Buffer<programs::Activation>,
@@ -314,7 +315,8 @@ impl Run {
         let mut storage = Storage {
             pins: Buffer::empty(),
             modules: Buffer::empty(),
-            bindings: None,
+            bindings: Hash::empty(),
+            deferred_capabilities: false,
             programs: Buffer::empty(),
             releasing: false,
             activations: Buffer::empty(),
@@ -617,6 +619,7 @@ impl Run {
                                             guard,
                                             locals: &mut storage.locals.data,
                                             globals: &mut storage.globals.data,
+                                            bindings: &mut storage.bindings.buffer.data,
                                             namespaces: &mut storage.namespaces.data,
                                         },
                                         |ctx, receiver| mutation.apply(ctx, receiver, value),
@@ -655,7 +658,7 @@ impl Run {
             // prologue below.
             match op {
                 Op::Call(callee, count)
-                    if ctx.options.globals.is_empty() && ctx.capability_names.data.is_empty() =>
+                    if ctx.options.globals.is_empty() && ctx.options.capabilities.is_empty() =>
                 {
                     ctx.charge(1)?;
                     let base = stack.data.len() - count as usize;
@@ -672,7 +675,7 @@ impl Run {
                     continue;
                 }
                 Op::CallBlock(callee, count, block)
-                    if ctx.options.globals.is_empty() && ctx.capability_names.data.is_empty() =>
+                    if ctx.options.globals.is_empty() && ctx.options.capabilities.is_empty() =>
                 {
                     ctx.charge(1)?;
                     call_block(
@@ -792,7 +795,7 @@ impl Run {
             | Op::Host(_, count)
             | Op::NonCallable(count) = op
             {
-                if !ctx.options.globals.is_empty() || !ctx.capability_names.data.is_empty() {
+                if !ctx.options.globals.is_empty() || !ctx.options.capabilities.is_empty() {
                     let target = storage.arguments.pop()?.target;
                     if let Some(target) = target {
                         let base = stack.data.len() - count as usize;
@@ -2036,6 +2039,7 @@ impl Run {
                             guard,
                             locals: &mut storage.locals.data,
                             globals: &mut storage.globals.data,
+                            bindings: &mut storage.bindings.buffer.data,
                             namespaces: &mut storage.namespaces.data,
                         },
                         |ctx, receiver| {
@@ -2371,6 +2375,7 @@ impl Run {
                                 guard,
                                 locals: &mut storage.locals.data,
                                 globals: &mut storage.globals.data,
+                                bindings: &mut storage.bindings.buffer.data,
                                 namespaces: &mut storage.namespaces.data,
                             },
                             |ctx, receiver| members::call(ctx, site, name, receiver, &[]),
@@ -2584,6 +2589,7 @@ impl Run {
                             guard,
                             locals: &mut storage.locals.data,
                             globals: &mut storage.globals.data,
+                            bindings: &mut storage.bindings.buffer.data,
                             namespaces: &mut storage.namespaces.data,
                         },
                         value,
@@ -2734,6 +2740,7 @@ impl Run {
                             guard,
                             locals: &mut storage.locals.data,
                             globals: &mut storage.globals.data,
+                            bindings: &mut storage.bindings.buffer.data,
                             namespaces: &mut storage.namespaces.data,
                         },
                         |ctx, receiver| {
@@ -2949,7 +2956,7 @@ impl Run {
                 Op::RootCall(name, expanded) => {
                     if expanded
                         || !ctx.options.globals.is_empty()
-                        || !ctx.capability_names.data.is_empty()
+                        || !ctx.options.capabilities.is_empty()
                     {
                         let mut args = Arguments::empty();
                         if let Some(value) =
@@ -4061,11 +4068,13 @@ fn resolve_type(
             }
         }
         globals::types(ctx, storage, binding, fold)?;
-        if let Some(bindings) = &storage.bindings {
-            for (key, value) in crate::objects::bindings(ctx, bindings)?.data {
-                let candidate = requires::binding_name(&key)?;
+        if !storage.bindings.buffer.data.is_empty() {
+            for index in 0..storage.bindings.buffer.data.len() {
+                ctx.charge(1)?;
+                let (key, value) = storage.bindings.buffer.at(index)?;
+                let candidate = requires::binding_name(key)?;
                 if let Some(value) =
-                    type_candidate(ctx, candidate, &value, binding, member, fold, enum_only)?
+                    type_candidate(ctx, candidate, value, binding, member, fold, enum_only)?
                 {
                     merge_type(&mut found, value, binding)?;
                 }

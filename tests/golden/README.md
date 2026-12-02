@@ -192,12 +192,23 @@ The [differential tests](../../docs/checker-diff.md), extended to hosts, nested 
   hop buffer (256 B on nested writes) until call exit adds +16 B or +256 B to
   later peaks in 461 cases, while exact selector growth on member targets
   (-112 B) and sharing hops across nested addresses (-256 B) lower peaks in 44
-  cases. A paired same-checkout sweep of 197,937 cases against `830bb0c0`
+  cases. A paired same-checkout sweep of 197,937 cases against `8d5f90ac`
   isolates 505 peak-byte changes with zero step, retained-byte, observation or
   quota-outcome changes (aside from the four clock-dependent replay cases), and
   SIMD and portable accounting match on all 148,377 stable cases. Recorded only
   34 conformance, 178 language, 11 compatibility and 282 replay cases via
   `--cases`; every unselected counter and all observations are preserved.
+- Root capability and global bindings now live in a flat `Hash` on `Storage`
+  instead of allocating an `objects::Heap` environment instance, `CallContext`
+  no longer allocates a separate `capability_names` buffer, and pure,
+  export-safe `Capability::from_value` grants matching their `Engine::declare_capability`
+  template defer import until first access. Across 197,937 paired engine cases
+  against `a50cff9a`, 629 stable cases (550 `conformance`, 30 `compatibility`,
+  49 `replay`) drop in steps, 527 also drop in tracked peak bytes (by ~1.7–2.1 KiB
+  per call that binds capabilities or globals), and none rise in steps, peak or
+  retained bytes; all observations and quota outcomes stay unchanged aside from
+  the four pre-existing clock- and UUID-dependent replay cases. Only those 629
+  counter deltas were applied.
 - Distinct-key hash literals (2026-12-02): hash literals whose compile-time
   keys are all distinct and below `INDEX_THRESHOLD` (`16`) now emit
   `Extended::Hash(n, true)` and run through an outlined helper from

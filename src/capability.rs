@@ -5,7 +5,15 @@ use crate::{
     syntax::HostName,
     value::Kind,
 };
-use std::{fmt, sync::Arc};
+use std::{
+    fmt,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+static NEXT_TEMPLATE_ID: AtomicU64 = AtomicU64::new(1);
 
 type Binder = Arc<dyn Fn(&mut CallContext) -> Result<Value> + Send + Sync>;
 type ArgumentContract =
@@ -78,7 +86,7 @@ pub struct Capability {
 #[derive(Clone)]
 enum Binding {
     Factory(Binder),
-    Value(Value),
+    Value(u64, Value),
 }
 
 impl Capability {
@@ -127,9 +135,10 @@ impl Capability {
     /// # Ok::<(), vibescript::Error>(())
     /// ```
     pub fn from_value(name: impl Into<String>, value: Value) -> Self {
+        let id = NEXT_TEMPLATE_ID.fetch_add(1, Ordering::Relaxed);
         Self {
             name: name.into(),
-            binding: Binding::Value(value),
+            binding: Binding::Value(id, value),
         }
     }
 
@@ -137,7 +146,15 @@ impl Capability {
     pub(crate) fn template(&self) -> Option<&Value> {
         match &self.binding {
             Binding::Factory(_) => None,
-            Binding::Value(value) => Some(value),
+            Binding::Value(_, value) => Some(value),
+        }
+    }
+
+    /// Returns an immutable template together with its unique constructor id.
+    pub(crate) fn template_with_id(&self) -> Option<(u64, &Value)> {
+        match &self.binding {
+            Binding::Factory(_) => None,
+            Binding::Value(id, value) => Some((*id, value)),
         }
     }
 
@@ -145,7 +162,7 @@ impl Capability {
         ctx.checkpoint()?;
         let value = match &self.binding {
             Binding::Factory(bind) => bind(ctx),
-            Binding::Value(value) => Ok(value.clone()),
+            Binding::Value(_, value) => Ok(value.clone()),
         };
         ctx.checkpoint()?;
         let value = value?;

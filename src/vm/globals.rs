@@ -11,16 +11,19 @@ pub(super) fn validate(ctx: &mut CallContext) -> Result<()> {
 }
 
 pub(super) fn contains(ctx: &mut CallContext, name: &str) -> Result<bool> {
-    for index in 0..ctx.capability_names.data.len() {
-        ctx.charge(1)?;
-        let candidate = ctx.capability_names.at(index)?.clone();
-        if crate::bytes::bytes_equal(
-            ctx,
-            candidate
-                .as_bytes()
-                .ok_or(violation("capability name must be bytes"))?,
-            name.as_bytes(),
-        )? {
+    if !ctx.options.capabilities.is_empty() {
+        let capabilities = std::mem::take(&mut ctx.options.capabilities);
+        let found = (|| -> Result<bool> {
+            for capability in &capabilities {
+                ctx.charge(1)?;
+                if crate::bytes::bytes_equal(ctx, capability.name.as_bytes(), name.as_bytes())? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })();
+        ctx.options.capabilities = capabilities;
+        if found? {
             return Ok(true);
         }
     }
