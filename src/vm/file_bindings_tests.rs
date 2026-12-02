@@ -623,7 +623,7 @@ fn a_loaded_file_stays_rooted_until_its_last_frame_unwinds() {
     let index = program.index;
     drop(environment);
     for _ in 0..2 {
-        let frame = new_frame(ctx, &program, &mut run.storage, Some(0), 0).unwrap();
+        let frame = new_frame(ctx, program.index, &mut run.storage, Some(0), 0).unwrap();
         push_frame(ctx, &mut run.frames, &mut run.storage, frame).unwrap();
     }
     drop(program);
