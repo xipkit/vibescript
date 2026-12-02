@@ -16,7 +16,7 @@ pub(super) fn check<'a>(
     proofs: &mut Proofs<'a>,
 ) -> Option<u64> {
     // A speculative proof cannot defer interruption for an unbounded walk.
-    visit(ty, value, depth, saved, &mut 4096, proofs)
+    prove(ty, value, depth, saved, &mut 4096, proofs)
 }
 
 fn visit<'a>(
@@ -42,8 +42,7 @@ fn visit<'a>(
     let mut steps = 1;
     match &ty.kind {
         TypeKind::Scalar(scalar) => {
-            let valid = scalar_matches(scalar, value);
-            if !valid {
+            if !scalar_matches(ty, scalar, value) {
                 return None;
             }
         }
@@ -51,7 +50,7 @@ fn visit<'a>(
             let items = value.as_array()?;
             if let Some(element) = element {
                 for item in items {
-                    steps += child(element, item, depth + 1, None, fuel, proofs)?;
+                    steps += prove(element, item, depth + 1, None, fuel, proofs)?;
                 }
             }
         }
@@ -60,8 +59,9 @@ fn visit<'a>(
                 return None;
             };
             let entries = &hash.buffer.data;
-            let proof = match proofs.recall(ty, fields, entries) {
-                Some(proof) => proof,
+            let recalled = proofs.recall(ty, entries.len());
+            let proof = match recalled.filter(|proof| proof.matches(fields, entries)) {
+                Some(proof) => *proof,
                 None => {
                     let proof = Proof::search(ty, fields, *open, entries, fuel)?;
                     proofs.remember(proof);
@@ -74,7 +74,7 @@ fn visit<'a>(
                     continue;
                 }
                 let field = fields.get(usize::from(index))?;
-                steps += child(&field.ty, item, depth + 1, saved, fuel, proofs)?;
+                steps += prove(&field.ty, item, depth + 1, saved, fuel, proofs)?;
             }
             steps += proof.steps;
         }
@@ -83,11 +83,11 @@ fn visit<'a>(
     Some(steps)
 }
 
-/// Checks an array item or a shape's field. Scalars, most of a record's
-/// values, get the checks `visit` would make without the call: saved steps
-/// only ever belong to a streamed array.
+/// Checks one value. Scalars and records of scalars, most of a document's
+/// values, get the checks `visit` would make without its recursion: saved
+/// steps only ever belong to a streamed array.
 #[inline(always)]
-fn child<'a>(
+fn prove<'a>(
     ty: &'a Type,
     value: &Value,
     depth: usize,
@@ -98,14 +98,58 @@ fn child<'a>(
     match &ty.kind {
         TypeKind::Scalar(scalar) if depth < 64 => {
             *fuel = fuel.checked_sub(1)?;
-            let nil = ty.nullable && matches!(value.0, Kind::Nil);
-            (nil || scalar_matches(scalar, value)).then_some(1)
+            scalar_matches(ty, scalar, value).then_some(1)
         }
+        TypeKind::Shape(fields, _) => match flat(ty, fields, value, depth, fuel, proofs) {
+            Some(steps) => Some(steps),
+            None => visit(ty, value, depth, saved, fuel, proofs),
+        },
         _ => visit(ty, value, depth, saved, fuel, proofs),
     }
 }
 
-fn scalar_matches(scalar: &Scalar, value: &Value) -> bool {
+/// Proves, in one pass, a record that repeats the key order of a proof whose
+/// keys all name scalar fields. Anything else, including a new key order or a
+/// mismatched value, is left to `visit`.
+#[inline(always)]
+fn flat(
+    ty: &Type,
+    fields: &[Field],
+    value: &Value,
+    depth: usize,
+    fuel: &mut usize,
+    proofs: &Proofs<'_>,
+) -> Option<u64> {
+    let Kind::Hash(hash) = &value.0 else {
+        return None;
+    };
+    let entries = &hash.buffer.data;
+    let proof = proofs.recall(ty, entries.len())?;
+    // `visit` would fail the values, one level down, at the depth limit.
+    if !proof.scalars || depth + 1 >= 64 {
+        return None;
+    }
+    for ((key, item), &index) in entries.iter().zip(&proof.order) {
+        let field = fields.get(usize::from(index))?;
+        let TypeKind::Scalar(scalar) = &field.ty.kind else {
+            return None;
+        };
+        if key.as_bytes()? != field.name || !scalar_matches(&field.ty, scalar, item) {
+            return None;
+        }
+    }
+    // A step and a unit of fuel for the record and for each value, as `visit`
+    // spends them.
+    *fuel = fuel.checked_sub(1 + usize::from(proof.len))?;
+    Some(proof.steps + 1 + u64::from(proof.len))
+}
+
+/// Whether `value` passes `ty`, whose kind is `scalar`.
+#[inline(always)]
+fn scalar_matches(ty: &Type, scalar: &Scalar, value: &Value) -> bool {
+    if ty.nullable && matches!(value.0, Kind::Nil) {
+        return true;
+    }
     match scalar {
         Scalar::Any => true,
         Scalar::Int => matches!(value.0, Kind::Int(_) | Kind::Big(_)),
@@ -126,30 +170,21 @@ fn scalar_matches(scalar: &Scalar, value: &Value) -> bool {
 pub(super) struct Proofs<'a>([Option<Proof<'a>>; 8]);
 
 impl<'a> Proofs<'a> {
-    /// The proof of `ty` whose keys are exactly those of `entries`, in order.
-    fn recall(&self, ty: &Type, fields: &[Field], entries: &[(Value, Value)]) -> Option<Proof<'a>> {
-        let proof = self
-            .0
+    /// The latest proof of `ty` for a record of `len` keys, whose keys are
+    /// still to be compared with the fields the proof matched.
+    fn recall(&self, ty: &Type, len: usize) -> Option<&Proof<'a>> {
+        self.0
             .iter()
             .flatten()
-            .find(|proof| std::ptr::eq(proof.ty, ty))?;
-        if usize::from(proof.len) != entries.len() {
-            return None;
-        }
-        for ((key, _), &index) in entries.iter().zip(&proof.order) {
-            if key.as_bytes()? != fields.get(usize::from(index))?.name {
-                return None;
-            }
-        }
-        Some(*proof)
+            .find(|proof| std::ptr::eq(proof.ty, ty) && usize::from(proof.len) == len)
     }
 
     /// Keeps `proof` in place of its shape's earlier key order. A proof with
-    /// a key that names no field is never recalled, since its search charges
-    /// depend on that key, so it doesn't displace one that can be. Slots are
-    /// never evicted. Once they all hold other shapes, a new shape always
-    /// takes the full search, so a schema with many shapes keeps the benefit
-    /// for its first eight.
+    /// a key that names no field can't vouch for a later record, since that
+    /// key's search charges depend on its bytes, so it doesn't displace one
+    /// that can. Slots are never evicted. Once they all hold other shapes, a
+    /// new shape always takes the full search, so a schema with many shapes
+    /// keeps the benefit for its first eight.
     fn remember(&mut self, proof: Proof<'a>) {
         if proof
             .order
@@ -180,6 +215,9 @@ struct Proof<'a> {
     /// The field-search and required-field charges, which depend only on
     /// the keys and their order.
     steps: u64,
+    /// Whether every key names a scalar field, so that the values need no
+    /// descent.
+    scalars: bool,
 }
 
 /// The index of an open shape's key that names none of its fields.
@@ -253,12 +291,29 @@ impl<'a> Proof<'a> {
                 return None;
             }
         }
+        let len = u8::try_from(entries.len()).ok()?;
+        let scalars = order.iter().take(usize::from(len)).all(|&index| {
+            fields
+                .get(usize::from(index))
+                .is_some_and(|field| matches!(field.ty.kind, TypeKind::Scalar(_)))
+        });
         Some(Self {
             ty,
             order,
-            len: u8::try_from(entries.len()).ok()?,
+            len,
             steps,
+            scalars,
         })
+    }
+
+    /// Whether `entries` has exactly the keys this proof matched, in order.
+    fn matches(&self, fields: &[Field], entries: &[(Value, Value)]) -> bool {
+        usize::from(self.len) == entries.len()
+            && entries.iter().zip(&self.order).all(|((key, _), &index)| {
+                fields
+                    .get(usize::from(index))
+                    .is_some_and(|field| key.as_bytes() == Some(field.name.as_slice()))
+            })
     }
 }
 
@@ -818,6 +873,59 @@ mod tests {
         assert!(7 < fuel && fuel < unproved(&swapped).1, "{fuel}");
         // The new order replaces the old one.
         assert_eq!(spend(&row, &swapped, 1, &mut proofs), (steps, 7));
+    }
+
+    #[test]
+    fn repeated_records_of_scalars_take_one_pass() {
+        let flat_shape = shape(
+            vec![
+                field("id", named("int"), false),
+                field("name", nullable(named("string")), false),
+            ],
+            false,
+        );
+        let row = row();
+        let mut ctx = CallContext::new(CallOptions::default());
+        let mut parse = |text: &str| crate::json::parse(&mut ctx, text.as_bytes()).unwrap();
+        let first = parse(r#"{"name":"a","id":1}"#);
+        let again = parse(r#"{"name":null,"id":2}"#);
+        let swapped = parse(r#"{"id":3,"name":"c"}"#);
+        let mismatched = parse(r#"{"name":"d","id":"4"}"#);
+        let nested = parse(r#"{"id":1,"active":true,"tags":[],"detail":{"note":"n","city":"c"}}"#);
+        let TypeKind::Shape(fields, _) = &flat_shape.kind else {
+            panic!("a record")
+        };
+        let TypeKind::Shape(row_fields, _) = &row.kind else {
+            panic!("a record")
+        };
+        let mut proofs = Proofs::default();
+        let one_pass = |value, proofs: &Proofs| {
+            let mut fuel = 4096;
+            let steps = flat(&flat_shape, fields, value, 1, &mut fuel, proofs);
+            (steps, 4096 - fuel)
+        };
+        // Only a remembered key order is proved in one pass.
+        assert_eq!(one_pass(&first, &proofs), (None, 0));
+        let (steps, _) = spend(&flat_shape, &first, 1, &mut proofs);
+        // A unit of fuel for the record and for each of its two values.
+        assert_eq!(one_pass(&first, &proofs), (Some(steps), 3));
+        assert_eq!(
+            one_pass(&again, &proofs).0,
+            Some(spend(&flat_shape, &again, 1, &mut Proofs::default()).0)
+        );
+        // A new key order, a mismatched value, and the depth limit, where
+        // `visit` would fail the values, are all left to `visit`.
+        assert_eq!(one_pass(&swapped, &proofs), (None, 0));
+        assert_eq!(one_pass(&mismatched, &proofs), (None, 0));
+        let mut fuel = 4096;
+        assert_eq!(
+            flat(&flat_shape, fields, &first, 63, &mut fuel, &proofs),
+            None
+        );
+        // So is a record with a field that needs descent.
+        spend(&row, &nested, 1, &mut proofs);
+        let mut fuel = 4096;
+        assert_eq!(flat(&row, row_fields, &nested, 1, &mut fuel, &proofs), None);
     }
 
     #[test]
