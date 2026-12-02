@@ -23,11 +23,10 @@ pub(super) fn set(
 ) -> Result<()> {
     let environment = environment(program).ok_or(violation("file must have an environment"))?;
     if let Some(field) = crate::objects::field_slot(ctx, environment, name)? {
-        address::refresh(
+        storage.addresses.refresh(
             ctx,
             address::Root::Environment(environment.clone(), field),
             value,
-            &mut storage.addresses.data,
             &[],
         )?;
     }

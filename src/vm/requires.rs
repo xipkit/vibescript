@@ -69,14 +69,15 @@ pub(super) fn set(
         .as_ref()
         .ok_or(violation("root bindings must be present"))?;
     if let Some(field) = crate::objects::field_slot(ctx, bindings, name)? {
-        address::refresh(
-            ctx,
-            address::Root::Environment(bindings.clone(), field),
-            value,
-            &mut storage.addresses.data,
-            &[],
-        )?;
+        let bindings = bindings.clone();
+        storage
+            .addresses
+            .refresh(ctx, address::Root::Environment(bindings, field), value, &[])?;
     }
+    let bindings = storage
+        .bindings
+        .as_ref()
+        .ok_or(violation("root bindings must be present"))?;
     crate::objects::set(ctx, bindings, name, value)
 }
 

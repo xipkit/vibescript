@@ -122,7 +122,7 @@ pub(super) fn run(
                     return Ok(());
                 };
                 let value = stack.top()?;
-                address::refresh(ctx, slot, value, &mut storage.addresses.data, &[])?;
+                storage.addresses.refresh(ctx, slot, value, &[])?;
                 store(storage, slot, copy(value))?;
             }
             Op::AddStore(n, number) => {
@@ -146,9 +146,7 @@ pub(super) fn run(
                         ops::binary(ctx, "+", a, b)?
                     }
                 };
-                if !storage.addresses.data.is_empty() {
-                    address::refresh(ctx, slot, &value, &mut storage.addresses.data, &[])?;
-                }
+                storage.addresses.refresh(ctx, slot, &value, &[])?;
                 store(storage, slot, copy(&value))?;
                 push(ctx, stack, value)?;
             }
@@ -282,7 +280,7 @@ pub(super) fn run(
             Op::PrepareMember(_, mutating) => {
                 // A hash's fields can take a member's place.
                 let receiver = if mutating {
-                    storage.addresses.data.last().map(|address| &address.value)
+                    storage.addresses.last().map(|address| &address.value)
                 } else {
                     stack.data.last()
                 };
@@ -296,7 +294,7 @@ pub(super) fn run(
                 }
                 step(ctx, frame)?;
                 if mutating {
-                    storage.addresses.top()?.check_present(ctx)?;
+                    storage.addresses.check_top_present(ctx)?;
                 }
             }
             Op::Shadow(slot) => {
@@ -319,7 +317,7 @@ pub(super) fn run(
                     let slot = frame.local_base() + *slot as usize;
                     if storage.locals.at(slot)?.is_some() {
                         step(ctx, frame)?;
-                        address::refresh(ctx, slot, &value, &mut storage.addresses.data, &[])?;
+                        storage.addresses.refresh(ctx, slot, &value, &[])?;
                         store(storage, slot, value)?;
                         step(ctx, frame)?;
                         continue;
@@ -366,7 +364,7 @@ pub(super) fn run(
                 discard(std::mem::replace(&mut state.last, stack.pop()?));
                 frame.ip = state.next;
                 if stack.data.len() > state.base
-                    || storage.addresses.data.len() > state.address_base
+                    || storage.addresses.len() > state.address_base
                     || storage.bypasses.data.len() > state.bypass_base
                     || storage.texts.data.len() > state.text_base
                     || storage.arguments.data.len() > state.argument_base
@@ -452,7 +450,7 @@ fn finish_pooled(
     if storage.loops.data.len() > frame.loop_base()
         || storage.arguments.data.len() > frame.argument_base()
         || storage.iterations.data.len() > frame.iteration_base()
-        || storage.addresses.data.len() > frame.address_base()
+        || storage.addresses.len() > frame.address_base()
         || storage.bypasses.data.len() > frame.bypass_base()
         || storage.texts.data.len() > frame.text_base()
     {
@@ -502,7 +500,7 @@ fn clean_pooled_frame(frame: &Frame, storage: &mut Storage) {
     storage.loops.data.truncate(frame.loop_base());
     storage.arguments.data.truncate(frame.argument_base());
     storage.iterations.data.truncate(frame.iteration_base());
-    storage.addresses.data.truncate(frame.address_base());
+    storage.addresses.truncate(frame.address_base());
     storage.bypasses.data.truncate(frame.bypass_base());
     storage.texts.data.truncate(frame.text_base());
 }
@@ -574,10 +572,9 @@ fn mutate(
         return Ok(false);
     }
     step(ctx, frame)?;
-    let address = storage.addresses.pop()?;
     let base = stack.data.len() - n as usize;
     let name = program.members.at(site.name as usize)?;
-    let value = update(ctx, storage, address, site, name, stack.tail(base)?)?;
+    let value = update(ctx, storage, site, name, stack.tail(base)?)?;
     stack.data.truncate(base);
     push(ctx, stack, value)?;
     Ok(true)
@@ -603,12 +600,11 @@ fn shovel(
     }
     step(ctx, frame)?;
     let value = stack.pop()?;
-    let address = storage.addresses.pop()?;
     let args = std::slice::from_ref(&value);
     let result = if last {
-        append_loop_tail(ctx, storage, address, site, args)?
+        append_loop_tail(ctx, storage, site, args)?
     } else {
-        update(ctx, storage, address, site, "push", args)?
+        update(ctx, storage, site, "push", args)?
     };
     push(ctx, stack, result)?;
     Ok(true)
@@ -625,20 +621,16 @@ fn address_target(
     read: bool,
 ) -> Result<bool> {
     // An instance reads its element through its own `[]`.
-    let address = storage.addresses.top_mut()?;
-    if read && matches!(address.value.0, Kind::Instance(_)) {
+    if read && matches!(storage.addresses.top()?.value.0, Kind::Instance(_)) {
         return Ok(false);
     }
     step(ctx, frame)?;
-    address.check_present(ctx)?;
-    address.selectors.ensure(ctx, n as usize)?;
-    let base = stack.data.len() - n as usize;
-    for value in stack.data.drain(base..) {
-        ctx.charge(1)?;
-        address.selectors.data.push(value);
-    }
+    storage.addresses.check_top_present(ctx)?;
+    storage
+        .addresses
+        .take_selectors_top(ctx, stack, n as usize)?;
     if read {
-        let value = address.read_target(ctx)?;
+        let value = storage.addresses.read_target_top(ctx)?;
         push(ctx, stack, value)?;
     }
     Ok(true)
@@ -662,9 +654,8 @@ fn address_store(
         return Ok(false);
     }
     step(ctx, frame)?;
-    let address = storage.addresses.pop()?;
     let value = stack.pop()?;
-    let value = assign(ctx, storage, address, value)?;
+    let value = assign(ctx, storage, value)?;
     push(ctx, stack, value)?;
     Ok(true)
 }
@@ -676,7 +667,7 @@ fn address_store(
 fn clean_loop(storage: &mut Storage, stack: &mut Buffer<Value>) -> Access<()> {
     let state = storage.loops.top()?;
     stack.data.truncate(state.base);
-    storage.addresses.data.truncate(state.address_base);
+    storage.addresses.truncate(state.address_base);
     storage.bypasses.data.truncate(state.bypass_base);
     storage.texts.data.truncate(state.text_base);
     storage.arguments.data.truncate(state.argument_base);
@@ -783,8 +774,7 @@ fn direct(
 /// when `shovel`.
 fn updatable(address: &Address, site: crate::bytecode::CallSite, shovel: bool) -> bool {
     matches!(address.value.0, Kind::Array(_))
-        && address.capability.is_none()
-        && address.exported.is_none()
+        && matches!(address.target, address::Target::None)
         && address.object_binding().is_none()
         && !address.is_missing()
         && (shovel
@@ -794,18 +784,17 @@ fn updatable(address: &Address, site: crate::bytecode::CallSite, shovel: bool) -
             ))
 }
 
-/// Updates the array `address` reaches by `name` with `args`, as the general
+/// Updates the array the top address reaches by `name` with `args`, as the general
 /// loop's update does, returning the call's result.
 #[inline(never)]
 fn update(
     ctx: &mut CallContext,
     storage: &mut Storage,
-    address: Address,
     site: crate::bytecode::CallSite,
     name: &str,
     args: &[Value],
 ) -> Result<Value> {
-    address.apply(
+    storage.addresses.apply_top(
         ctx,
         address::Bindings {
             recover: !storage.handlers.data.is_empty(),
@@ -814,7 +803,6 @@ fn update(
             globals: &mut storage.globals.data,
             namespaces: &mut storage.namespaces.data,
         },
-        &mut storage.addresses.data,
         |ctx, receiver| match members::direct::update(ctx, site.method, name, receiver, args) {
             Ok(result) => result,
             Err(_) => Err(crate::checked::internal(
@@ -829,14 +817,13 @@ fn update(
 fn append_loop_tail(
     ctx: &mut CallContext,
     storage: &mut Storage,
-    address: Address,
     site: crate::bytecode::CallSite,
     args: &[Value],
 ) -> Result<Value> {
-    if !take_loop_alias(storage, &address.value)? {
-        return update(ctx, storage, address, site, "push", args);
+    if !take_loop_alias(&mut storage.loops, &storage.addresses.top()?.value)? {
+        return update(ctx, storage, site, "push", args);
     }
-    address.apply(
+    storage.addresses.apply_top(
         ctx,
         address::Bindings {
             recover: !storage.handlers.data.is_empty(),
@@ -845,7 +832,6 @@ fn append_loop_tail(
             globals: &mut storage.globals.data,
             namespaces: &mut storage.namespaces.data,
         },
-        &mut storage.addresses.data,
         |ctx, receiver| {
             let result = receiver.push_exact(ctx, args)?;
             Ok((result.clone(), result))
@@ -853,16 +839,11 @@ fn append_loop_tail(
     )
 }
 
-/// Assigns `value` through `address`, as the general loop's store does for
+/// Assigns `value` through the top address, as the general loop's store does for
 /// a root that needs no type guard.
 #[inline(never)]
-fn assign(
-    ctx: &mut CallContext,
-    storage: &mut Storage,
-    address: Address,
-    value: Value,
-) -> Result<Value> {
-    address.assign(
+fn assign(ctx: &mut CallContext, storage: &mut Storage, value: Value) -> Result<Value> {
+    storage.addresses.assign_top(
         ctx,
         address::Bindings {
             recover: !storage.handlers.data.is_empty(),
@@ -871,7 +852,6 @@ fn assign(
             globals: &mut storage.globals.data,
             namespaces: &mut storage.namespaces.data,
         },
-        &mut storage.addresses.data,
         value,
     )
 }

@@ -184,6 +184,20 @@ The [differential tests](../../docs/checker-diff.md), extended to hosts, nested 
 
 ## Counter log
 
+- Shared address hop and selector stacks (2026-12-01, `VIBE-217`): pending
+  write addresses keep their `path` hops and `selectors` on shared stacks in
+  `Storage::addresses` instead of per-`Address` `Buffer`s, shrinking `Address`
+  from 160 to 80 bytes and reusing the selector and hop buffers across indexed
+  writes. Retaining the shared selector buffer (16 B on single-key writes) and
+  hop buffer (256 B on nested writes) until call exit adds +16 B or +256 B to
+  later peaks in 473 cases, while exact selector growth on member targets
+  (-112 B) and sharing hops across nested addresses (-256 B) lower peaks in 44
+  cases. A paired same-checkout sweep of 197,937 cases isolates 517 peak-byte
+  changes with zero step, retained-byte, observation or quota-outcome changes
+  (aside from the four clock-dependent replay cases), and SIMD and portable
+  accounting match on all 130,697 stable cases. Recorded only 40 conformance,
+  180 language, 13 compatibility and 284 replay cases via `--cases`; every
+  unselected counter and all observations are preserved.
 - Cheap eager match data (2026-11-06): fixed field keys and empty values are
   immutable process constants, and captures are built without a temporary
   whole-match vector. Dynamic fields, offsets, buffers and hash headers remain

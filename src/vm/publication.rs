@@ -59,20 +59,25 @@ pub(super) fn set_field(
     }
     programs::imported(ctx, storage, &value)?;
     if let Some(found) = location {
-        let mut address = open(ctx, storage, found)?;
-        address.selectors.push(ctx, key)?;
-        address.assign(
-            ctx,
-            address::Bindings {
-                guard: None,
-                recover: true,
-                locals: &mut storage.locals.data,
-                globals: &mut storage.globals.data,
-                namespaces: &mut storage.namespaces.data,
-            },
-            &mut storage.addresses.data,
-            value,
-        )?;
+        let base = storage.addresses.len();
+        let assigned = (|| -> Result<()> {
+            open(ctx, storage, found)?;
+            storage.addresses.push_selector_top(ctx, key)?;
+            storage.addresses.assign_top(
+                ctx,
+                address::Bindings {
+                    guard: None,
+                    recover: true,
+                    locals: &mut storage.locals.data,
+                    globals: &mut storage.globals.data,
+                    namespaces: &mut storage.namespaces.data,
+                },
+                value,
+            )?;
+            Ok(())
+        })();
+        storage.addresses.truncate(base);
+        assigned?;
         if let Some(current) = read(ctx, storage, found)? {
             *receiver = current;
         }
@@ -203,17 +208,21 @@ fn text(name: &Value) -> &str {
 }
 
 /// Opens a write address at a location `read` has just confirmed.
-fn open(ctx: &mut CallContext, storage: &Storage, location: &Location) -> Result<Address> {
+fn open(ctx: &mut CallContext, storage: &mut Storage, location: &Location) -> Result<()> {
     let bindings = storage
         .bindings
         .as_ref()
-        .ok_or(violation("published receiver must have root bindings"))?;
-    let mut address =
-        crate::objects::address(ctx, bindings, text(&location.name))?.in_environment()?;
+        .ok_or(violation("published receiver must have root bindings"))?
+        .clone();
+    let address =
+        crate::objects::address(ctx, &bindings, text(&location.name))?.in_environment()?;
+    storage.addresses.push(ctx, address)?;
     for key in &location.path.data {
-        address.index(ctx, std::slice::from_ref(key))?;
+        storage
+            .addresses
+            .index_top(ctx, std::slice::from_ref(key))?;
     }
-    Ok(address)
+    Ok(())
 }
 
 /// Reads the hash currently stored at `location`.
