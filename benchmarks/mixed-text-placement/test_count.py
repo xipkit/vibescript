@@ -74,8 +74,10 @@ class RealTimeTests(unittest.TestCase):
         # compare's message comes first, then the traceback naming the command;
         # time's own report stays in its file.
         self.assertTrue(run.stderr.startswith('Error: "missing source"\nTraceback '), run.stderr)
-        self.assertIn(f"'{compare}', ", run.stderr)
-        self.assertIn("'0', 'timing']' returned non-zero exit status 1.", run.stderr)
+        # Python 3.15 stopped quoting the command in CalledProcessError's message.
+        self.assertRegex(run.stderr, rf"CalledProcessError: Command '?\['/usr/bin/time', '-l', '-o', "
+                                     rf"'[^']*/time\.txt', {re.escape(repr(str(compare)))}, '[^']*/case\.json', "
+                                     rf"'0', 'timing'\]'? returned non-zero exit status 1\.\n\Z")
         self.assertNotIn('maximum resident set size', run.stderr)
 
 

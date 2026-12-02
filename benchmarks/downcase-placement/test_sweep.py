@@ -4,6 +4,7 @@ import json
 import os
 import pathlib
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -206,8 +207,10 @@ class SweepTests(unittest.TestCase):
         self.assertEqual(run.returncode, 1)
         # compare's message comes first, then the traceback naming the command.
         self.assertTrue(run.stderr.startswith('Error: "missing source"\nTraceback '), run.stderr)
-        self.assertIn(f"'{compare}', '{self.metered}', '40000', 'timing']' returned non-zero exit status 1.",
-                      run.stderr)
+        # Python 3.15 stopped quoting the command in CalledProcessError's message.
+        self.assertRegex(run.stderr, rf"CalledProcessError: Command '?\['taskset', '-c', '\d+', "
+                                     rf"{re.escape(repr(str(compare)))}, {re.escape(repr(str(self.metered)))}, "
+                                     rf"'40000', 'timing'\]'? returned non-zero exit status 1\.\n\Z")
         self.assertEqual((self.root / 'out.jsonl').read_text(), '')
 
 
