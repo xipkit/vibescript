@@ -58,6 +58,13 @@ any alignment rounding. Its fifteenth placement adds 60 bytes, the offset
 used for the preserved-binary layout control. These are two separate
 experiments; front padding does not isolate the writer from other hot code.
 
+To reuse front padding outside the JSON writer (for example, 64-byte shifts
+across 32 placements), pass `--front-only --front-step 64`. Front-only mode
+accepts any positive instruction-aligned stride (a multiple of four bytes),
+skips the writer-specific `local` sweep and writer symbol lookup, keeps the
+symbol audit, and writes `front/01`..`front/NN` with `text_address` to
+`variants.json` for `measure.py`.
+
 Run the four variants interleaved, with the first binary repeated as a
 same-binary control in every matched placement group. Set `BASE`, `BASE_SHORT`,
 `NO_SHORT`, and `CANDIDATE` to the respective `placements/variants.json` paths.
