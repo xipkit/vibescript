@@ -90,6 +90,8 @@ The [bootstrap service footprint report](footprint.md) records arm64 and x86_64
 measurements, implementation tradeoffs, and the rejected trials.
 The [startup parser report](startup-parser.md) revisits borrowed signature tokens
 and compact positions with paired measurements and controls for runtime outliers.
+The [performance improvement roadmap](roadmap.md) charts prioritized memory and
+runtime optimization lanes (`VIBE-212`–`VIBE-223`) from current baselines.
 
 ## History
 
