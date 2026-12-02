@@ -192,12 +192,30 @@ The [differential tests](../../docs/checker-diff.md), extended to hosts, nested 
   hop buffer (256 B on nested writes) until call exit adds +16 B or +256 B to
   later peaks in 461 cases, while exact selector growth on member targets
   (-112 B) and sharing hops across nested addresses (-256 B) lower peaks in 44
-  cases. A paired same-checkout sweep of 197,937 cases against `a50cff9a`
+  cases. A paired same-checkout sweep of 197,937 cases against `830bb0c0`
   isolates 505 peak-byte changes with zero step, retained-byte, observation or
   quota-outcome changes (aside from the four clock-dependent replay cases), and
   SIMD and portable accounting match on all 148,377 stable cases. Recorded only
   34 conformance, 178 language, 11 compatibility and 282 replay cases via
   `--cases`; every unselected counter and all observations are preserved.
+- Distinct-key hash literals (2026-12-02): hash literals whose compile-time
+  keys are all distinct and below `INDEX_THRESHOLD` (`16`) now emit
+  `Extended::Hash(n, true)` and run through an outlined helper from
+  `simple::run`, skipping the `O(K²)` duplicate-key scans while keeping the
+  per-entry charge, depth checks and exact buffer/header reservations. Shared
+  heap keys also short-circuit byte comparisons on pointer equality while
+  preserving `work_bytes` accounting. Across 233,902 paired engine and parser
+  cases against `7692ddbc`, 1,738 successful calls take fewer steps (1,735
+  recorded counters updated: 199 conformance, 659 language, 5 compatibility and
+  872 replay, excluding three clock-dependent varying replays). Zero cases
+  increase steps or change peak or retained bytes. Seven step-limited replay
+  calls reach their step quota at a different point, and four existing
+  clock- and UUID-dependent observations vary. `record_build` falls from 58,043
+  to 54,043 steps, `records_retained` from 19,996 to 18,460, `record_update`
+  from 43,050 to 43,048, and `glue_orders` from 27,802 to 27,418. Only these
+  step deltas were applied to existing records, preserving all observations and
+  pre-existing path/platform offsets. See the
+  [paired audit](../../benchmarks/results/distinct-hash-literals/counter-audit.json.gz).
 - Strings and symbols up to 14 bytes now fit in the Value slot. Across
   233,902 paired engine and parser cases, 113,840 successful calls use a lower
   tracked peak and 58,382 retain fewer bytes. Every call that succeeded in both

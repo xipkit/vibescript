@@ -2063,18 +2063,8 @@ impl Run {
                     let value = Value::from_array(ctx, values)?;
                     stack.push(ctx, value)?;
                 }
-                Op::Hash(n) => {
-                    let base = stack.data.len() - (n * 2) as usize;
-                    let mut values = Hash::empty();
-                    values.buffer.ensure(ctx, n as usize)?;
-                    let mut iter = stack.data.drain(base..);
-                    while let Some(key) = iter.next() {
-                        let value = iter.next().ok_or(violation("hash key must have a value"))?;
-                        values.insert(ctx, key, value)?;
-                    }
-                    drop(iter);
-                    let value = Value::from_hash(ctx, values)?;
-                    stack.push(ctx, value)?;
+                Op::Hash(n, distinct) => {
+                    build_hash(ctx, stack, n as usize, distinct)?;
                 }
                 Op::RangeStart => {
                     let start = stack.top_mut()?;
@@ -5254,6 +5244,72 @@ fn take_loop_alias(loops: &mut Buffer<LoopState>, receiver: &Value) -> Access<bo
         return Ok(true);
     }
     Ok(false)
+}
+
+/// Builds a hash literal from the top `count` key-value pairs on `stack`.
+/// When `distinct` is true, all keys are statically distinct strings, so
+/// entries are collected directly without duplicate-key scans.
+fn build_hash(
+    ctx: &mut CallContext,
+    stack: &mut Buffer<Value>,
+    count: usize,
+    distinct: bool,
+) -> Result<()> {
+    if distinct {
+        build_distinct_hash(ctx, stack, count)
+    } else {
+        build_general_hash(ctx, stack, count)
+    }
+}
+
+fn build_distinct_hash(
+    ctx: &mut CallContext,
+    stack: &mut Buffer<Value>,
+    count: usize,
+) -> Result<()> {
+    let base = stack.data.len() - count * 2;
+    let mut buffer = Buffer::with_capacity(ctx, count)?;
+    ctx.charge_each(count as u64)?;
+    let mut depth = 1;
+    let mut at_max = 0;
+    let mut iter = stack.data.drain(base..);
+    while let Some(key) = iter.next() {
+        let value = iter.next().ok_or(violation("hash key must have a value"))?;
+        if !matches!(key.0, Kind::Bytes(_)) {
+            return Err(violation("distinct hash key must be bytes").into());
+        }
+        let child = value.depth() + 1;
+        if child > depth {
+            depth = child;
+            at_max = 1;
+        } else if child == depth && depth > 1 {
+            at_max += 1;
+        }
+        buffer.data.push((key, value));
+    }
+    drop(iter);
+    let values = Hash::from_distinct(ctx, buffer, depth, at_max)?;
+    let value = Value::from_hash(ctx, values)?;
+    stack.push(ctx, value)
+}
+
+#[inline(never)]
+fn build_general_hash(
+    ctx: &mut CallContext,
+    stack: &mut Buffer<Value>,
+    count: usize,
+) -> Result<()> {
+    let base = stack.data.len() - count * 2;
+    let mut values = Hash::empty();
+    values.buffer.ensure(ctx, count)?;
+    let mut iter = stack.data.drain(base..);
+    while let Some(key) = iter.next() {
+        let value = iter.next().ok_or(violation("hash key must have a value"))?;
+        values.insert(ctx, key, value)?;
+    }
+    drop(iter);
+    let value = Value::from_hash(ctx, values)?;
+    stack.push(ctx, value)
 }
 
 /// A program's shared literal by slot, imported on its first use in the
