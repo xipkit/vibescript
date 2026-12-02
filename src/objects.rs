@@ -932,6 +932,14 @@ pub(crate) fn finish(ctx: &mut CallContext) -> Result<()> {
                 ctx.objects = Some(heap);
                 return Err(error);
             }
+            if ctx.has_grown_strings() {
+                heap.with(|data| {
+                    for entry in &mut data.entries.data {
+                        entry.fields.shrink_grown_strings(ctx);
+                    }
+                    Ok(())
+                })?;
+            }
         }
     }
     Ok(())
@@ -953,6 +961,11 @@ pub(crate) fn cleanup(ctx: &mut CallContext) {
                 data.classes.shrink_after_failure(limit);
                 data.entries.shrink_after_failure(limit);
                 data.pending.shrink_after_failure(limit);
+                if ctx.has_grown_strings() {
+                    for entry in &mut data.entries.data {
+                        entry.fields.shrink_grown_strings(ctx);
+                    }
+                }
                 Ok(())
             });
             // A poisoned heap may be inconsistent, so it is not reclaimed.

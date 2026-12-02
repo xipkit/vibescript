@@ -43,8 +43,12 @@ impl<'x> Compiling<'_, 'x> {
             };
             (index, spec)
         };
-        self.attempt_block(&attempt.body, target).await?;
+        self.c().handler_depth += 1;
+        let body_result = self.attempt_block(&attempt.body, target).await;
+        self.c().handler_depth -= 1;
+        body_result?;
         self.c().emit(Op::TryBody);
+        let has_ensure = !attempt.ensure.is_empty();
         for clause in &attempt.rescues {
             let (saved_offset, previous, parameter, binding, locals, start) = {
                 let mut c = self.c();
@@ -67,7 +71,14 @@ impl<'x> Compiling<'_, 'x> {
                 let start = c.code.len();
                 (saved_offset, previous, parameter, binding, locals, start)
             };
-            self.attempt_block(&clause.body, target).await?;
+            if has_ensure {
+                self.c().handler_depth += 1;
+            }
+            let clause_result = self.attempt_block(&clause.body, target).await;
+            if has_ensure {
+                self.c().handler_depth -= 1;
+            }
+            clause_result?;
             let mut c = self.c();
             let work = c.work;
             c.emit(Op::TryEnd);
@@ -100,7 +111,14 @@ impl<'x> Compiling<'_, 'x> {
             }
         }
         if !attempt.alternate.is_empty() {
-            self.block(&attempt.alternate).await?;
+            if has_ensure {
+                self.c().handler_depth += 1;
+            }
+            let alt_result = self.block(&attempt.alternate).await;
+            if has_ensure {
+                self.c().handler_depth -= 1;
+            }
+            alt_result?;
             self.c().emit(Op::TryEnd);
         }
         if !attempt.ensure.is_empty() {

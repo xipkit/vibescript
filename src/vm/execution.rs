@@ -136,7 +136,7 @@ impl Execution {
             let locals = run.storage.root_locals.take().unwrap_or_else(Buffer::empty);
             Ok((value, globals, declared, locals))
         });
-        let (result, globals, declared, locals) = match captured {
+        let (result, mut globals, mut declared, mut locals) = match captured {
             Ok((value, globals, declared, locals)) => (Ok(value), globals, declared, locals),
             Err(error) => (
                 Err(error),
@@ -148,7 +148,17 @@ impl Execution {
         let code = self.code.clone();
         let entry = self.function;
         let mut bindings = std::mem::take(&mut self.context.options.globals);
-        let outcome = self.finish(result)?;
+        let outcome = self.complete_with(result, |ctx| {
+            for (_, value) in &mut globals.data {
+                value.shrink_grown_strings(ctx);
+            }
+            for (_, value) in &mut declared.data {
+                value.shrink_grown_strings(ctx);
+            }
+            for (_, value) in &mut locals.data {
+                value.shrink_grown_strings(ctx);
+            }
+        })?;
         let mut updates = globals.data.into_iter().peekable();
         for (index, value) in bindings.values_mut().enumerate() {
             if let Some((_, updated)) = updates.next_if(|(position, _)| *position == index) {
@@ -223,17 +233,30 @@ impl Execution {
         result.map(|()| values)
     }
 
+    #[cfg(any(test, feature = "tokio"))]
     pub(super) fn finish(mut self, result: Result<Value>) -> Result<Outcome> {
         self.complete(result)
     }
 
     fn complete(&mut self, result: Result<Value>) -> Result<Outcome> {
+        self.complete_with(result, |_| {})
+    }
+
+    fn complete_with(
+        &mut self,
+        result: Result<Value>,
+        shrink_extra: impl FnOnce(&CallContext),
+    ) -> Result<Outcome> {
         let result = result.map_err(|error| self.diagnose(error));
         self.release_execution();
-        let value = result?;
+        let mut value = result?;
         crate::objects::finish(&mut self.context)?;
         self.context.code_roots = None;
         self.context.host_roots = None;
+        if self.context.has_grown_strings() {
+            value.shrink_grown_strings(&self.context);
+            shrink_extra(&self.context);
+        }
         self.context.checkpoint()?;
         Ok(Outcome {
             value,

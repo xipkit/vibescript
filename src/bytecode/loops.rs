@@ -19,12 +19,16 @@ pub(super) fn discarded(functions: &mut [Function], extended: &mut [Extended]) {
             let unused = expression
                 || matches!(following, Some(Op::Pop))
                 || (function.returns_nil && matches!(following, Some(Op::Finish)));
-            if unused
-                && let Some(Op::Extended(index)) =
+            if unused {
+                if let Some(Op::LoopStart { unused: flag, .. }) = function.code.get_mut(ip) {
+                    *flag = true;
+                }
+                if let Some(Op::Extended(index)) =
                     end.checked_sub(2).and_then(|at| function.code.get(at))
-                && let Some(Extended::Shovel(_, last)) = extended.get_mut(*index)
-            {
-                *last = true;
+                    && let Some(Extended::Shovel(_, last)) = extended.get_mut(*index)
+                {
+                    *last = true;
+                }
             }
         }
     }

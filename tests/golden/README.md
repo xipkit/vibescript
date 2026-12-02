@@ -190,14 +190,37 @@ The [differential tests](../../docs/checker-diff.md), extended to hosts, nested 
   from 160 to 80 bytes and reusing the selector and hop buffers across indexed
   writes. Retaining the shared selector buffer (16 B on single-key writes) and
   hop buffer (256 B on nested writes) until call exit adds +16 B or +256 B to
-  later peaks in 461 cases, while exact selector growth on member targets
+  later peaks in 459 cases, while exact selector growth on member targets
   (-112 B) and sharing hops across nested addresses (-256 B) lower peaks in 44
-  cases. A paired same-checkout sweep of 197,937 cases against `8d5f90ac`
-  isolates 505 peak-byte changes with zero step, retained-byte, observation or
+  cases. A paired same-checkout sweep of 197,937 cases against `22f564d0`
+  isolates 503 peak-byte changes with zero step, retained-byte, observation or
   quota-outcome changes (aside from the four clock-dependent replay cases), and
-  SIMD and portable accounting match on all 148,377 stable cases. Recorded only
-  34 conformance, 178 language, 11 compatibility and 282 replay cases via
+  SIMD and portable accounting match on all 148,384 stable cases. Recorded only
+  32 conformance, 178 language, 11 compatibility and 282 replay cases via
   `--cases`; every unselected counter and all observations are preserved.
+- Copy-on-write in-place string append and interpolation scratch reuse (2026-12-02):
+  uniquely-owned, unshared, budget-owned `Bytes::Owned` operands append in place
+  with amortized doubling (clamped to remaining memory headroom) and shrink back
+  to exact capacity on call completion and before host callbacks; inline
+  concatenations (≤14 bytes) assemble without a temporary heap buffer; top-level
+  interpolations reuse a call-scoped scratch buffer capped at 128 bytes when idle
+  (copying short over-provisioned heap results into exact buffers) and run
+  through `Extended` with direct `text::append` fast paths for scalars; unused
+  loops drop dead string `LoopState.last` aliases and isolated own-local `+`
+  chains fuse inner `AddStore` operations. Across 233,902 paired engine/parser
+  cases against `a50cff9a`, SIMD and portable counters match on all 148,384
+  stable successful cases with zero non-quota observation changes, zero step
+  increases, zero retained-memory increases, and zero newly failing quota cases
+  (seven memory-limited replay calls now succeed). Re-recorded only affected
+  counters via `--cases` (36 conformance, 5,354 language, 3 compatibility, 227
+  replay): 590 step counts drop, 80 retained counts drop, 5,494 peak counts
+  drop, and 86 peak counts rise transiently from amortized 2× slack. All
+  observation files are preserved unchanged. `loop_string_build/metered` drops
+  from 38,087 to 15,647 steps and 12,567 to 12,196 peak bytes (retained 2,964
+  unchanged); `string_concat/metered` from 12,691 to 8,554 steps and 3,718 to
+  3,144 peak bytes; `string_build/metered` from 15,100 to 14,600 steps and
+  19,968 to 19,658 peak bytes; `99_bottles_of_beer.vibe` from 35,889 to 16,489
+  steps and 38,450 to 28,380 peak bytes (retained 11,996 unchanged).
 - Root capability and global bindings now live in a flat `Hash` on `Storage`
   instead of allocating an `objects::Heap` environment instance, `CallContext`
   no longer allocates a separate `capability_names` buffer, and pure,
