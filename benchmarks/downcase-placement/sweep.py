@@ -4,8 +4,9 @@
 Each VARIANT is LABEL=DIR, a relink.py output directory. Layouts run in a
 seeded random order. For each layout and fixture, every round runs the
 variants forward and then backward (ABBA for two), one `compare` process per
-sample, so each variant takes every position equally often. The digest, steps
-and tracked memory of each case must agree across every variant and layout.
+sample, so a steady drift through the round weighs on every variant alike;
+odd rounds start from the other end. The digest, steps and tracked memory of
+each case must agree across every variant and layout.
 Every sample is appended to OUTPUT as a JSON line.
 """
 import argparse
