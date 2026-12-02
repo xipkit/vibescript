@@ -3,7 +3,8 @@
 
 Validation checks every build against the golden corpora and the fixture
 expectations. --baseline adds preserved builds of an earlier revision to
-validation and timing, for before-and-after comparisons.
+validation and timing, for before-and-after comparisons. --cases times only the
+suite's cases whose names match, and the summary records the run as partial.
 Timing summaries flag medians and rounds that may have been disturbed by load.
 """
 import argparse
@@ -11,6 +12,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import statistics
 import subprocess
@@ -28,6 +30,8 @@ CARGO=ROOT/"scripts/cargo"
 VARIANTS=["rust-portable","rust-simd"]
 # The golden corpora each Rust build is validated against.
 GOLDEN_CORPORA="conformance,language,rejections,compatibility"
+# The case generators that --suite chooses between.
+SUITES={"core":benchmark_cases,"site":site_benchmark_cases,"json":json_benchmark_cases,"text":text_benchmark_cases,"parse":parse_benchmark_cases}
 
 
 def run(cmd,**kwargs):
@@ -129,16 +133,40 @@ def timing_reliability(summary):
     return reliability
 
 
-def measure(out,rounds,target_ms,expected,suite):
-    source={"site":site_benchmark_cases,"core":benchmark_cases,"json":json_benchmark_cases,"text":text_benchmark_cases,"parse":parse_benchmark_cases}[suite]()
-    cases=[{k:v for k,v in case.items() if k!="expected"} for case in source]
+def case_pattern(text):
+    """Compiles a --cases pattern, reporting a malformed one as a usage error."""
+    try:
+        return re.compile(text)
+    except re.error as error:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a regular expression: {error}") from None
+
+
+def select(suite,patterns):
+    """Returns the suite's cases whose names match any of the patterns, or all of them when there are none, and a record of the choice.
+
+    A pattern matches anywhere in a name. Each must match at least one case."""
+    cases=SUITES[suite]()
+    unmatched=[pattern.pattern for pattern in patterns if not any(pattern.search(case["name"]) for case in cases)]
+    if unmatched:
+        raise ValueError(f"no {suite} case name matches {', '.join(map(repr,unmatched))}")
+    chosen=[case for case in cases if not patterns or any(pattern.search(case["name"]) for pattern in patterns)]
+    return chosen,{"suite":suite,"patterns":[pattern.pattern for pattern in patterns],"case_count":len(chosen),"suite_case_count":len(cases),"partial":len(chosen)<len(cases)}
+
+
+def coverage(selection):
+    """Describes how much of its suite a selection times."""
+    return f"{selection['case_count']} of {selection['suite_case_count']} {selection['suite']} cases"
+
+
+def measure(out,rounds,target_ms,expected,cases,selection):
+    cases=[{k:v for k,v in case.items() if k!="expected"} for case in cases]
     path=out/"measurement-inputs.json";path.write_text(json.dumps(cases,ensure_ascii=False,sort_keys=True)+"\n")
     pilot={};pilot_digests={}
     for variant in VARIANTS:
         records=invoke(variant,path,20,"timing",out/f"pilot-{variant}.jsonl")
         pilot[variant]={r["name"]:r["ns_per_call"] for r in records}
         pilot_digests[variant]={r["name"]:r["digest"] for r in records}
-    if suite=="site":
+    if selection["suite"]=="site":
         # Site programs are validated elsewhere; here every build must agree with the first.
         expected=pilot_digests[VARIANTS[0]]
         for variant in VARIANTS:
@@ -175,17 +203,18 @@ def measure(out,rounds,target_ms,expected,suite):
                 run([sys.executable,ROOT/"scripts/rss.py",executable(variant,out),rss_input,20,"timing"],cwd=ROOT,stdout=output,stderr=err)
             line=next(line for line in rss_file.read_text().splitlines() if "maximum resident set size" in line.lower())
             rss[variant][case["name"]]=int(line.split()[0])
-    summary={"rounds":rounds,"order":order,"peak_rss_bytes":rss,"cases":{}}
+    summary={"selection":selection,"rounds":rounds,"order":order,"peak_rss_bytes":rss,"cases":{}}
     for case in cases:
         name=case["name"];summary["cases"][name]={}
         for variant in VARIANTS:
             times=samples[variant][name]
             summary["cases"][name][variant]={"median_ns":statistics.median(times),"min_ns":min(times),"max_ns":max(times),"samples_ns":times,"peak_rss_bytes":rss[variant][name],**allocations[variant][name]}
-    summary["timing_reliability"]=timing_reliability(summary)
+    summary["timing_reliability"]={variant:{**report,"partial":selection["partial"]} for variant,report in timing_reliability(summary).items()}
     (out/"summary.json").write_text(json.dumps(summary,indent=2)+"\n")
     print(f"Timing, allocations, and process RSS saved to {out}",flush=True)
+    partial=f" (partial run: {coverage(selection)})" if selection["partial"] else ""
     for variant,report in summary["timing_reliability"].items():
-        print(f"{variant}: disturbed rounds {report['disturbed_rounds']} of {rounds}; medians >1.2x own best: {report['pulled_up_medians']}/{report['case_count']}; {'ok' if report['reliable'] else 'UNRELIABLE'}",flush=True)
+        print(f"{variant}: disturbed rounds {report['disturbed_rounds']} of {rounds}; medians >1.2x own best: {report['pulled_up_medians']}/{report['case_count']}; {'ok' if report['reliable'] else 'UNRELIABLE'}{partial}",flush=True)
         if not report["reliable"]:
             print(f"WARNING: {variant} timing is UNRELIABLE; machine load may have disturbed the run. Rerun on a quiet machine before drawing performance conclusions.",file=sys.stderr,flush=True)
 
@@ -203,9 +232,20 @@ def cpu_name():
 
 
 def main():
-    parser=argparse.ArgumentParser();parser.add_argument("--out",type=Path,default=ROOT/"benchmarks/results"/time.strftime("%Y-%m-%d-%H%M%S"));parser.add_argument("--skip-build",action="store_true");parser.add_argument("--validate-only",action="store_true");parser.add_argument("--rounds",type=int,default=8);parser.add_argument("--target-ms",type=float,default=75);parser.add_argument("--suite",choices=["core","site","json","text","parse"],default="core",help="core micro-benchmarks, site programs, API JSON, glue text, or parser workloads")
+    parser=argparse.ArgumentParser();parser.add_argument("--out",type=Path,default=ROOT/"benchmarks/results"/time.strftime("%Y-%m-%d-%H%M%S"));parser.add_argument("--skip-build",action="store_true");parser.add_argument("--validate-only",action="store_true");parser.add_argument("--rounds",type=int,default=8);parser.add_argument("--target-ms",type=float,default=75);parser.add_argument("--suite",choices=list(SUITES),default="core",help="core micro-benchmarks, site programs, API JSON, glue text, or parser workloads")
+    parser.add_argument("--cases",type=case_pattern,action="append",default=[],metavar="PATTERN",help="time only the suite's cases whose names match this regular expression anywhere; repeat to add cases. Validation still covers every case")
     parser.add_argument("--baseline",type=Path,help="Directory containing prior rust-portable/rust-simd timing and allocation binaries, plus a revision file")
-    args=parser.parse_args();out=args.out.resolve();out.mkdir(parents=True,exist_ok=False)
+    args=parser.parse_args()
+    cases=selection=None
+    if args.validate_only:
+        if args.cases: parser.error("--cases chooses cases to time, and --validate-only times none")
+    else:
+        try:
+            cases,selection=select(args.suite,args.cases)
+        except ValueError as error:
+            parser.error(f"--cases: {error}")
+        if selection["partial"]: print(f"Timing {coverage(selection)} chosen by --cases, a partial run: {', '.join(case['name'] for case in cases)}",flush=True)
+    out=args.out.resolve();out.mkdir(parents=True,exist_ok=False)
     baseline_revision=None
     if args.baseline:
         baseline=args.baseline.resolve()
@@ -230,7 +270,7 @@ def main():
     metadata["allocation_binary_sha256"]={name+"-alloc":hashlib.sha256((BINS/(name+"-alloc")).read_bytes()).hexdigest() for name in VARIANTS}
     (out/"environment.json").write_text(json.dumps(metadata,indent=2)+"\n")
     expected=validate(out)
-    if not args.validate_only: measure(out,args.rounds,args.target_ms,expected,args.suite)
+    if not args.validate_only: measure(out,args.rounds,args.target_ms,expected,cases,selection)
 
 
 if __name__=="__main__": main()

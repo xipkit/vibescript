@@ -1,15 +1,20 @@
-"""Check timing reliability against saved samples and measurement output."""
+"""Check case selection, timing reliability against saved samples, and measurement output."""
 
 import contextlib
 import io
 import json
 from pathlib import Path
 import statistics
+import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import compare
+
+NAMES = [f"{name}/{mode}" for name in ["numeric_loop", "json_transform", "json_transform_cap", "glue_orders"]
+         for mode in ["metered", "unlimited"]]
 
 
 def summary_for(samples, variants=("rust-portable", "rust-simd")):
@@ -81,57 +86,202 @@ class TimingReliabilityTests(unittest.TestCase):
         self.assertFalse(report["reliable"])
 
 
+def suite(names):
+    """Patches the core suite to cases with the given names."""
+    return patch.dict(compare.SUITES, {"core": lambda: [{"name": name, "expected": None} for name in names]})
+
+
+def record(name, timing=100):
+    return {
+        "name": name, "digest": "digest", "ns_per_call": timing,
+        "alloc_bytes": 0, "allocations": 0, "steps": 1,
+        "tracked_peak_bytes": 0, "tracked_retained_bytes": 0,
+    }
+
+
+def rss_run(cmd, **kwargs):
+    kwargs["stderr"].write("1024 maximum resident set size\n")
+
+
+class SelectionTests(unittest.TestCase):
+    def test_without_patterns_the_whole_suite_is_chosen(self):
+        with suite(NAMES):
+            cases, selection = compare.select("core", [])
+        self.assertEqual([case["name"] for case in cases], NAMES)
+        self.assertEqual(selection, {"suite": "core", "patterns": [], "case_count": 8,
+                                     "suite_case_count": 8, "partial": False})
+
+    def test_patterns_match_anywhere_and_each_adds_cases_in_suite_order(self):
+        patterns = [compare.case_pattern("^glue_orders/"), compare.case_pattern("json_transform")]
+        with suite(NAMES):
+            cases, selection = compare.select("core", patterns)
+        self.assertEqual([case["name"] for case in cases], NAMES[2:])
+        self.assertEqual(selection, {"suite": "core", "patterns": ["^glue_orders/", "json_transform"],
+                                     "case_count": 6, "suite_case_count": 8, "partial": True})
+        with suite(NAMES):
+            cases, _ = compare.select("core", [compare.case_pattern("^json_transform/")])
+        self.assertEqual([case["name"] for case in cases], ["json_transform/metered", "json_transform/unlimited"])
+
+    def test_patterns_that_choose_every_case_are_a_whole_run(self):
+        with suite(NAMES):
+            cases, selection = compare.select("core", [compare.case_pattern("metered"), compare.case_pattern("unlimited")])
+        self.assertEqual(len(cases), 8)
+        self.assertFalse(selection["partial"])
+
+    def test_each_pattern_must_match_a_case(self):
+        patterns = [compare.case_pattern(text) for text in ["^glue_orders/", "^json_transfrom/", "nope"]]
+        with suite(NAMES), self.assertRaises(ValueError) as raised:
+            compare.select("core", patterns)
+        self.assertEqual(str(raised.exception), "no core case name matches '^json_transfrom/', 'nope'")
+
+
+class CommandLineTests(unittest.TestCase):
+    def main(self, out, *arguments):
+        """Runs compare.py without building, validating or timing; returns the exit status, output and measure mock."""
+        measure = Mock()
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with tempfile.TemporaryDirectory() as bins:
+            for name in ["rust-portable", "rust-simd", "rust-portable-alloc", "rust-simd-alloc"]:
+                (Path(bins) / name).write_bytes(b"")
+            with suite(NAMES), patch.object(sys, "argv", ["compare.py", "--skip-build", "--out", str(out), *arguments]), \
+                 patch.object(compare, "VARIANTS", ["rust-portable", "rust-simd"]), \
+                 patch.object(compare, "BINS", Path(bins)), \
+                 patch.object(compare, "build", side_effect=AssertionError("built")), \
+                 patch.object(compare, "run", return_value=SimpleNamespace(stdout="")), \
+                 patch.object(compare, "validate", return_value={}), \
+                 patch.object(compare, "measure", measure), \
+                 contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                try:
+                    compare.main()
+                    status = 0
+                except SystemExit as exit:
+                    status = exit.code
+        return status, stdout.getvalue(), stderr.getvalue(), measure
+
+    def test_cases_choose_what_is_timed_and_say_the_run_is_partial(self):
+        with tempfile.TemporaryDirectory() as directory:
+            status, stdout, _, measure = self.main(Path(directory) / "out", "--cases", "^json_transform/", "--cases", "^glue")
+            self.assertEqual(status, 0)
+            out, rounds, target_ms, expected, cases, selection = measure.call_args.args
+            self.assertEqual([case["name"] for case in cases], NAMES[2:4] + NAMES[6:])
+            self.assertEqual(selection, {"suite": "core", "patterns": ["^json_transform/", "^glue"],
+                                         "case_count": 4, "suite_case_count": 8, "partial": True})
+            self.assertEqual(stdout.splitlines()[0], "Timing 4 of 8 core cases chosen by --cases, a partial run: "
+                             "json_transform/metered, json_transform/unlimited, glue_orders/metered, glue_orders/unlimited")
+
+    def test_without_cases_the_whole_suite_is_timed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            status, stdout, _, measure = self.main(Path(directory) / "out")
+            self.assertEqual(status, 0)
+            self.assertEqual([case["name"] for case in measure.call_args.args[4]], NAMES)
+            self.assertFalse(measure.call_args.args[5]["partial"])
+            self.assertEqual(stdout, "")
+
+    def test_bad_cases_stop_before_anything_runs(self):
+        for arguments, message in [
+            (["--cases", "json_transform["], "argument --cases: 'json_transform[' is not a regular expression: "),
+            (["--cases", "^glue", "--cases", "^json_transfrom/"], "--cases: no core case name matches '^json_transfrom/'"),
+            (["--validate-only", "--cases", "^glue"], "--cases chooses cases to time, and --validate-only times none"),
+        ]:
+            with self.subTest(arguments=arguments), tempfile.TemporaryDirectory() as directory:
+                out = Path(directory) / "out"
+                status, _, stderr, measure = self.main(out, *arguments)
+                self.assertEqual(status, 2)
+                # Python versions name the program differently under `python3 -m unittest`.
+                self.assertIn(f": error: {message}", stderr)
+                self.assertFalse(out.exists())
+                measure.assert_not_called()
+
+
 class MeasurementReportTests(unittest.TestCase):
     def test_measure_saves_and_prints_each_binary_and_warns_only_when_unreliable(self):
         for noisy in (False, True):
             with self.subTest(noisy=noisy), tempfile.TemporaryDirectory() as directory:
                 out = Path(directory)
-                cases = [{"name": f"case-{index}"} for index in range(20)]
+                names = [f"case-{index}" for index in range(20)]
 
                 def invoke(variant, fixtures, iterations, mode, path):
                     records = []
-                    for index, case in enumerate(cases):
+                    for index, case in enumerate(json.loads(fixtures.read_text())):
                         timing = 100
                         if noisy and variant == "rust-portable" and path.name.startswith("round-"):
                             round_index = int(path.name.split("-")[1])
                             if round_index == 1 or (index < 2 and round_index in (2, 3, 4)):
                                 timing = 200
-                        records.append({
-                            "name": case["name"], "digest": "digest", "ns_per_call": timing,
-                            "alloc_bytes": 0, "allocations": 0, "steps": 1,
-                            "tracked_peak_bytes": 0, "tracked_retained_bytes": 0,
-                        })
+                        records.append(record(case["name"], timing))
                     return records
 
-                def rss_run(cmd, **kwargs):
-                    kwargs["stderr"].write("1024 maximum resident set size\n")
-
                 stdout, stderr = io.StringIO(), io.StringIO()
+                with suite(names):
+                    cases, selection = compare.select("core", [])
                 with patch.object(compare, "VARIANTS", ["rust-portable", "rust-simd"]), \
-                     patch.object(compare, "benchmark_cases", return_value=cases), \
                      patch.object(compare, "invoke", side_effect=invoke), \
                      patch.object(compare, "run", side_effect=rss_run), \
                      contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-                    compare.measure(out, 8, 1, {case["name"]: "digest" for case in cases}, "core")
+                    compare.measure(out, 8, 1, {name: "digest" for name in names}, cases, selection)
 
                 summary = json.loads((out / "summary.json").read_text())
+                self.assertEqual(summary["selection"], {"suite": "core", "patterns": [], "case_count": 20,
+                                                        "suite_case_count": 20, "partial": False})
                 portable = summary["timing_reliability"]["rust-portable"]
                 self.assertEqual(portable, {
                     "disturbed_rounds": [2] if noisy else [],
                     "pulled_up_medians": 2 if noisy else 0,
-                    "case_count": 20, "reliable": not noisy,
+                    "case_count": 20, "reliable": not noisy, "partial": False,
                 })
                 self.assertEqual(summary["cases"]["case-0"]["rust-portable"]["samples_ns"],
                                  [100, 200, 200, 200, 200, 100, 100, 100] if noisy else [100] * 8)
                 self.assertIn(f"rust-portable: disturbed rounds {portable['disturbed_rounds']} of 8; "
                               f"medians >1.2x own best: {portable['pulled_up_medians']}/20; "
-                              f"{'UNRELIABLE' if noisy else 'ok'}", stdout.getvalue())
-                self.assertIn("rust-simd: disturbed rounds [] of 8; medians >1.2x own best: 0/20; ok", stdout.getvalue())
+                              f"{'UNRELIABLE' if noisy else 'ok'}\n", stdout.getvalue())
+                self.assertIn("rust-simd: disturbed rounds [] of 8; medians >1.2x own best: 0/20; ok\n", stdout.getvalue())
                 if noisy:
                     self.assertIn("WARNING: rust-portable timing is UNRELIABLE", stderr.getvalue())
                     self.assertNotIn("rust-simd", stderr.getvalue())
                 else:
                     self.assertEqual(stderr.getvalue(), "")
+
+    def test_a_partial_run_times_only_its_cases_and_every_report_says_so(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            chosen = ["json_transform/metered", "json_transform/unlimited", "glue_orders/metered", "glue_orders/unlimited"]
+            timed, measured = [], []
+
+            def invoke(variant, fixtures, iterations, mode, path):
+                names = [case["name"] for case in json.loads(fixtures.read_text())]
+                timed.append((path.name, names))
+                return [record(name) for name in names]
+
+            def rss(cmd, **kwargs):
+                measured.append([case["name"] for case in json.loads(Path(cmd[3]).read_text())])
+                rss_run(cmd, **kwargs)
+
+            with suite(NAMES):
+                cases, selection = compare.select("core", [compare.case_pattern("^json_transform/"),
+                                                           compare.case_pattern("^glue_orders/")])
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with patch.object(compare, "VARIANTS", ["rust-portable", "rust-simd"]), \
+                 patch.object(compare, "invoke", side_effect=invoke), \
+                 patch.object(compare, "run", side_effect=rss), \
+                 contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                compare.measure(out, 4, 1, {name: "digest" for name in NAMES}, cases, selection)
+
+            # The pilots, every timed round and the allocation counts run only the chosen cases.
+            self.assertEqual(len(timed), 2 + 4 * 2 + 2)
+            for name, names in timed:
+                self.assertEqual(names, chosen, name)
+            self.assertEqual(measured, [[name] for name in chosen] * 2)
+            summary = json.loads((out / "summary.json").read_text())
+            self.assertEqual(list(summary["cases"]), chosen)
+            self.assertEqual(summary["selection"], {"suite": "core", "patterns": ["^json_transform/", "^glue_orders/"],
+                                                    "case_count": 4, "suite_case_count": 8, "partial": True})
+            for variant in ["rust-portable", "rust-simd"]:
+                self.assertEqual(summary["timing_reliability"][variant], {
+                    "disturbed_rounds": [], "pulled_up_medians": 0, "case_count": 4, "reliable": True, "partial": True,
+                })
+                self.assertIn(f"{variant}: disturbed rounds [] of 4; medians >1.2x own best: 0/4; "
+                              "ok (partial run: 4 of 8 core cases)\n", stdout.getvalue())
+            self.assertEqual(stderr.getvalue(), "")
 
 
 if __name__ == "__main__":
