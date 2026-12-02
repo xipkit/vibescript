@@ -128,6 +128,7 @@ pub(crate) enum Op {
     LoopStart {
         iterable: bool,
         expression: bool,
+        unused: bool,
         next: u32,
         end: u32,
     },
@@ -2362,6 +2363,7 @@ impl<'a, 'x> Compiling<'a, 'x> {
                     let mark = c.emit(Op::LoopStart {
                         iterable: false,
                         expression,
+                        unused: false,
                         next: 0,
                         end: 0,
                     });
@@ -2376,6 +2378,7 @@ impl<'a, 'x> Compiling<'a, 'x> {
                 *c.code.at_mut(mark)? = Op::LoopStart {
                     iterable: false,
                     expression,
+                    unused: false,
                     next: narrow(next)?,
                     end: narrow(end)?,
                 };
@@ -2395,6 +2398,7 @@ impl<'a, 'x> Compiling<'a, 'x> {
                     c.emit(Op::LoopStart {
                         iterable: true,
                         expression,
+                        unused: false,
                         next: 0,
                         end: 0,
                     })
@@ -2415,6 +2419,7 @@ impl<'a, 'x> Compiling<'a, 'x> {
                 *c.code.at_mut(mark)? = Op::LoopStart {
                     iterable: true,
                     expression,
+                    unused: false,
                     next: narrow(next)?,
                     end: narrow(end)?,
                 };

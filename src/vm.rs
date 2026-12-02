@@ -134,7 +134,7 @@ enum Bypass {
 
 /// Upper bound on the idle interpolation scratch buffer retained across
 /// top-level templates within a call.
-const MAX_TEXT_SCRATCH: usize = 256;
+const MAX_TEXT_SCRATCH: usize = 128;
 
 /// Call-scoped interpolation buffers: top-level templates reuse `scratch`
 /// directly, while nested templates spill onto `nested` only when active.
@@ -201,7 +201,18 @@ impl TextStack {
                     Kind::Bytes(inline)
                 }));
             }
-            let text = std::mem::replace(&mut self.scratch, Buffer::empty());
+            let len = self.scratch.data.len();
+            let text = if len <= MAX_TEXT_SCRATCH && self.scratch.data.capacity() > len {
+                let mut exact = Buffer::with_capacity(ctx, len)?;
+                exact.data.extend_from_slice(&self.scratch.data);
+                self.scratch.data.clear();
+                if self.scratch.data.capacity() > MAX_TEXT_SCRATCH {
+                    self.scratch = Buffer::empty();
+                }
+                exact
+            } else {
+                std::mem::replace(&mut self.scratch, Buffer::empty())
+            };
             let value = Value::from_bytes(ctx, text)?;
             if symbol {
                 let Kind::Bytes(bytes) = value.0 else {
@@ -288,6 +299,7 @@ struct LoopState {
     next: usize,
     end: usize,
     expression: bool,
+    unused: bool,
     source: Value,
     position: i128,
     length: i128,
@@ -2867,6 +2879,7 @@ impl Run {
                 Op::LoopStart {
                     iterable,
                     expression,
+                    unused,
                     next,
                     end,
                 } => {
@@ -2897,6 +2910,7 @@ impl Run {
                             next: next as usize,
                             end: end as usize,
                             expression,
+                            unused,
                             source,
                             position: 0,
                             length,
@@ -2926,7 +2940,9 @@ impl Run {
                 Op::LoopBody => {
                     let state = storage.loops.top_mut()?;
                     let value = stack.pop()?;
-                    if !state.expression {
+                    if state.unused && matches!(value.0, Kind::Bytes(_)) {
+                        state.last = Value::nil();
+                    } else {
                         state.last = value;
                     }
                     stack.data.truncate(state.base);
@@ -5313,9 +5329,6 @@ fn enter_block(
 /// Drops an unused loop-tail array alias before the next append to that array.
 fn take_loop_alias(storage: &mut Storage, receiver: &Value) -> Access<bool> {
     let state = storage.loops.top_mut()?;
-    if state.expression {
-        return Ok(true);
-    }
     if let (Kind::Array(last), Kind::Array(receiver)) = (&state.last.0, &receiver.0)
         && Arc::ptr_eq(last, receiver)
     {

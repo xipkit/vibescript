@@ -379,8 +379,9 @@ pub(super) fn run(
                 step(ctx, frame)?;
                 let state = storage.loops.top_mut()?;
                 let value = stack.pop()?;
-                if state.expression {
+                if state.unused && matches!(value.0, Kind::Bytes(_)) {
                     discard(value);
+                    discard(std::mem::replace(&mut state.last, Value::nil()));
                 } else {
                     discard(std::mem::replace(&mut state.last, value));
                 }
