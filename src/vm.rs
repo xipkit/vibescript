@@ -132,6 +132,120 @@ enum Bypass {
     File(usize, usize, usize),
 }
 
+/// Upper bound on the idle interpolation scratch buffer retained across
+/// top-level templates within a call.
+const MAX_TEXT_SCRATCH: usize = 256;
+
+/// Call-scoped interpolation buffers: top-level templates reuse `scratch`
+/// directly, while nested templates spill onto `nested` only when active.
+struct TextStack {
+    scratch: Buffer<u8>,
+    depth: usize,
+    nested: Buffer<Buffer<u8>>,
+}
+
+impl TextStack {
+    fn empty() -> Self {
+        Self {
+            scratch: Buffer::empty(),
+            depth: 0,
+            nested: Buffer::empty(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.depth
+    }
+
+    #[inline]
+    fn start(&mut self, ctx: &mut CallContext) -> Result<()> {
+        if self.depth == 0 {
+            self.scratch.data.clear();
+            self.depth = 1;
+            Ok(())
+        } else {
+            self.nested.push(ctx, Buffer::empty())?;
+            self.depth += 1;
+            Ok(())
+        }
+    }
+
+    #[inline]
+    fn top_mut(&mut self) -> Access<&mut Buffer<u8>> {
+        match self.depth {
+            0 => Err(violation("text stack must not be empty")),
+            1 => Ok(&mut self.scratch),
+            _ => self.nested.top_mut(),
+        }
+    }
+
+    fn finish(&mut self, ctx: &mut CallContext, symbol: bool) -> Result<Value> {
+        if self.depth == 0 {
+            return Err(Error::from(violation("text stack must not be empty")));
+        }
+        self.depth -= 1;
+        if self.depth == 0 {
+            if self.nested.data.capacity() > 0 {
+                self.nested = Buffer::empty();
+            }
+            if let Some(inline) = crate::value::Bytes::inline(&self.scratch.data) {
+                ctx.checkpoint()?;
+                self.scratch.data.clear();
+                if self.scratch.data.capacity() > MAX_TEXT_SCRATCH {
+                    self.scratch = Buffer::empty();
+                }
+                return Ok(Value(if symbol {
+                    Kind::Symbol(inline)
+                } else {
+                    Kind::Bytes(inline)
+                }));
+            }
+            let text = std::mem::replace(&mut self.scratch, Buffer::empty());
+            let value = Value::from_bytes(ctx, text)?;
+            if symbol {
+                let Kind::Bytes(bytes) = value.0 else {
+                    return Err(crate::checked::internal(
+                        "symbol conversion requires bytes",
+                    ));
+                };
+                Ok(Value(Kind::Symbol(bytes)))
+            } else {
+                Ok(value)
+            }
+        } else {
+            let text = self.nested.pop()?;
+            let value = Value::from_bytes(ctx, text)?;
+            if symbol {
+                let Kind::Bytes(bytes) = value.0 else {
+                    return Err(crate::checked::internal(
+                        "symbol conversion requires bytes",
+                    ));
+                };
+                Ok(Value(Kind::Symbol(bytes)))
+            } else {
+                Ok(value)
+            }
+        }
+    }
+
+    fn truncate(&mut self, base: usize) {
+        if base < self.depth {
+            self.nested.data.truncate(base.saturating_sub(1));
+            if base == 0 {
+                self.scratch.data.clear();
+                if self.scratch.data.capacity() > MAX_TEXT_SCRATCH {
+                    self.scratch = Buffer::empty();
+                }
+                if self.nested.data.capacity() > 0 {
+                    self.nested = Buffer::empty();
+                }
+            }
+            self.depth = base;
+        }
+    }
+}
+
 struct Storage {
     pins: Buffer<crate::loading::Pin>,
     modules: Buffer<requires::Module>,
@@ -143,7 +257,7 @@ struct Storage {
     handlers: Buffer<handlers::Handler>,
     namespaces: Buffer<crate::namespace::State>,
     declarations: Buffer<((usize, usize), Value)>,
-    texts: Buffer<Buffer<u8>>,
+    texts: TextStack,
     iterations: Buffer<Iteration>,
     iteration_pool: iteration::Pool,
     globals: Buffer<Option<Value>>,
@@ -320,7 +434,7 @@ impl Run {
             handlers: Buffer::empty(),
             namespaces: Buffer::empty(),
             declarations: Buffer::empty(),
-            texts: Buffer::empty(),
+            texts: TextStack::empty(),
             iterations: Buffer::empty(),
             iteration_pool: iteration::Pool::empty(),
             globals: Buffer::empty(),
@@ -1403,7 +1517,7 @@ impl Run {
                     }
                 }
                 Op::Nil => stack.push(ctx, Value::nil())?,
-                Op::TextStart => storage.texts.push(ctx, Buffer::empty())?,
+                Op::TextStart => storage.texts.start(ctx)?,
                 Op::TextPart => {
                     let value = stack.pop()?;
                     if let Some(call) = operators::string(ctx, &value)? {
@@ -1422,16 +1536,7 @@ impl Run {
                     crate::text::append(ctx, &value, storage.texts.top_mut()?)?;
                 }
                 Op::TextEnd(symbol) => {
-                    let text = storage.texts.pop()?;
-                    let mut value = Value::from_bytes(ctx, text)?;
-                    if symbol {
-                        let Kind::Bytes(bytes) = value.0 else {
-                            return Err(crate::checked::internal(
-                                "symbol conversion requires bytes",
-                            ));
-                        };
-                        value = Value(Kind::Symbol(bytes));
-                    }
+                    let value = storage.texts.finish(ctx, symbol)?;
                     stack.push(ctx, value)?;
                 }
                 Op::Load(n) => {
@@ -2788,7 +2893,7 @@ impl Run {
                             address_base: storage.addresses.data.len(),
                             bypass_base: storage.bypasses.data.len(),
                             argument_base: storage.arguments.data.len(),
-                            text_base: storage.texts.data.len(),
+                            text_base: storage.texts.len(),
                             next: next as usize,
                             end: end as usize,
                             expression,
@@ -2824,7 +2929,7 @@ impl Run {
                     stack.data.truncate(state.base);
                     storage.addresses.data.truncate(state.address_base);
                     storage.bypasses.data.truncate(state.bypass_base);
-                    storage.texts.data.truncate(state.text_base);
+                    storage.texts.truncate(state.text_base);
                     storage.arguments.data.truncate(state.argument_base);
                     frame.ip = state.next;
                 }
@@ -2833,7 +2938,7 @@ impl Run {
                     stack.data.truncate(state.base);
                     storage.addresses.data.truncate(state.address_base);
                     storage.bypasses.data.truncate(state.bypass_base);
-                    storage.texts.data.truncate(state.text_base);
+                    storage.texts.truncate(state.text_base);
                     storage.arguments.data.truncate(state.argument_base);
                     stack.push(ctx, state.result())?;
                 }
@@ -5049,7 +5154,7 @@ impl Frame {
             local_base: narrow(local_base)?,
             address_base: narrow(storage.addresses.data.len())?,
             bypass_base: narrow(storage.bypasses.data.len())?,
-            text_base: narrow(storage.texts.data.len())?,
+            text_base: narrow(storage.texts.len())?,
             loop_base: narrow(storage.loops.data.len())?,
             argument_base: narrow(storage.arguments.data.len())?,
             binding: false,
@@ -5303,7 +5408,7 @@ fn unwind(
     release_iteration_pool(storage, pooled);
     storage.addresses.data.truncate(frame.address_base());
     storage.bypasses.data.truncate(frame.bypass_base());
-    storage.texts.data.truncate(frame.text_base());
+    storage.texts.truncate(frame.text_base());
     frames.data.truncate(target);
     Ok(())
 }

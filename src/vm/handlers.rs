@@ -362,7 +362,7 @@ fn restore(
     stack.data.truncate(state.stack);
     storage.addresses.data.truncate(state.addresses);
     storage.bypasses.data.truncate(state.bypasses);
-    storage.texts.data.truncate(state.texts);
+    storage.texts.truncate(state.texts);
     storage.iterations.data.truncate(state.iterations);
     storage.arguments.data.truncate(state.arguments);
     storage.loops.data.truncate(state.loops);
@@ -389,7 +389,7 @@ pub(super) fn begin(
         stack: stack.data.len(),
         addresses: storage.addresses.data.len(),
         bypasses: storage.bypasses.data.len(),
-        texts: storage.texts.data.len(),
+        texts: storage.texts.len(),
         arguments: storage.arguments.data.len(),
         loops: storage.loops.data.len(),
         iterations: storage.iterations.data.len(),
@@ -899,7 +899,7 @@ pub(super) fn apply_control(
             stack.data.truncate(state.base);
             storage.addresses.data.truncate(state.address_base);
             storage.bypasses.data.truncate(state.bypass_base);
-            storage.texts.data.truncate(state.text_base);
+            storage.texts.truncate(state.text_base);
             storage.arguments.data.truncate(state.argument_base);
             frame.ip = state.end;
         }
@@ -913,7 +913,7 @@ pub(super) fn apply_control(
             stack.data.truncate(state.base);
             storage.addresses.data.truncate(state.address_base);
             storage.bypasses.data.truncate(state.bypass_base);
-            storage.texts.data.truncate(state.text_base);
+            storage.texts.truncate(state.text_base);
             storage.arguments.data.truncate(state.argument_base);
             frame.ip = state.next;
         }

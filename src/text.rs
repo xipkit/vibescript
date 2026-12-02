@@ -27,7 +27,52 @@ pub(crate) fn display(ctx: &mut CallContext, value: &Value) -> Result<Value> {
 }
 
 pub(crate) fn append(ctx: &mut CallContext, value: &Value, out: &mut Buffer<u8>) -> Result<()> {
-    render(ctx, value, out)
+    match &value.0 {
+        Kind::Bytes(bytes) => {
+            ctx.charge(1)?;
+            out.extend(ctx, bytes.data())
+        }
+        Kind::Int(n) => {
+            ctx.charge(1)?;
+            let mut digits = [0u8; 20];
+            out.extend(ctx, format_i64(*n, &mut digits))
+        }
+        Kind::Symbol(bytes) => {
+            ctx.charge(1)?;
+            out.extend(ctx, bytes.data())
+        }
+        Kind::Bool(v) => {
+            ctx.charge(1)?;
+            out.extend(ctx, if *v { b"true" } else { b"false" })
+        }
+        Kind::Nil => {
+            ctx.charge(1)?;
+            ctx.checkpoint()
+        }
+        _ => render(ctx, value, out),
+    }
+}
+
+fn format_i64(n: i64, buf: &mut [u8; 20]) -> &[u8] {
+    let mut value = n.unsigned_abs();
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        if let Some(slot) = buf.get_mut(pos) {
+            *slot = b'0' + (value % 10) as u8;
+        }
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    if n < 0 {
+        pos -= 1;
+        if let Some(slot) = buf.get_mut(pos) {
+            *slot = b'-';
+        }
+    }
+    buf.get(pos..).unwrap_or_default()
 }
 
 fn render(ctx: &mut CallContext, value: &Value, out: &mut Buffer<u8>) -> Result<()> {
@@ -401,5 +446,13 @@ mod tests {
         assert_eq!(error.kind, ErrorKind::Memory);
         assert_eq!(ctx.stats().retained_memory_bytes, 0);
         assert_eq!(ctx.charge(1).unwrap_err(), error);
+    }
+
+    #[test]
+    fn fast_i64_formatting_matches_decimal_display_including_bounds() {
+        for n in [i64::MIN, i64::MIN + 1, -1000, -1, 0, 1, 42, 999_999, i64::MAX] {
+            let mut digits = [0u8; 20];
+            assert_eq!(format_i64(n, &mut digits), n.to_string().as_bytes());
+        }
     }
 }

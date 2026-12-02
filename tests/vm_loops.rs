@@ -244,3 +244,52 @@ fn string_in_place_append_preserves_values_aliases_and_exact_retained_bytes() {
     );
     assert_eq!(clamped.stats.retained_memory_bytes, 48 + header);
 }
+
+#[test]
+fn interpolation_scratch_reuse_handles_nesting_custom_to_s_and_unwind() {
+    let script = Engine::new()
+        .compile(
+            "class Tag\n\
+             @n: int\n\
+             def initialize(n: int)\n\
+               @n = n\n\
+             end\n\
+             def to_s -> string\n\
+               \"tag(#{@n})\"\n\
+             end\n\
+             end\n\
+             def fail_text -> string\n\
+               raise \"boom\"\n\
+               \"never\"\n\
+             end\n\
+             def run -> array<any>\n\
+               out: array<string> = []\n\
+               i = 0\n\
+               while i < 10\n\
+                 out << \"k-#{i}\"\n\
+                 i += 1\n\
+               end\n\
+               nested = \"outer-[#{\"mid-#{42}\"}]-#{Tag.new(7)}-#{true}-#{nil}-#{:sym}\"\n\
+               rescued = begin\n\
+                 \"before-#{fail_text}\"\n\
+               rescue\n\
+                 \"after-#{123}\"\n\
+               end\n\
+               broken = [0, 1, 2].map { |j| \"x-#{j}\" }\n\
+               [out.join(\",\"), nested, rescued, broken.join(\"|\")]\n\
+             end",
+        )
+        .unwrap();
+    let outcome = script.call("run", &[], CallOptions::default()).unwrap();
+    let items = outcome.value.as_array().unwrap();
+    assert_eq!(
+        items[0].as_bytes().unwrap(),
+        b"k-0,k-1,k-2,k-3,k-4,k-5,k-6,k-7,k-8,k-9"
+    );
+    assert_eq!(
+        items[1].as_bytes().unwrap(),
+        b"outer-[mid-42]-tag(7)-true--sym"
+    );
+    assert_eq!(items[2].as_bytes().unwrap(), b"after-123");
+    assert_eq!(items[3].as_bytes().unwrap(), b"x-0|x-1|x-2");
+}

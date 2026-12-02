@@ -33,6 +33,22 @@ pub(super) fn run(
                 step(ctx, frame)?;
                 push(ctx, stack, Value::nil())?;
             }
+            Op::TextStart => {
+                step(ctx, frame)?;
+                storage.texts.start(ctx)?;
+            }
+            Op::TextPart => {
+                if matches!(stack.top()?.0, Kind::Instance(_)) {
+                    return Ok(());
+                }
+                step(ctx, frame)?;
+                text_part(ctx, storage, stack)?;
+            }
+            Op::TextEnd(symbol) => {
+                step(ctx, frame)?;
+                let value = text_end(ctx, storage, symbol)?;
+                push(ctx, stack, value)?;
+            }
             Op::Pop => {
                 step(ctx, frame)?;
                 discard(stack.pop()?);
@@ -367,7 +383,7 @@ pub(super) fn run(
                 if stack.data.len() > state.base
                     || storage.addresses.data.len() > state.address_base
                     || storage.bypasses.data.len() > state.bypass_base
-                    || storage.texts.data.len() > state.text_base
+                    || storage.texts.len() > state.text_base
                     || storage.arguments.data.len() > state.argument_base
                 {
                     clean_loop(storage, stack)?;
@@ -453,7 +469,7 @@ fn finish_pooled(
         || storage.iterations.data.len() > frame.iteration_base()
         || storage.addresses.data.len() > frame.address_base()
         || storage.bypasses.data.len() > frame.bypass_base()
-        || storage.texts.data.len() > frame.text_base()
+        || storage.texts.len() > frame.text_base()
     {
         clean_pooled_frame(frame, storage);
     }
@@ -503,7 +519,22 @@ fn clean_pooled_frame(frame: &Frame, storage: &mut Storage) {
     storage.iterations.data.truncate(frame.iteration_base());
     storage.addresses.data.truncate(frame.address_base());
     storage.bypasses.data.truncate(frame.bypass_base());
-    storage.texts.data.truncate(frame.text_base());
+    storage.texts.truncate(frame.text_base());
+}
+
+#[inline(never)]
+fn text_part(
+    ctx: &mut CallContext,
+    storage: &mut Storage,
+    stack: &mut Buffer<Value>,
+) -> Result<()> {
+    let value = stack.pop()?;
+    crate::text::append(ctx, &value, storage.texts.top_mut()?)
+}
+
+#[inline(never)]
+fn text_end(ctx: &mut CallContext, storage: &mut Storage, symbol: bool) -> Result<Value> {
+    storage.texts.finish(ctx, symbol)
 }
 
 #[inline(never)]
@@ -677,7 +708,7 @@ fn clean_loop(storage: &mut Storage, stack: &mut Buffer<Value>) -> Access<()> {
     stack.data.truncate(state.base);
     storage.addresses.data.truncate(state.address_base);
     storage.bypasses.data.truncate(state.bypass_base);
-    storage.texts.data.truncate(state.text_base);
+    storage.texts.truncate(state.text_base);
     storage.arguments.data.truncate(state.argument_base);
     Ok(())
 }
