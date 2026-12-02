@@ -209,6 +209,17 @@ run on through `perf_event_open`, which needs `kernel.perf_event_paranoid` at
 2 or lower. Take event codes from Intel's tables for that core type; on a
 hybrid part pass the matching `--pmu`.
 
+The `test_*.py` files check the tools with stand-ins for the toolchain,
+`compare`, the forked child and the kernel's sample ring, so they need
+neither a real link nor performance counters. On Linux with lld,
+`test_relink.py` also relinks a small program for real, and
+`test_summarize.py` checks that the evidence below still gives the tables
+above. The `Downcase placement` workflow runs them on Linux:
+
+```sh
+python3 -m unittest discover -s benchmarks/downcase-placement -p 'test_*.py'
+```
+
 ## Evidence
 
 [`evidence.json.gz`](evidence.json.gz) holds every timing sample with its
