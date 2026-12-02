@@ -99,6 +99,9 @@ def record(name, timing=100):
     }
 
 
+REVISION = "0123456789abcdef0123456789abcdef01234567"
+
+
 def rss_run(cmd, **kwargs):
     kwargs["stderr"].write("1024 maximum resident set size\n")
 
@@ -136,9 +139,12 @@ class SelectionTests(unittest.TestCase):
 
 
 class CommandLineTests(unittest.TestCase):
-    def main(self, out, *arguments):
-        """Runs compare.py without building, validating or timing; returns the exit status, output and measure mock."""
+    def main(self, out, *arguments, validate=None):
+        """Runs compare.py without building, validating or timing; returns the exit status, output and measure mock.
+
+        `validate` replaces validation, which otherwise does nothing."""
         measure = Mock()
+        validate = validate or Mock(return_value={})
         stdout, stderr = io.StringIO(), io.StringIO()
         with tempfile.TemporaryDirectory() as bins:
             for name in ["rust-portable", "rust-simd", "rust-portable-alloc", "rust-simd-alloc"]:
@@ -148,7 +154,7 @@ class CommandLineTests(unittest.TestCase):
                  patch.object(compare, "BINS", Path(bins)), \
                  patch.object(compare, "build", side_effect=AssertionError("built")), \
                  patch.object(compare, "run", return_value=SimpleNamespace(stdout="")), \
-                 patch.object(compare, "validate", return_value={}), \
+                 patch.object(compare, "validate", validate), \
                  patch.object(compare, "measure", measure), \
                  contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
                 try:
@@ -176,6 +182,35 @@ class CommandLineTests(unittest.TestCase):
             self.assertEqual([case["name"] for case in measure.call_args.args[4]], NAMES)
             self.assertFalse(measure.call_args.args[5]["partial"])
             self.assertEqual(stdout, "")
+
+    def test_a_baseline_joins_validation_under_its_flavors_names_even_when_nothing_is_timed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            baseline = Path(directory) / "baseline"
+            baseline.mkdir()
+            (baseline / "revision").write_text(REVISION + "\n")
+            for name in ["rust-portable", "rust-simd", "rust-portable-alloc", "rust-simd-alloc"]:
+                (baseline / name).write_bytes(f"baseline {name}".encode())
+            for arguments in [["--validate-only"], ["--rounds", "4"]]:
+                with self.subTest(arguments=arguments):
+                    seen = {}
+
+                    def validate(out, revision):
+                        seen.update(revision=revision, variants=list(compare.VARIANTS),
+                                    bins={path.name: path.read_bytes() for path in compare.BINS.iterdir()})
+                        return {}
+
+                    status, _, _, measure = self.main(Path(directory) / arguments[0].strip("-"),
+                                                      "--baseline", str(baseline), *arguments, validate=validate)
+                    self.assertEqual(status, 0)
+                    self.assertEqual(seen["revision"], REVISION)
+                    self.assertEqual(seen["variants"], ["rust-portable", "rust-simd", "rust-before-portable", "rust-before-simd"])
+                    for flavor in ["portable", "simd"]:
+                        for suffix in ["", "-alloc"]:
+                            self.assertEqual(seen["bins"][f"rust-before-{flavor}{suffix}"], f"baseline rust-{flavor}{suffix}".encode())
+                    self.assertEqual(measure.called, arguments != ["--validate-only"])
+            validate = Mock(return_value={})
+            self.assertEqual(self.main(Path(directory) / "alone", "--validate-only", validate=validate)[0], 0)
+            validate.assert_called_once_with((Path(directory) / "alone").resolve(), None)
 
     def test_bad_cases_stop_before_anything_runs(self):
         for arguments, message in [
@@ -221,13 +256,82 @@ class ValidationTests(unittest.TestCase):
                     "rust-simd": {"a": (1, 2, 3), "b": (4, 5, 6)}}
         with tempfile.TemporaryDirectory() as directory:
             stdout = self.validate(Path(directory), accounts)
+            self.assertFalse((Path(directory) / "accounting-changes.jsonl").exists())
         self.assertIn("rust-simd: 2 shared cases match expected results\n", stdout)
+        self.assertNotIn("Accounting", stdout)
         for field in range(3):
             changed = list(accounts["rust-portable"]["b"])
             changed[field] += 1
             with self.subTest(field=compare.ACCOUNTING[field]), tempfile.TemporaryDirectory() as directory, \
                  self.assertRaisesRegex(AssertionError, "Rust accounting differs between portable and SIMD"):
                 self.validate(Path(directory), {**accounts, "rust-simd": {**accounts["rust-simd"], "b": tuple(changed)}})
+
+
+    def test_a_baseline_reports_each_flavors_accounting_changes_by_fixture(self):
+        current = {"a": (10, 100, 0), "b": (20, 200, 8), "c": (30, 300, 0), "d": (5, 50, 0), "e": (1, 1, 1)}
+        accounts = {
+            "rust-portable": current, "rust-simd": dict(current),
+            "rust-before-portable": {**current, "b": (21, 200, 16), "c": (30, 290, 0), "d": (5, 45, 0)},
+            "rust-before-simd": {**current, "b": (21, 200, 16), "d": (5, 40, 0)},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            stdout = self.validate(Path(directory), accounts, REVISION)
+            saved = [json.loads(line) for line in (Path(directory) / "accounting-changes.jsonl").read_text().splitlines()]
+        self.assertEqual(stdout.splitlines(), [
+            f"{variant}: 5 shared cases match expected results" for variant in accounts
+        ] + [
+            f"Accounting against baseline {REVISION}, every change saved to accounting-changes.jsonl:",
+            "rust-portable: 3 of 5 validation records differ from rust-before-portable; steps 0 higher, 1 lower; "
+            "tracked_peak_bytes 2 higher, 0 lower; tracked_retained_bytes 0 higher, 1 lower",
+            "rust-simd: 2 of 5 validation records differ from rust-before-simd; steps 0 higher, 1 lower; "
+            "tracked_peak_bytes 1 higher, 0 lower; tracked_retained_bytes 0 higher, 1 lower",
+            "  b (portable, simd): steps 21 -> 20, tracked_retained_bytes 16 -> 8",
+            "  c (portable): tracked_peak_bytes 290 -> 300",
+            "  d (portable): tracked_peak_bytes 45 -> 50; (simd): tracked_peak_bytes 40 -> 50",
+            "golden-portable:",
+            "golden-simd:",
+        ])
+
+        def change(name, flavor, before, after):
+            return {"name": name, "flavor": flavor,
+                    "before": dict(zip(compare.ACCOUNTING, before)), "after": dict(zip(compare.ACCOUNTING, after))}
+
+        self.assertEqual(saved, [
+            change("b", "portable", (21, 200, 16), (20, 200, 8)),
+            change("b", "simd", (21, 200, 16), (20, 200, 8)),
+            change("c", "portable", (30, 290, 0), (30, 300, 0)),
+            change("d", "portable", (5, 45, 0), (5, 50, 0)),
+            change("d", "simd", (5, 40, 0), (5, 50, 0)),
+        ])
+
+    def test_an_unchanged_baseline_saves_an_empty_report(self):
+        current = {"a": (10, 100, 0), "b": (20, 200, 8)}
+        accounts = {variant: dict(current) for variant in
+                    ["rust-portable", "rust-simd", "rust-before-portable", "rust-before-simd"]}
+        with tempfile.TemporaryDirectory() as directory:
+            stdout = self.validate(Path(directory), accounts, REVISION)
+            self.assertEqual((Path(directory) / "accounting-changes.jsonl").read_text(), "")
+        self.assertIn(f"Accounting against baseline {REVISION}, every change saved to accounting-changes.jsonl:\n"
+                      "rust-portable: 0 of 2 validation records differ from rust-before-portable\n"
+                      "rust-simd: 0 of 2 validation records differ from rust-before-simd\n"
+                      "golden-portable:\n", stdout)
+
+    def test_a_report_shows_the_first_fixtures_and_counts_the_rest(self):
+        names = [f"case-{index:02}" for index in range(compare.SHOWN_CHANGES + 2)]
+        current = {name: (2, 0, 0) for name in names}
+        before = {name: (1, 0, 0) for name in names}
+        accounts = {"rust-portable": current, "rust-simd": dict(current),
+                    "rust-before-portable": before, "rust-before-simd": dict(before)}
+        with tempfile.TemporaryDirectory() as directory:
+            stdout = self.validate(Path(directory), accounts, REVISION)
+            saved = (Path(directory) / "accounting-changes.jsonl").read_text().splitlines()
+        self.assertEqual(len(saved), 2 * len(names))
+        listed = [line for line in stdout.splitlines() if line.startswith("  ")]
+        self.assertEqual(listed, [f"  {name} (portable, simd): steps 1 -> 2" for name in names[:compare.SHOWN_CHANGES]]
+                         + ["  and 2 more fixtures"])
+        self.assertIn(f"rust-simd: {len(names)} of {len(names)} validation records differ from rust-before-simd; "
+                      f"steps {len(names)} higher, 0 lower; tracked_peak_bytes 0 higher, 0 lower; "
+                      "tracked_retained_bytes 0 higher, 0 lower\n", stdout)
 
 
 class MeasurementReportTests(unittest.TestCase):
