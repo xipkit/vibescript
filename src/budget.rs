@@ -784,6 +784,50 @@ impl<T> Buffer<T> {
         Ok(())
     }
 
+    /// Pushes `value` using cleanup-budgeted storage, returning `false` without
+    /// latching exhaustion if the memory limit or allocator cannot accommodate
+    /// the growth.
+    pub fn try_push_cleanup(&mut self, ctx: &CallContext, value: T) -> bool {
+        if self.data.len() == self.data.capacity() {
+            let capacity = if self.data.capacity() == 0 && size_of::<T>() > LARGE {
+                4
+            } else {
+                let Some(next) = self.data.capacity().max(4).checked_mul(2) else {
+                    return false;
+                };
+                next
+            };
+            let Some(bytes) = capacity.checked_mul(size_of::<T>()) else {
+                return false;
+            };
+            let Some(mut charge) = ctx.reserve_cleanup(bytes) else {
+                return false;
+            };
+            if self
+                .data
+                .try_reserve_exact(capacity - self.data.len())
+                .is_err()
+            {
+                return false;
+            }
+            if self.data.capacity() != capacity {
+                drop(charge);
+                let Some(actual_bytes) = self.data.capacity().checked_mul(size_of::<T>()) else {
+                    *self = Self::empty();
+                    return false;
+                };
+                let Some(actual) = ctx.reserve_cleanup(actual_bytes) else {
+                    *self = Self::empty();
+                    return false;
+                };
+                charge = actual;
+            }
+            self.charge = Some(charge);
+        }
+        self.data.push(value);
+        true
+    }
+
     pub fn shrink(&mut self, ctx: &mut CallContext) -> Result<()> {
         if self.data.len() == self.data.capacity() {
             return Ok(());

@@ -469,51 +469,91 @@ impl Value {
         if !ctx.has_grown_strings() {
             return;
         }
-        match &mut self.0 {
-            Kind::Bytes(bytes) | Kind::Symbol(bytes) => {
-                bytes.shrink_to_exact(ctx);
-                return;
-            }
-            Kind::Array(_) | Kind::Hash(_) => {}
-            _ => return,
+        enum Frame<'a> {
+            Array(std::slice::IterMut<'a, Value>),
+            Hash {
+                iter: std::slice::IterMut<'a, (Value, Value)>,
+                value: Option<&'a mut Value>,
+            },
         }
-        let mut pending = vec![self];
-        while let Some(value) = pending.pop() {
+        impl<'a> Frame<'a> {
+            fn next(&mut self) -> Option<&'a mut Value> {
+                match self {
+                    Self::Array(iter) => iter.next(),
+                    Self::Hash { iter, value } => {
+                        if let Some(val) = value.take() {
+                            Some(val)
+                        } else if let Some((key, val)) = iter.next() {
+                            *value = Some(val);
+                            Some(key)
+                        } else {
+                            None
+                        }
+                    }
+                }
+            }
+        }
+        fn enter<'a>(value: &'a mut Value, ctx: &CallContext) -> Option<Frame<'a>> {
             match &mut value.0 {
                 Kind::Bytes(bytes) | Kind::Symbol(bytes) => {
                     bytes.shrink_to_exact(ctx);
+                    None
                 }
                 Kind::Array(array) => {
-                    if let Some(heap) = Arc::get_mut(array) {
-                        for item in &mut heap.buffer.data {
-                            if matches!(
-                                item.0,
-                                Kind::Bytes(_) | Kind::Symbol(_) | Kind::Array(_) | Kind::Hash(_)
-                            ) {
-                                pending.push(item);
-                            }
-                        }
+                    Arc::get_mut(array).map(|heap| Frame::Array(heap.buffer.data.iter_mut()))
+                }
+                Kind::Hash(hash) => Arc::get_mut(hash).map(|table| Frame::Hash {
+                    iter: table.buffer.data.iter_mut(),
+                    value: None,
+                }),
+                _ => None,
+            }
+        }
+
+        let Some(root) = enter(self, ctx) else {
+            return;
+        };
+        const INLINE: usize = 16;
+        let mut inline: [Option<Frame<'_>>; INLINE] = [const { None }; INLINE];
+        if let Some(slot) = inline.first_mut() {
+            *slot = Some(root);
+        }
+        let mut inline_len = 1usize;
+        let mut overflow: Buffer<Frame<'_>> = Buffer::empty();
+
+        loop {
+            let next_value = if let Some(frame) = overflow.data.last_mut() {
+                frame.next()
+            } else if inline_len > 0 {
+                let Some(Some(frame)) = inline.get_mut(inline_len - 1) else {
+                    break;
+                };
+                frame.next()
+            } else {
+                break;
+            };
+
+            let Some(child) = next_value else {
+                if !overflow.data.is_empty() {
+                    overflow.data.pop();
+                } else {
+                    inline_len -= 1;
+                    if let Some(slot) = inline.get_mut(inline_len) {
+                        *slot = None;
                     }
                 }
-                Kind::Hash(hash) => {
-                    if let Some(table) = Arc::get_mut(hash) {
-                        for (key, val) in &mut table.buffer.data {
-                            if matches!(
-                                key.0,
-                                Kind::Bytes(_) | Kind::Symbol(_) | Kind::Array(_) | Kind::Hash(_)
-                            ) {
-                                pending.push(key);
-                            }
-                            if matches!(
-                                val.0,
-                                Kind::Bytes(_) | Kind::Symbol(_) | Kind::Array(_) | Kind::Hash(_)
-                            ) {
-                                pending.push(val);
-                            }
-                        }
+                continue;
+            };
+
+            if let Some(child_frame) = enter(child, ctx) {
+                if overflow.data.is_empty() && inline_len < INLINE {
+                    if let Some(slot) = inline.get_mut(inline_len) {
+                        *slot = Some(child_frame);
+                        inline_len += 1;
                     }
+                } else if !overflow.try_push_cleanup(ctx, child_frame) {
+                    return;
                 }
-                _ => {}
             }
         }
     }

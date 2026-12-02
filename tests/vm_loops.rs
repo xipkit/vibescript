@@ -356,3 +356,203 @@ fn chained_string_add_store_preserves_self_reads_calls_and_handlers() {
     assert_eq!(items[2].as_bytes().unwrap(), b"0123456789abcdef");
     assert_eq!(items[3].as_bytes().unwrap(), b"0123456789abcdef");
 }
+
+#[test]
+fn shrink_grown_strings_uses_bounded_accounted_traversal() {
+    // Deeply nested container (> inline frame depth 16) with a grown string leaf
+    // shrinks back to exact retained bytes when headroom allows, and succeeds
+    // cleanly when memory is too tight for the overflow traversal buffer.
+    let deep_grown = Engine::new()
+        .compile(
+            "def run -> any\n\
+               s = \"0123456789abcdef\"\n\
+               i = 0\n\
+               while i < 21\n\
+                 s += \"abc\"\n\
+                 i += 1\n\
+               end\n\
+               v: any = s\n\
+               j = 0\n\
+               while j < 200\n\
+                 v = [v]\n\
+                 j += 1\n\
+               end\n\
+               v\n\
+             end",
+        )
+        .unwrap();
+    let deep_exact = Engine::new()
+        .compile(
+            "def run -> any\n\
+               v: any = \"0123456789abcdef\" + \"abc\" * 21\n\
+               j = 0\n\
+               while j < 200\n\
+                 v = [v]\n\
+                 j += 1\n\
+               end\n\
+               v\n\
+             end",
+        )
+        .unwrap();
+    let grown_out = deep_grown.call("run", &[], CallOptions::default()).unwrap();
+    let exact_out = deep_exact.call("run", &[], CallOptions::default()).unwrap();
+    assert_eq!(
+        grown_out.stats.retained_memory_bytes,
+        exact_out.stats.retained_memory_bytes
+    );
+    assert!(
+        grown_out.stats.peak_memory_bytes > exact_out.stats.peak_memory_bytes,
+        "overflow traversal storage should contribute to peak memory"
+    );
+
+    // Tight limit: leave enough headroom to build the nested container, but not
+    // enough for the overflow traversal stack; completion must still succeed.
+    let tight_limit = grown_out.stats.peak_memory_bytes - 64;
+    let tight_out = deep_grown
+        .call(
+            "run",
+            &[],
+            CallOptions {
+                limits: Limits {
+                    memory_bytes: Some(tight_limit),
+                    ..Limits::default()
+                },
+                ..CallOptions::default()
+            },
+        )
+        .unwrap();
+    assert!(tight_out.stats.peak_memory_bytes <= tight_limit);
+    assert!(
+        tight_out.stats.retained_memory_bytes > exact_out.stats.retained_memory_bytes,
+        "optional deep shrink should be skipped when overflow storage does not fit"
+    );
+
+    // Wide flat array of strings plus a hash with grown key and value: traversal
+    // stays inline (zero heap overflow) and shrinks every grown string.
+    let wide_and_hash = Engine::new()
+        .compile(
+            "def build(seed: string) -> string\n\
+               s = seed\n\
+               i = 0\n\
+               while i < 12\n\
+                 s += \"xy\"\n\
+                 i += 1\n\
+               end\n\
+               s\n\
+             end\n\
+             def run -> array<any>\n\
+               items: array<any> = []\n\
+               i = 0\n\
+               while i < 200\n\
+                 items << \"item-\" + i.to_s\n\
+                 i += 1\n\
+               end\n\
+               k = build(\"key-0123456789ab-\")\n\
+               v = build(\"val-0123456789ab-\")\n\
+               h: hash<string, string> = {}\n\
+               h[k] = v\n\
+               items << h\n\
+               items\n\
+             end",
+        )
+        .unwrap();
+    let wide_exact = Engine::new()
+        .compile(
+            "def run -> array<any>\n\
+               items: array<any> = []\n\
+               i = 0\n\
+               while i < 200\n\
+                 items << \"item-\" + i.to_s\n\
+                 i += 1\n\
+               end\n\
+               h: hash<string, string> = {}\n\
+               h[\"key-0123456789ab-\" + \"xy\" * 12] = \"val-0123456789ab-\" + \"xy\" * 12\n\
+               items << h\n\
+               items\n\
+             end",
+        )
+        .unwrap();
+    let wide_grown_out = wide_and_hash
+        .call("run", &[], CallOptions::default())
+        .unwrap();
+    let wide_exact_out = wide_exact.call("run", &[], CallOptions::default()).unwrap();
+    assert_eq!(
+        wide_grown_out.stats.retained_memory_bytes,
+        wide_exact_out.stats.retained_memory_bytes
+    );
+}
+
+#[test]
+fn unused_loop_discards_previous_result_when_switching_to_string() {
+    // When an unused loop yields a large array on iteration 0 and switches to
+    // yielding a string on iteration 1, the previous loop result must be
+    // released immediately rather than staying pinned in `state.last`.
+    let single = Engine::new()
+        .compile(
+            "def make_big -> array<int>\n\
+               a: array<int> = []\n\
+               i = 0\n\
+               while i < 400\n\
+                 a << i\n\
+                 i += 1\n\
+               end\n\
+               a\n\
+             end\n\
+             def run -> int\n\
+               big = make_big\n\
+               big.length\n\
+             end",
+        )
+        .unwrap();
+    let one_array_peak = single
+        .call("run", &[], CallOptions::default())
+        .unwrap()
+        .stats
+        .peak_memory_bytes;
+
+    let loop_switch = Engine::new()
+        .compile(
+            "def make_big -> array<int>\n\
+               a: array<int> = []\n\
+               i = 0\n\
+               while i < 400\n\
+                 a << i\n\
+                 i += 1\n\
+               end\n\
+               a\n\
+             end\n\
+             def run -> int\n\
+               s = \"0123456789abcdef\"\n\
+               for step in 0..2\n\
+                 if step == 0\n\
+                   make_big\n\
+                 elsif step == 1\n\
+                   s += \"-next\"\n\
+                 else\n\
+                   # If iteration 0's array were still retained in state.last,\n\
+                   # this allocation would require holding two 400-int arrays.\n\
+                   make_big\n\
+                 end\n\
+               end\n\
+               s.length\n\
+             end",
+        )
+        .unwrap();
+    // Allow modest loop/string overhead, but strictly less than two live arrays.
+    let limit = one_array_peak + one_array_peak / 2;
+    let outcome = loop_switch
+        .call(
+            "run",
+            &[],
+            CallOptions {
+                limits: Limits {
+                    memory_bytes: Some(limit),
+                    ..Limits::default()
+                },
+                ..CallOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(outcome.value.as_int(), Some(21));
+    assert!(outcome.stats.peak_memory_bytes <= limit);
+}

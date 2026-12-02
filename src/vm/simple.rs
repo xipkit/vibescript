@@ -363,12 +363,14 @@ pub(super) fn run(
                 step(ctx, frame)?;
                 let state = storage.loops.top_mut()?;
                 let value = stack.pop()?;
-                let dropped = if state.unused && matches!(value.0, Kind::Bytes(_)) {
-                    value
+                if state.unused && matches!(value.0, Kind::Bytes(_)) {
+                    discard(value);
+                    if !matches!(state.last.0, Kind::Nil) {
+                        discard(std::mem::take(&mut state.last));
+                    }
                 } else {
-                    std::mem::replace(&mut state.last, value)
-                };
-                discard(dropped);
+                    discard(std::mem::replace(&mut state.last, value));
+                }
                 frame.ip = state.next;
                 if stack.data.len() > state.base
                     || storage.addresses.data.len() > state.address_base
