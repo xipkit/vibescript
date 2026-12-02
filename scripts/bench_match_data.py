@@ -58,7 +58,7 @@ def workloads():
 
 def run(binary, fixture, iterations, mode):
     result = subprocess.run([str(binary), str(fixture), str(iterations), mode],
-                            check=True, capture_output=True, text=True)
+                            check=True, stdout=subprocess.PIPE, text=True)
     return json.loads(result.stdout)
 
 

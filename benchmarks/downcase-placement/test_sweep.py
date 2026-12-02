@@ -1,8 +1,11 @@
-"""Tests for sweep.py's layout and variant order and its accounting check, with a fake compare."""
-import contextlib
-import io
+"""Tests for sweep.py's layout and variant order and its accounting check, with a fake compare,
+and that a failing compare's message reaches stderr."""
 import json
+import os
 import pathlib
+import platform
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -30,7 +33,10 @@ class Compare:
         self.log = None
         self.logged = []
 
-    def __call__(self, command, check, capture_output, text):
+    def __call__(self, command, check, stdout, text):
+        # sweep.py reads compare's stdout and leaves its stderr alone.
+        if stdout != subprocess.PIPE:
+            raise AssertionError("sweep.py must read compare's stdout")
         self.commands.append(command)
         if self.log:
             self.logged.append(len(self.log.read_text().splitlines()))
@@ -42,7 +48,7 @@ class Compare:
             record.update(self.changes.get((variant, None, case['name']), {}))
             record.update(self.changes.get((variant, layout, case['name']), {}))
             records.append(record)
-        return subprocess.CompletedProcess(command, 0, ''.join(json.dumps(record) + '\n' for record in records), '')
+        return subprocess.CompletedProcess(command, 0, ''.join(json.dumps(record) + '\n' for record in records))
 
 
 class LayoutTests(unittest.TestCase):
@@ -187,6 +193,25 @@ class SweepTests(unittest.TestCase):
         self.assertEqual(run.returncode, 2)
         self.assertIn(': error: variant labels must be unique', run.stderr)
         self.assertFalse((self.root / 'out.jsonl').exists())
+
+    @unittest.skipUnless(platform.system() == 'Linux' and shutil.which('taskset'), 'needs Linux and taskset')
+    def test_a_failing_compare_shows_its_message(self):
+        compare = self.base / 'pad-00000' / 'compare'
+        compare.parent.mkdir(parents=True)
+        compare.write_text('#!/bin/sh\necho \'Error: "missing source"\' >&2\nexit 1\n')
+        compare.chmod(0o755)
+        run = subprocess.run([sys.executable, str(SWEEP), 'out.jsonl', f'base={self.base}', f'cand={self.cand}',
+                              '--kind', 'pad', '--layouts', '0', '--fixture', str(self.metered),
+                              '--cpu', str(min(os.sched_getaffinity(0)))],
+                             cwd=self.root, capture_output=True, text=True, check=False)
+        self.assertEqual(run.returncode, 1)
+        # compare's message comes first, then the traceback naming the command.
+        self.assertTrue(run.stderr.startswith('Error: "missing source"\nTraceback '), run.stderr)
+        # Python 3.15 stopped quoting the command in CalledProcessError's message.
+        self.assertRegex(run.stderr, rf"CalledProcessError: Command '?\['taskset', '-c', '\d+', "
+                                     rf"{re.escape(repr(str(compare)))}, {re.escape(repr(str(self.metered)))}, "
+                                     rf"'40000', 'timing'\]'? returned non-zero exit status 1\.\n\Z")
+        self.assertEqual((self.root / 'out.jsonl').read_text(), '')
 
 
 if __name__ == '__main__':

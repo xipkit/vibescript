@@ -19,7 +19,7 @@ def measure(args):
     expected = {case['name']: case['expected'] for case in json.loads(args.fixtures.read_text())}
 
     def invoke(path, mode):
-        run = subprocess.run([path, str(args.fixtures), '0', mode], capture_output=True, text=True, check=True)
+        run = subprocess.run([path, str(args.fixtures), '0', mode], stdout=subprocess.PIPE, text=True, check=True)
         rows = [json.loads(line) for line in run.stdout.splitlines()]
         assert len(rows) == len(expected) and {row['name'] for row in rows} == set(expected)
         for row in rows:

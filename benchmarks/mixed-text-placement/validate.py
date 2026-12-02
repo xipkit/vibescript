@@ -17,7 +17,7 @@ def validate(fixtures, groups, output):
         result[target] = {}
         for label, command in variants.items():
             process = subprocess.run([*command, str(fixtures), '0', 'validate'],
-                                     check=True, capture_output=True, text=True)
+                                     check=True, stdout=subprocess.PIPE, text=True)
             rows = [json.loads(line) for line in process.stdout.splitlines()]
             if len(rows) != len(expected_names) or {r['name'] for r in rows} != expected_names:
                 raise ValueError('missing or duplicate case')

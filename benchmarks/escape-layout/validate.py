@@ -23,7 +23,7 @@ def validate(fixtures, groups, output):
                 raise ValueError(f'binary changed: {path}')
             if path not in seen:
                 process = subprocess.run([path, str(fixtures), '0', 'validate'],
-                                         check=True, capture_output=True, text=True)
+                                         check=True, stdout=subprocess.PIPE, text=True)
                 rows = [json.loads(line) for line in process.stdout.splitlines()]
                 if len(rows) != len(expected_names) or {r['name'] for r in rows} != expected_names:
                     raise ValueError('missing or duplicate case')

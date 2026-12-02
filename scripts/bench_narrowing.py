@@ -38,7 +38,7 @@ def main():
         runner.unlink(missing_ok=True)
         runner.symlink_to(binaries[name])
         result = subprocess.run([runner, inputs, str(count), mode], check=True,
-                                text=True, capture_output=True)
+                                text=True, stdout=subprocess.PIPE)
         return {record["name"]: record for record in map(json.loads, result.stdout.splitlines())}
 
     validation = {name: run(name, 1, "validate") for name in binaries}
