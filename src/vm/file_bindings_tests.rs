@@ -608,3 +608,35 @@ def read_bridge -> int;Bridge.read;end
         Some(1)
     );
 }
+
+#[test]
+fn a_loaded_file_stays_rooted_until_its_last_frame_unwinds() {
+    let engine = Engine::new();
+    let script = engine.compile("0").unwrap();
+    let mut execution =
+        Execution::new(&script, "__main__", &[], &[], CallOptions::default()).unwrap();
+    let run = execution.run.as_mut().unwrap();
+    let ctx = &mut execution.context;
+    let code = crate::code::Code::compile_file("0", &engine.hosts).unwrap();
+    let environment = crate::objects::environment(ctx).unwrap();
+    let (program, _) = programs::load(ctx, &mut run.storage, &code, Some(&environment)).unwrap();
+    let index = program.index;
+    drop(environment);
+    for _ in 0..2 {
+        let frame = new_frame(ctx, &program, &mut run.storage, Some(0), 0).unwrap();
+        push_frame(ctx, &mut run.frames, &mut run.storage, frame).unwrap();
+    }
+    drop(program);
+
+    for remaining in [2, 1, 0] {
+        if remaining < run.frames.data.len() {
+            unwind(&mut run.frames, &mut run.storage, &mut run.stack, remaining).unwrap();
+        }
+        programs::release(ctx, &mut run.storage).unwrap();
+        let program = &run.storage.programs.at(index).unwrap().program;
+        assert_eq!(
+            program.environment.as_ref().unwrap().rooted(),
+            remaining > 0
+        );
+    }
+}

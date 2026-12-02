@@ -334,16 +334,18 @@ fn frame_indices_reject_truncation() {
     let execution = Execution::new(&script, "__main__", &[], &[], CallOptions::default()).unwrap();
     let run = execution.run.as_ref().unwrap();
     let limit = u32::MAX as usize;
-    let frame = Frame::new(run.root.index, &run.storage, Some(limit), limit, limit).unwrap();
+    let frame = Frame::new(limit, &run.storage, Some(limit), limit, limit).unwrap();
+    assert_eq!(frame.program as usize, limit);
     assert_eq!(frame.function(), Some(limit));
     assert_eq!(frame.base(), limit);
     assert_eq!(frame.local_base(), limit);
-    for (function, base, local_base) in [
-        (Some(limit + 1), 0, 0),
-        (None, limit + 1, 0),
-        (None, 0, limit + 1),
+    for (program, function, base, local_base) in [
+        (limit + 1, None, 0, 0),
+        (0, Some(limit + 1), 0, 0),
+        (0, None, limit + 1, 0),
+        (0, None, 0, limit + 1),
     ] {
-        let error = Frame::new(run.root.index, &run.storage, function, base, local_base)
+        let error = Frame::new(program, &run.storage, function, base, local_base)
             .err()
             .map(Error::from)
             .unwrap();
