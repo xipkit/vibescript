@@ -1,0 +1,47 @@
+name: Downcase placement
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/downcase-placement.yml'
+      - 'benchmarks/downcase-placement/**'
+      - 'benchmarks/mixed-text-placement/capture_link.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  PYTHONUNBUFFERED: '1'
+  TZ: America/Detroit
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  tools:
+    name: ELF placement tools (Linux x86_64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      # The real-link tests skip when a tool is missing, so fail here instead.
+      - name: Print tool versions
+        run: |
+          uname -m
+          python3 --version
+          cc --version | head -n 1
+          as --version | head -n 1
+          ld.lld --version
+          nm --version | head -n 1
+          objcopy --version | head -n 1
+          readelf --version | head -n 1
+      - name: Test the relinker, sweep, summary and counter tools
+        run: python3 -m unittest discover -v -s benchmarks/downcase-placement -p 'test_*.py'
