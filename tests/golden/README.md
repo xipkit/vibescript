@@ -184,6 +184,15 @@ The [differential tests](../../docs/checker-diff.md), extended to hosts, nested 
 
 ## Counter log
 
+- Strings and symbols up to 14 bytes now fit in the Value slot. Across
+  233,902 paired engine and parser cases, 113,840 successful calls use a lower
+  tracked peak and 58,382 retain fewer bytes. Every call that succeeded in both
+  builds keeps its step count. Of the memory-limited replays, 17,680 now
+  succeed and 1,653 still reach the limit at a different point. Four existing
+  clock- and UUID-dependent observations vary. The
+  [paired audit](../../benchmarks/results/inline-strings/counter-audit.json.gz)
+  records every counter and quota delta against `20247675`.
+
 - Cheap eager match data (2026-11-06): fixed field keys and empty values are
   immutable process constants, and captures are built without a temporary
   whole-match vector. Dynamic fields, offsets, buffers and hash headers remain
