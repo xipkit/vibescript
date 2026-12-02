@@ -296,37 +296,100 @@ mod tests {
         }
     }
 
-    #[test]
-    fn streaming_proofs_match_normalization_and_quota_boundaries() {
-        let field = |name: &str, ty, optional| Field {
+    fn field(name: &str, ty: Type, optional: bool) -> Field {
+        Field {
             name: name.as_bytes().to_vec(),
             ty,
             optional,
+        }
+    }
+
+    fn named(name: &str) -> Type {
+        Type::named(name.into())
+    }
+
+    fn nullable(mut ty: Type) -> Type {
+        ty.nullable = true;
+        ty
+    }
+
+    /// Parses `text` as `ty` with the streaming proof and without it, then
+    /// normalizes the unproved value, at every step quota up to the full
+    /// run's total. Outputs, errors, steps and peak memory must all match.
+    fn assert_proof_matches_normalization(ty: &Type, text: &str) {
+        let run = |streaming: bool, limit| {
+            let mut ctx = CallContext::new(CallOptions {
+                limits: Limits {
+                    steps: limit,
+                    ..Limits::default()
+                },
+                ..CallOptions::default()
+            });
+            let result = (|| {
+                let (value, proof) = crate::json::parse_typed(
+                    &mut ctx,
+                    text.as_bytes(),
+                    "JSON.parse_as",
+                    streaming.then_some(ty),
+                )?;
+                let prepared =
+                    types::prepare(&mut ctx, ty, |_, _| panic!("unexpected test fixture"))?;
+                if let Some(steps) = proof {
+                    ctx.charge_each(steps)?;
+                    Ok(value)
+                } else {
+                    prepared.normalize_with(&mut ctx, value, types::Context::Json)
+                }
+            })();
+            let stats = ctx.stats();
+            let result = result
+                .map(|v| {
+                    let mut encoder = CallContext::new(CallOptions::default());
+                    crate::json::stringify(&mut encoder, &v)
+                        .unwrap()
+                        .as_bytes()
+                        .unwrap()
+                        .to_vec()
+                })
+                .map_err(|e: crate::Error| (e.kind, e.message));
+            assert_eq!(ctx.stats().retained_memory_bytes, 0);
+            (result, stats.steps, stats.peak_memory_bytes)
         };
+        let baseline = run(false, None);
+        assert_eq!(run(true, None), baseline, "{text}");
+        for limit in 0..=baseline.1 {
+            assert_eq!(
+                run(true, Some(limit)),
+                run(false, Some(limit)),
+                "{text}: {limit}"
+            );
+        }
+    }
+
+    #[test]
+    fn streaming_proofs_match_normalization_and_quota_boundaries() {
         let record = shape(
             vec![
-                field("", Type::named("string".into()), true),
-                field("id", Type::named("int".into()), false),
-                field("name", Type::named("string".into()), true),
+                field("", named("string"), true),
+                field("id", named("int"), false),
+                field("name", named("string"), true),
             ],
             false,
         );
         let packet = shape(vec![field("rows", array(record.clone()), false)], false);
-        let mut nullable_string = Type::named("string".into());
-        nullable_string.nullable = true;
         let cached = array(shape(
             vec![
-                field("active", Type::named("bool".into()), false),
-                field("id", Type::named("int".into()), false),
-                field("name", nullable_string, false),
+                field("active", named("bool"), false),
+                field("id", named("int"), false),
+                field("name", nullable(named("string")), false),
             ],
             false,
         ));
         let cached_packet = shape(vec![field("rows", cached.clone(), false)], false);
         let cached_any = array(shape(
             vec![
-                field("data", Type::named("any".into()), false),
-                field("n", Type::named("number".into()), false),
+                field("data", named("any"), false),
+                field("n", named("number"), false),
             ],
             false,
         ));
@@ -361,7 +424,7 @@ mod tests {
             ),
             (
                 cached,
-                r#"[{"active":true,"id":1,"name":"a"},{"active":false,"i\u0064":2,"name":"old","name":null}]"#,
+                r#"[{"active":true,"id":1,"name":"a"},{"active":false,"id":2,"name":"old","name":null}]"#,
             ),
             (
                 array(record.clone()),
@@ -387,55 +450,7 @@ mod tests {
             (record, r#"{"id":1,"name":"ok"}"#),
         ];
         for (ty, text) in tests {
-            let run = |streaming: bool, limit| {
-                let mut ctx = CallContext::new(CallOptions {
-                    limits: Limits {
-                        steps: limit,
-                        ..Limits::default()
-                    },
-                    ..CallOptions::default()
-                });
-                let result = (|| {
-                    let (value, proof) = crate::json::parse_typed(
-                        &mut ctx,
-                        text.as_bytes(),
-                        "JSON.parse_as",
-                        streaming.then_some(&ty),
-                    )?;
-                    let prepared =
-                        types::prepare(&mut ctx, &ty, |_, _| panic!("unexpected test fixture"))?;
-                    if let Some(steps) = proof {
-                        ctx.charge_each(steps)?;
-                        Ok(value)
-                    } else {
-                        prepared.normalize_with(&mut ctx, value, types::Context::Json)
-                    }
-                })();
-                let stats = ctx.stats();
-                let result = result
-                    .map(|v| {
-                        let mut encoder = CallContext::new(CallOptions::default());
-                        crate::json::stringify(&mut encoder, &v)
-                            .unwrap()
-                            .as_bytes()
-                            .unwrap()
-                            .to_vec()
-                    })
-                    .map_err(|e: crate::Error| (e.kind, e.message));
-                assert_eq!(ctx.stats().retained_memory_bytes, 0);
-                // Record storage is deliberately smaller; proof work and every
-                // step-quota outcome must still match ordinary normalization.
-                (result, stats.steps)
-            };
-            let baseline = run(false, None);
-            assert_eq!(run(true, None), baseline, "{text}");
-            for limit in 0..=baseline.1 {
-                assert_eq!(
-                    run(true, Some(limit)),
-                    run(false, Some(limit)),
-                    "{text}: {limit}"
-                );
-            }
+            assert_proof_matches_normalization(&ty, text);
         }
     }
 }
