@@ -356,6 +356,16 @@ class ManifestTests(RelinkTestCase):
 
 
 REAL_LINK_TOOLS = ('cc', 'as', 'ld.lld', 'nm', 'objcopy', 'readelf')
+# Ubuntu's compilers mark objects as ready for IBT and shadow stacks by
+# default, and a pad that dropped those properties moved .text; mark them
+# everywhere the target has them.
+CET = ['-fcf-protection=full'] if platform.machine() == 'x86_64' else []
+
+
+def properties(binary):
+    """The GNU properties in `binary`'s notes, as readelf describes them."""
+    notes = subprocess.check_output(['readelf', '--notes', str(binary)], text=True)
+    return [line.strip() for line in notes.splitlines() if line.strip().startswith('Properties:')]
 
 
 @unittest.skipUnless(platform.system() == 'Linux' and all(map(shutil.which, REAL_LINK_TOOLS)),
@@ -380,8 +390,8 @@ class RealLinkTests(unittest.TestCase):
         for name, source in self.SOURCES.items():
             (self.root / name).write_text(source)
             objects.append(str(self.root / name.replace('.c', '.o')))
-            subprocess.run(['cc', '-O2', '-ffunction-sections', '-c', str(self.root / name), '-o', objects[-1]],
-                           check=True)
+            subprocess.run(['cc', '-O2', '-ffunction-sections', *CET, '-c', str(self.root / name),
+                            '-o', objects[-1]], check=True)
         self.reference = self.root / 'program'
         # Like Rust's own links: lld, and unreferenced sections collected.
         subprocess.run([sys.executable, str(CAPTURE_LINK), '-fuse-ld=lld', '-Wl,--gc-sections', *objects,
@@ -402,6 +412,7 @@ class RealLinkTests(unittest.TestCase):
         self.assertEqual(sorted(manifest), ['pad-00000', 'pad-00064', 'pad-04096', 'seed-00001', 'seed-00002'])
         for entry in manifest.values():
             subprocess.run([entry['path']], check=True)
+            self.assertEqual(properties(entry['path']), properties(self.reference))
         reference_text = self.root / 'reference.bin'
         subprocess.run(['objcopy', '-O', 'binary', '--only-section=.text', str(self.reference), str(reference_text)],
                        check=True)

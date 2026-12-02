@@ -82,9 +82,16 @@ def front(captured, work, pad):
     binary = work / 'compare'
     extra = []
     if pad:
+        # The linker keeps an x86 feature such as IBT or shadow stacks only if
+        # every object claims it. A pad without this note, which claims them
+        # all, would drop .note.gnu.property from a program whose objects all
+        # claim one, and the code after it would move.
         (work / 'pad.s').write_text(
             f'.section .text.{PAD_SYMBOL},"axR",@progbits\n.p2align 4\n.globl {PAD_SYMBOL}\n'
-            f'{PAD_SYMBOL}:\n.fill {pad},1,0xcc\n')
+            f'{PAD_SYMBOL}:\n.fill {pad},1,0xcc\n'
+            '.section .note.gnu.property,"a",@note\n.p2align 3\n'
+            # NT_GNU_PROPERTY_TYPE_0 holding GNU_PROPERTY_X86_FEATURE_1_AND.
+            '.long 4, 16, 5\n.asciz "GNU"\n.long 0xc0000002, 4, 0xffffffff\n.p2align 3\n')
         subprocess.run(['as', str(work / 'pad.s'), '-o', str(work / 'pad.o')], check=True)
         (work / 'order.txt').write_text(PAD_SYMBOL + '\n')
         extra = [str(work / 'pad.o'), f'-Wl,--symbol-ordering-file={work / "order.txt"}']
