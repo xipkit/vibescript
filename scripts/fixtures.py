@@ -114,6 +114,10 @@ def benchmark_cases():
     add("numeric_loop", "i=0\ntotal=0\nwhile i<input\n total+=i\n i+=1\nend\ntotal", 1000, 499500, returns="int", param="int")
     add("function_calls", "", 500, 125250, source="def add(a: int,b: int) -> int\n a+b\nend\n"+function("i=0\ntotal=0\nwhile i<input\n total=add(total,i+1)\n i+=1\nend\ntotal", "int", "int"))
     add("array_sum", "input.sum", list(range(1000)), 499500, returns="int", param="array<int>")
+    points = [{"point": [index, -index]} for index in range(500)]
+    add("array_import_point_records", "input.length", points, len(points), returns="int", param="array<any>")
+    alternating = [item for index in range(500) for item in (index, f"heap-backed point label {index}")]
+    add("array_import_alternating_int_string", "input.length", alternating, len(alternating), returns="int", param="array<any>")
     add("array_growth", "a: array<int> = []\ni=0\nwhile i<input\n a.push(i)\n i+=1\nend\na.sum", 128, 8128, returns="int", param="int")
     add("hash_lookup", "i=0\ntotal=0\nwhile i<1000\n total+=input.fetch(\"k31\")\n i+=1\nend\ntotal", {f"k{i:02}": i for i in range(64)}, 31000, returns="int", param="hash<string, int>")
     for size in [8, 512, 2048]:
