@@ -24,12 +24,18 @@ fn service_footprint_stays_bounded() {
     engine.set_output_writer(|_, _| Ok(()));
     engine.set_error_writer(|_, _| Ok(()));
 
-    // Warm the fixed signature tables before measuring retained script storage.
+    // A cold compile must neither parse the builtin tables nor keep a heap index.
     let before = allocations::snapshot();
     drop(engine.compile(programs::PROGRAMS[0].1).unwrap());
+    let after = allocations::snapshot();
     assert!(
-        allocations::snapshot()[0] - before[0] <= 16_000,
+        after[0] - before[0] <= 3_000,
         "first compile allocation count"
+    );
+    let retained = after[2].saturating_sub(before[2]);
+    assert!(
+        retained <= 16 * 1024,
+        "first compile retained {retained} bytes"
     );
     let before = allocations::snapshot();
     let scripts: Vec<_> = programs::PROGRAMS

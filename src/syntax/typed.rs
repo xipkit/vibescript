@@ -282,7 +282,7 @@ impl Parser<'_> {
     /// aliases or a type the source declares.
     fn type_name(&self, name: &str) -> bool {
         crate::types::builtin_name(name).is_some()
-            || crate::signatures::alias_type(name).is_some()
+            || crate::signatures::builtins::alias(name).is_some()
             || self.declared_type(name)
     }
 

@@ -23,7 +23,7 @@ mod checker;
 mod context;
 mod edits;
 mod parse;
-mod patterns;
+pub(crate) mod patterns;
 mod rules;
 mod syntax;
 #[cfg(test)]

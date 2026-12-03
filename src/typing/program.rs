@@ -531,11 +531,7 @@ impl<'a> Checker<'a> {
                         .insert_kept(&mut kept, name.clone(), ty);
                 }
                 crate::signatures::Item::Function(function) => {
-                    let sig = Arc::new(
-                        self.converter
-                            .convert_owned(&mut self.types, function, None)
-                            .host(),
-                    );
+                    let sig = Arc::new(sigs::host_function(&mut self.types, function).host());
                     let Ok(mut kept) = declarations.keep(2 * name.len() + sig.heap()) else {
                         return;
                     };
@@ -625,13 +621,13 @@ impl<'a> Checker<'a> {
         }
         // The builtin namespaces' names have their places, which are kept
         // however the budget stands once the check reaches them.
-        for (index, (name, _)) in sigs::index().modules.iter().enumerate() {
+        for (index, module) in crate::signatures::builtins::MODULES.iter().enumerate() {
             debug_assert_eq!(self.types.names.builtins.len(), index);
             let always = self.meter.declarations().regardless();
             self.types
                 .names
                 .builtins
-                .push_regardless(always, (*name).to_owned());
+                .push_regardless(always, module.name.to_owned());
         }
         // Required files' enums are types in annotations too.
         self.require_modules(parsed);
@@ -1655,7 +1651,7 @@ impl<'a> Checker<'a> {
         if let Some(&id) = self.program.enum_names.get(name) {
             return Some(self.types.intern(Kind::EnumValue(id)));
         }
-        if let Some(alias) = sigs::index().aliases.get(name) {
+        if let Some(alias) = crate::signatures::builtins::alias(name) {
             return Some(sigs::table_type(&mut self.types, alias, &[]));
         }
         if let Some(scalar) = sigs::scalar(name) {

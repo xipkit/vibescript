@@ -13,7 +13,7 @@ use super::{
     patterns::{ArgPattern, Callee, Change, KeywordValue, Pattern, TemplatePiece, patterns},
     syntax::*,
 };
-use crate::tooling::TokenKind;
+use crate::{signatures::builtins, tooling::TokenKind};
 use std::collections::{HashMap, HashSet};
 
 /// The arguments a rename pattern captured.
@@ -49,8 +49,7 @@ impl<'a> Checker<'a> {
         let Some(pattern) = globals().find(|p| p.args.is_none()) else {
             // A removed global named without its arguments, such as
             // `sprintf`, or a removed namespace, such as `Regexp`.
-            let table = crate::signatures::table();
-            let removed = if table.functions(name).next().is_none() {
+            let removed = if builtins::functions(name).is_none() {
                 globals().next()
             } else {
                 None
@@ -59,9 +58,9 @@ impl<'a> Checker<'a> {
                 patterns()
                     .iter()
                     .find(
-                        |p| matches!(&p.callee, Callee::Namespace(namespace) if namespace == name),
+                        |p| matches!(&p.callee, Callee::Namespace(namespace) if *namespace == name),
                     )
-                    .filter(|_| table.module(name).is_none())
+                    .filter(|_| builtins::module_index(name).is_none())
             });
             if let Some(pattern) = removed {
                 self.unmatched_at(expr.span, name, pattern);
@@ -76,7 +75,7 @@ impl<'a> Checker<'a> {
                 && self.scope().class.is_some()
                 && self.scope().def.is_some()
                 && crate::types::builtin_name(name).is_none()
-                && crate::signatures::alias_type(name).is_none()
+                && builtins::alias(name).is_none()
             {
                 self.unmatched_at(expr.span, name, pattern);
             }
@@ -923,12 +922,7 @@ impl<'a> Checker<'a> {
                 let global = candidates
                     .iter()
                     .find(|p| p.callee == Callee::Global)
-                    .filter(|_| {
-                        crate::signatures::table()
-                            .functions(&call.name)
-                            .next()
-                            .is_none()
-                    });
+                    .filter(|_| builtins::functions(&call.name).is_none());
                 // A method body calls a member of every value on `self`.
                 let on_self = candidates
                     .iter()
@@ -954,7 +948,7 @@ impl<'a> Checker<'a> {
             // renamed below.
             if let Some((pattern, captures)) = candidates
                 .iter()
-                .filter(|p| matches!(&p.callee, Callee::Namespace(namespace) if namespace == name))
+                .filter(|p| matches!(&p.callee, Callee::Namespace(namespace) if *namespace == name))
                 .find_map(|p| self.match_args(call, p).map(|c| (*p, c)))
             {
                 return self.apply_pattern(expr, Some(call), pattern, &captures, place);
@@ -1084,7 +1078,7 @@ impl<'a> Checker<'a> {
                     // A name no builtin type has, called as no rewrite
                     // takes it, is removed whatever the receiver is.
                     if let Some(pattern) = members.first()
-                        && !declared_anywhere(&call.name)
+                        && !builtins::declared_anywhere(&call.name)
                     {
                         self.unmatched(call, pattern);
                     }
@@ -1130,7 +1124,7 @@ impl<'a> Checker<'a> {
             .args
             .as_ref()
             .map_or(&[][..], |args| args.items.as_slice());
-        let Some(pattern_args) = &pattern.args else {
+        let Some(pattern_args) = pattern.args else {
             return (args.is_empty() && call.block.is_none()).then_some(captures);
         };
         let rest = pattern_args.contains(&ArgPattern::Rest);
@@ -1144,12 +1138,12 @@ impl<'a> Checker<'a> {
             if !self.room.charge(1) {
                 return None;
             }
-            match arg {
+            match *arg {
                 ArgPattern::Rest => (),
                 ArgPattern::Capture(name) => {
                     let value = positional.next()?;
                     next += 1;
-                    captures.values.insert(name.clone(), value.value.span);
+                    captures.values.insert(name.to_owned(), value.value.span);
                 }
                 ArgPattern::Symbol(symbol) => {
                     let value = positional.next()?;
@@ -1186,7 +1180,7 @@ impl<'a> Checker<'a> {
                             }
                         }
                         KeywordValue::Capture(capture) => {
-                            captures.values.insert(capture.clone(), arg.value.span);
+                            captures.values.insert(capture.to_owned(), arg.value.span);
                         }
                     }
                 }
@@ -1282,9 +1276,9 @@ impl<'a> Checker<'a> {
         };
         let rule = rule_of(pattern);
         let advice = pattern.advice();
-        let pieces = match &pattern.rewrite {
+        let pieces = match pattern.rewrite {
             Change::Manual(hint) => {
-                self.report(Finding::new(rule, span, &pattern.name, hint));
+                self.report(Finding::new(rule, span, pattern.name, hint));
                 return false;
             }
             Change::Template(pieces) => pieces,
@@ -1311,7 +1305,7 @@ impl<'a> Checker<'a> {
             self.report(Finding::new(
                 rule,
                 span,
-                &pattern.name,
+                pattern.name,
                 written!(self, "{advice}, where it behaves the same"),
             ));
             return false;
@@ -1320,7 +1314,7 @@ impl<'a> Checker<'a> {
             self.report(Finding::new(
                 rule,
                 span,
-                &pattern.name,
+                pattern.name,
                 written!(
                     self,
                     "{advice} with an index, a start and a length, or a range"
@@ -1332,7 +1326,7 @@ impl<'a> Checker<'a> {
             self.report(Finding::new(
                 rule,
                 span,
-                &pattern.name,
+                pattern.name,
                 written!(self, "{advice}, binding the receiver to a local first"),
             ));
             return false;
@@ -1343,22 +1337,21 @@ impl<'a> Checker<'a> {
             && pieces
                 .iter()
                 .any(|piece| matches!(piece, TemplatePiece::Text(text) if text.starts_with(']')));
-        let identity =
-            matches!(pattern.name.as_str(), "itself" | "freeze") && place == Place::Tight;
+        let identity = matches!(pattern.name, "itself" | "freeze") && place == Place::Tight;
         if blocked || identity {
             self.report(Finding::new(
                 rule,
                 span,
-                &pattern.name,
+                pattern.name,
                 written!(self, "{advice}, where it behaves the same"),
             ));
             return false;
         }
         let safe = call.is_some_and(|call| call.safe(self.tokens));
-        let plain_member = matches!(pieces.as_slice(), [TemplatePiece::Receiver, TemplatePiece::Text(text), ..] if text.starts_with('.'));
+        let plain_member = matches!(pieces, [TemplatePiece::Receiver, TemplatePiece::Text(text), ..] if text.starts_with('.'));
         if safe && !plain_member {
             // `x&.m` skips nil, which an operator replacement would not.
-            self.report(Finding::new(rule, span, &pattern.name, advice));
+            self.report(Finding::new(rule, span, pattern.name, advice));
             return false;
         }
         if pattern.name == "is_a?" || pattern.name == "kind_of?" || pattern.name == "instance_of?" {
@@ -1372,7 +1365,7 @@ impl<'a> Checker<'a> {
                 self.report(Finding::new(
                     rule,
                     span,
-                    &pattern.name,
+                    pattern.name,
                     "use `is_type?` with the type's name as a symbol",
                 ));
                 return false;
@@ -1383,7 +1376,7 @@ impl<'a> Checker<'a> {
         // An empty `...` takes the separator next to it along.
         let mut strip_separator = false;
         for piece in pieces {
-            match piece {
+            match *piece {
                 TemplatePiece::Text(text) => {
                     let text = match text.strip_prefix(", ") {
                         Some(rest) if strip_separator => rest,
@@ -1486,7 +1479,7 @@ impl<'a> Checker<'a> {
         } else if operator {
             self.operator_rewrites.insert(expr.span);
         }
-        let previous = self.enter(rule, span, &pattern.name, advice);
+        let previous = self.enter(rule, span, pattern.name, advice);
         self.edits.replace(expr.span, pieces);
         self.leave(previous);
         true
@@ -1693,31 +1686,12 @@ impl<'a> Checker<'a> {
 /// Whether the signature table declares member `name` on values of `kind`,
 /// or on every value.
 fn declares(kind: &str, name: &str) -> bool {
-    crate::signatures::table()
-        .items
-        .iter()
-        .any(|item| match item {
-            crate::signatures::Item::Class(class) => {
-                (class.base() == kind || class.base() == "T") && class.named(name).next().is_some()
-            }
-            _ => false,
-        })
-}
-
-/// Whether the signature table declares member `name` on any type.
-fn declared_anywhere(name: &str) -> bool {
-    crate::signatures::table()
-        .items
-        .iter()
-        .any(|item| match item {
-            crate::signatures::Item::Class(class) => class.named(name).next().is_some(),
-            _ => false,
-        })
+    builtins::declares(kind, name) || builtins::declares("T", name)
 }
 
 /// The rule a rename pattern's removed spelling belongs to.
 fn rule_of(pattern: &Pattern) -> Rule {
-    match pattern.name.as_str() {
+    match pattern.name {
         "nil?" => Rule::NilPredicate,
         "eql?" | "equal?" => Rule::Equality,
         "itself" | "tap" | "yield_self" => Rule::Identity,
@@ -1742,7 +1716,7 @@ fn excerpt(text: &str) -> String {
 fn template_text(rewrite: &Change) -> String {
     match rewrite {
         Change::Template(pieces) => format!("{pieces:?}"),
-        Change::Manual(hint) => hint.clone(),
+        Change::Manual(hint) => (*hint).to_owned(),
     }
 }
 
