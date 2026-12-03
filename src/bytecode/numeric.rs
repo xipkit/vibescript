@@ -17,10 +17,10 @@ impl Compiler<'_> {
     pub(super) fn number_binary(&mut self, op: &str, a: &Expr, b: &Expr) -> Result<usize> {
         let number = self.number_pair(a, b);
         let instruction = self.binary(op)?;
-        let Op::Binary(operator, _) = *self.code.at(instruction)? else {
+        let Op::Binary(operator, _) = *self.instructions.code.at(instruction)? else {
             return Err(crate::checked::internal("binary instruction expected"));
         };
-        *self.code.at_mut(instruction)? = Op::Binary(operator, number);
+        *self.instructions.code.at_mut(instruction)? = Op::Binary(operator, number);
         Ok(instruction)
     }
 
@@ -185,8 +185,8 @@ mod tests {
         let mut code = Arc::try_unwrap(inner.code).ok().unwrap();
         let program = &mut code.program;
         let mut count = 0;
-        for function in &mut program.functions {
-            for op in &mut function.code {
+        for function in 0..program.functions.len() {
+            for op in program.instructions_mut(function).unwrap() {
                 *op = match *op {
                     Op::Binary(operator, true) => {
                         count += 1;

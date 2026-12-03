@@ -320,7 +320,7 @@ impl<'x> Compiling<'_, 'x> {
             let mut c = self.c();
             c.check_local(name)?;
             c.store_namespace_name(name)?;
-            let end = c.code.len();
+            let end = c.instructions.code.len();
             c.patch(skip, end)?;
             return Ok(());
         }

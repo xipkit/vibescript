@@ -24,10 +24,10 @@ fn corrupt(script: Script, function: &str, edit: impl FnOnce(&mut [Op])) -> Scri
     let function = code
         .program
         .functions
-        .iter_mut()
-        .find(|candidate| candidate.name == function)
+        .iter()
+        .position(|candidate| candidate.name() == function)
         .unwrap();
-    edit(function.code.as_mut_slice());
+    edit(code.program.instructions_mut(function).unwrap());
     let code = Arc::new(code);
     Script {
         inner: Arc::new(crate::ScriptInner {

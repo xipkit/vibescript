@@ -37,7 +37,7 @@ impl<'x> Compiling<'_, 'x> {
             let (body_locals, held) = c.statement_bindings(&attempt.body)?.into_parts();
             crate::budget::Charge::merge(&mut c.handler_locals, held);
             let spec = TrySpec {
-                body: c.code.len(),
+                body: c.instructions.code.len(),
                 body_locals,
                 ..TrySpec::default()
             };
@@ -68,7 +68,7 @@ impl<'x> Compiling<'_, 'x> {
                 crate::budget::Charge::merge(&mut c.handler_locals, held);
                 // Filtered in place, in the storage charged for them.
                 locals.retain(|slot| Some(*slot) != binding);
-                let start = c.code.len();
+                let start = c.instructions.code.len();
                 (saved_offset, previous, parameter, binding, locals, start)
             };
             if has_ensure {
@@ -107,7 +107,7 @@ impl<'x> Compiling<'_, 'x> {
             crate::budget::Charge::merge(&mut c.handler_locals, held);
             spec.alternate_locals = alternate_locals;
             if !attempt.alternate.is_empty() {
-                spec.alternate = Some(c.code.len());
+                spec.alternate = Some(c.instructions.code.len());
             }
         }
         if !attempt.alternate.is_empty() {
@@ -122,14 +122,14 @@ impl<'x> Compiling<'_, 'x> {
             self.c().emit(Op::TryEnd);
         }
         if !attempt.ensure.is_empty() {
-            spec.ensure = Some(self.c().code.len());
+            spec.ensure = Some(self.c().instructions.code.len());
             self.block(&attempt.ensure).await?;
             let mut c = self.c();
             c.emit(Op::Pop);
             c.emit(Op::EnsureEnd);
         }
         let mut c = self.c();
-        spec.end = c.code.len();
+        spec.end = c.instructions.code.len();
         *c.program.handlers.at_mut(index)? = spec;
         Ok(())
     }
@@ -192,7 +192,7 @@ impl<'x> Compiling<'_, 'x> {
             {
                 let mut c = self.c();
                 c.emit(Op::RaiseValue);
-                let end = c.code.len();
+                let end = c.instructions.code.len();
                 c.patch(start, end)?;
             }
             self.expr(message).await?;

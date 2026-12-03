@@ -128,13 +128,17 @@ fn unbound_local(
     relative: usize,
 ) -> Result<bool> {
     let function = frame.program.functions.at(frame.required_function()?)?;
-    for param in &function.params {
+    for param in function.params(&frame.program)? {
         ctx.charge(1)?;
         if param.slot == relative {
             return Ok(false);
         }
     }
-    contains(ctx, storage, function.local_names.at(relative)?)
+    contains(
+        ctx,
+        storage,
+        function.local_names(&frame.program)?.at(relative)?,
+    )
 }
 
 pub(super) fn address(
@@ -151,7 +155,7 @@ pub(super) fn address(
     let function = program
         .functions
         .at(frames.at(current)?.required_function()?)?;
-    if namespaces::constant(program, ctx, storage, function.namespace, name)?.is_some()
+    if namespaces::constant(program, ctx, storage, function.namespace(), name)?.is_some()
         || namespaces::ambient_slot(ctx, frames, storage, current, name)?.is_some()
     {
         return Ok(None);
@@ -245,7 +249,11 @@ fn check_alias(
     }
     if let Some(frame) = frames.data.last() {
         let function = frame.program.functions.at(frame.required_function()?)?;
-        if let Some(slot) = function.local_names.iter().position(|n| n == name) {
+        if let Some(slot) = function
+            .local_names(&frame.program)?
+            .iter()
+            .position(|n| n == name)
+        {
             let slot = resolve_slot(ctx, frames, storage, frames.data.len() - 1, slot, false)?;
             if let Some(value) = storage.locals.at(slot)? {
                 if !same(ctx, value)? {
@@ -265,7 +273,7 @@ fn check_alias(
             }
         }
         if let Some(value) =
-            namespaces::constant(&frame.program, ctx, storage, function.namespace, name)?
+            namespaces::constant(&frame.program, ctx, storage, function.namespace(), name)?
         {
             if !same(ctx, &value)? {
                 return Err(Error::new(

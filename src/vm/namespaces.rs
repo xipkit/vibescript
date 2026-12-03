@@ -695,7 +695,7 @@ pub(super) fn ambient_slot(
 ) -> Result<Option<usize>> {
     let frame = frames.at(current)?;
     let in_namespace = match frame.function() {
-        Some(f) => frame.program.functions.at(f)?.namespace.is_some(),
+        Some(f) => frame.program.functions.at(f)?.namespace().is_some(),
         None => false,
     };
     if !in_namespace {
@@ -723,7 +723,7 @@ pub(super) fn ambient_slot(
                 .program
                 .functions
                 .at(function)?
-                .local_names
+                .local_names(&parent.program)?
                 .iter()
                 .enumerate()
             {
