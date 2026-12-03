@@ -526,9 +526,9 @@ mod at_max_tests {
                     panic!("unexpected test fixture")
                 };
                 let expected = true_depth(&slots);
-                assert_eq!(heap.depth, expected, "trial {trial} depth");
+                assert_eq!(usize::from(heap.depth), expected, "trial {trial} depth");
                 let expected_at = true_at_max(&slots, expected);
-                assert_eq!(heap.at_max, expected_at, "trial {trial} at_max");
+                assert_eq!(heap.at_max as usize, expected_at, "trial {trial} at_max");
             }
         }
     }
@@ -575,9 +575,9 @@ mod at_max_tests {
                 };
                 let depths: Vec<usize> = slots.iter().map(|(_, d)| *d).collect();
                 let expected = true_depth(&depths);
-                assert_eq!(hash.depth, expected, "trial {trial} depth");
+                assert_eq!(usize::from(hash.depth), expected, "trial {trial} depth");
                 let expected_at = true_at_max(&depths, expected);
-                assert_eq!(hash.at_max, expected_at, "trial {trial} at_max");
+                assert_eq!(hash.at_max as usize, expected_at, "trial {trial} at_max");
             }
         }
     }

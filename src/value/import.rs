@@ -210,7 +210,7 @@ impl CallContext {
     ) -> Result<Option<Value>> {
         match &value.0 {
             Kind::Array(heap) => {
-                if !rooted && self.owns(&heap.header) {
+                if !rooted && heap.buffer.owned_by(self) {
                     return Ok(Some(value.clone()));
                 }
                 let out = Buffer::with_capacity(self, heap.buffer.data.len())?;
@@ -224,7 +224,7 @@ impl CallContext {
                 Ok(None)
             }
             Kind::Hash(hash) => {
-                if !rooted && self.owns(&hash.header) {
+                if !rooted && hash.buffer.owned_by(self) {
                     return Ok(Some(value.clone()));
                 }
                 let out = Buffer::with_capacity(self, hash.buffer.data.len())?;

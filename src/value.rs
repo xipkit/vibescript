@@ -1,7 +1,7 @@
 use crate::checked::Checked;
 use crate::{
     CallContext, Error, ErrorKind, Result,
-    budget::{Buffer, Charge, MAX_VALUE_DEPTH},
+    budget::{Buffer, ContainerBuffer, MAX_VALUE_DEPTH},
     hash::Hash,
     range::Range,
 };
@@ -21,31 +21,53 @@ mod render;
 /// while sites elsewhere keep naming `Heap::<Value>` for size accounting.
 pub(crate) trait Element: Sized {
     /// Destroys a buffer stolen from a heap taller than `destroy::SHALLOW`.
-    fn destroy(buffer: Buffer<Self>);
+    fn destroy(buffer: ContainerBuffer<Self>);
 }
 
 impl Element for Value {
-    fn destroy(buffer: Buffer<Self>) {
+    fn destroy(buffer: ContainerBuffer<Self>) {
         destroy::values(buffer);
     }
 }
 
 #[derive(Debug)]
 pub(crate) struct Heap<T: Element> {
-    pub buffer: Buffer<T>,
-    header: Option<Charge>,
-    depth: usize,
+    pub buffer: ContainerBuffer<T>,
+    depth: u16,
     /// How many elements sit at `depth - 1`, so overwriting one of them
     /// with a shallower value only rescans for a new maximum when the last
     /// one leaves.
-    pub(crate) at_max: usize,
+    at_max: u32,
     drop_parent: Option<Value>,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<Heap<Value>>() == 64);
+
+const _: () = assert!(MAX_VALUE_DEPTH < u16::MAX as usize);
+
+/// Packs container metadata. Host values can exceed the runtime depth limit
+/// and only need to preserve that fact. A saturated count triggers a rescan
+/// before decrementing, so very wide containers can still find their maximum.
+pub(crate) fn pack_depth_count(depth: usize, at_max: usize) -> (u16, u32) {
+    (
+        u16::try_from(depth).unwrap_or(u16::MAX),
+        u32::try_from(at_max).unwrap_or(u32::MAX),
+    )
+}
+
+/// Tests whether a deepest child can be removed without rescanning.
+pub(crate) fn can_decrement_depth_count(at_max: usize) -> bool {
+    (2..u32::MAX as usize).contains(&at_max)
 }
 
 impl<T: Element> Drop for Heap<T> {
     fn drop(&mut self) {
-        if self.depth > destroy::SHALLOW && !self.buffer.data.is_empty() {
-            T::destroy(std::mem::replace(&mut self.buffer, Buffer::empty()));
+        if usize::from(self.depth) > destroy::SHALLOW && !self.buffer.data.is_empty() {
+            T::destroy(std::mem::replace(
+                &mut self.buffer,
+                ContainerBuffer::empty(),
+            ));
         }
     }
 }
@@ -64,19 +86,20 @@ impl<T: Element> Heap<T> {
         if depth > MAX_VALUE_DEPTH {
             return ctx.guard(ErrorKind::Recursion, "value nesting too deep");
         }
-        let header = ctx.reserve(Self::header_bytes())?;
+        let mut buffer = buffer.into_container();
+        buffer.reserve_header(ctx, Self::header_bytes())?;
+        let (depth, at_max) = pack_depth_count(depth, at_max);
         Ok(Arc::new(Self {
             buffer,
-            header,
             depth,
             at_max,
             drop_parent: None,
         }))
     }
     fn untracked(data: Vec<T>, depth: usize, at_max: usize) -> Arc<Self> {
+        let (depth, at_max) = pack_depth_count(depth, at_max);
         Arc::new(Self {
-            buffer: Buffer::untracked(data),
-            header: None,
+            buffer: ContainerBuffer::untracked(data),
             depth,
             at_max,
             drop_parent: None,
@@ -93,7 +116,7 @@ impl<T: Element + Clone> Heap<T> {
         if Arc::get_mut(heap).is_none() {
             let mut buffer = Buffer::with_capacity(ctx, capacity)?;
             buffer.extend(ctx, &heap.buffer.data)?;
-            let (depth, at_max) = (heap.depth, heap.at_max);
+            let (depth, at_max) = (usize::from(heap.depth), heap.at_max as usize);
             *heap = Self::new(ctx, buffer, depth, at_max)?;
         }
         Ok(Arc::get_mut(heap).ok_or(crate::checked::violation("array must be uniquely owned"))?)
@@ -618,8 +641,8 @@ impl Value {
         let Kind::Array(mut heap) = self.0 else {
             return Err(Error::new(ErrorKind::Type, "expected array"));
         };
-        let mut depth = heap.depth;
-        let mut at_max = heap.at_max;
+        let mut depth = usize::from(heap.depth);
+        let mut at_max = heap.at_max as usize;
         for value in values {
             ctx.charge(1)?;
             let child = value.depth() + 1;
@@ -642,14 +665,13 @@ impl Value {
                 if writable.buffer.data.capacity() > capacity {
                     let mut buffer = Buffer::with_capacity(ctx, capacity)?;
                     buffer.extend(ctx, &writable.buffer.data)?;
-                    writable.buffer = buffer;
+                    writable.buffer.replace_storage(ctx, buffer)?;
                 } else {
                     writable.buffer.ensure(ctx, capacity)?;
                 }
             }
             writable.buffer.extend(ctx, values)?;
-            writable.depth = depth;
-            writable.at_max = at_max;
+            (writable.depth, writable.at_max) = pack_depth_count(depth, at_max);
         }
         Ok(Self(Kind::Array(heap)))
     }
@@ -689,8 +711,7 @@ impl Value {
         }
         if writable.depth > 1 {
             let (depth, at_max) = depth_count(ctx, &writable.buffer.data)?;
-            writable.depth = depth;
-            writable.at_max = at_max;
+            (writable.depth, writable.at_max) = pack_depth_count(depth, at_max);
         }
         Ok(Self(Kind::Array(heap)))
     }
@@ -715,17 +736,18 @@ impl Value {
         };
         let old = heap.buffer.at(index)?.depth() + 1;
         let new = value.depth() + 1;
-        let mut depth = heap.depth.max(new);
-        let mut at_max = heap.at_max;
-        if new > heap.depth {
+        let heap_depth = usize::from(heap.depth);
+        let mut depth = heap_depth.max(new);
+        let mut at_max = heap.at_max as usize;
+        if new > heap_depth {
             // The new element is deeper than any current maximum, so it is
             // the only one at the new maximum.
             at_max = 1;
-        } else if old == heap.depth && heap.depth > 1 && new < heap.depth {
+        } else if old == heap_depth && heap_depth > 1 && new < heap_depth {
             // The overwritten element sat at the maximum and the new one is
             // shallower. Only walk for a new maximum when it was the last
             // one; otherwise the count alone says the maximum stands.
-            if at_max > 1 {
+            if can_decrement_depth_count(at_max) {
                 at_max -= 1;
             } else {
                 let (walked, count) = {
@@ -763,14 +785,13 @@ impl Value {
         let len = heap.buffer.data.len();
         let writable = Heap::make_mut(ctx, &mut heap, len)?;
         *writable.buffer.at_mut(index)? = value;
-        writable.depth = depth;
-        writable.at_max = at_max;
+        (writable.depth, writable.at_max) = pack_depth_count(depth, at_max);
         Ok(Self(Kind::Array(heap)))
     }
     pub(crate) fn depth(&self) -> usize {
         match &self.0 {
-            Kind::Array(h) => h.depth,
-            Kind::Hash(h) => h.depth,
+            Kind::Array(h) => usize::from(h.depth),
+            Kind::Hash(h) => usize::from(h.depth),
             _ => 0,
         }
     }

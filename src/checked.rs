@@ -22,7 +22,7 @@
 //! register-held value and the [`Error`] is built only on the failing path,
 //! out of line, by `From`. The hot path then costs no more than indexing did.
 
-use crate::budget::Buffer;
+use crate::budget::{BudgetBuffer, Buffer};
 use crate::{Error, ErrorKind};
 use std::panic::Location;
 
@@ -219,7 +219,7 @@ impl<T> Checked<T> for [T] {
     }
 }
 
-impl<T> Checked<T> for Buffer<T> {
+impl<T, const CONTAINER: bool> Checked<T> for BudgetBuffer<T, CONTAINER> {
     #[inline]
     #[track_caller]
     fn top(&self) -> Access<&T> {

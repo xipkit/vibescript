@@ -166,7 +166,7 @@ pub(super) fn data(
         .saturating_mul(Heap::<Value>::header_bytes())
         .saturating_add((2 * count + groups).saturating_mul(size_of::<Value>()))
         .saturating_add(2 * (size_of::<Offset>() + 2 * size_of::<usize>()))
-        .saturating_add(size_of::<Hash>() + 2 * size_of::<usize>())
+        .saturating_add(Hash::header_bytes())
         .saturating_add(7 * size_of::<(Value, Value)>());
     let mut named_count = 0usize;
     for (index, pair) in indices.chunks_exact(2).enumerate() {
@@ -189,7 +189,7 @@ pub(super) fn data(
         .saturating_add(if named_count == 0 {
             0
         } else {
-            size_of::<Hash>() + 2 * size_of::<usize>()
+            Hash::header_bytes()
         })
         .saturating_add(
             named_count.saturating_mul(2 * size_of::<(Value, Value)>() + size_of::<[usize; 8]>()),
