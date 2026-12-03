@@ -773,7 +773,8 @@ impl Run {
                 }
                 return Err(error);
             }
-            let op = *function.code.at(frame.ip)?;
+            let instructions = function.instructions(program)?;
+            let op = *instructions.at(frame.ip)?;
             let frame = frames.at_mut(current)?;
             frame.ip += 1;
             // Returns, and calls without host bindings, need nothing from the
@@ -816,7 +817,7 @@ impl Run {
                     if function.returns_nil && matches!(op, Op::Finish) {
                         value = Value::nil();
                     }
-                    if ctx.has_exports && !function.plain_values.contains(frame.ip - 1) {
+                    if ctx.has_exports && !function.plain_value(program, frame.ip - 1) {
                         crate::exports::check(ctx, &value)?;
                     }
                     let target = if matches!(op, Op::Return)
@@ -860,7 +861,7 @@ impl Run {
                 _ => (),
             }
             let local_base = frame.local_base();
-            let namespace = function.namespace;
+            let namespace = function.namespace();
             let caller_instance = matches!(frame.receiver, Some(Value(Kind::Instance(_))));
             ctx.charge(1)?;
             let op = match op {
@@ -937,13 +938,13 @@ impl Run {
                     file_bindings::local(
                         program, ctx, frames, storage, current, relative, absolute,
                     )?
-                    .then_some(function.local_names.at(relative)?.as_str()),
+                    .then_some(function.local_names(program)?.at(relative)?.as_str()),
                     None,
                 ),
                 Some((relative, absolute)) => (
                     None,
                     requires::local(ctx, frames, storage, current, relative, absolute)?
-                        .then_some(function.local_names.at(relative)?.as_str()),
+                        .then_some(function.local_names(program)?.at(relative)?.as_str()),
                 ),
                 None => (None, None),
             };
@@ -1044,7 +1045,7 @@ impl Run {
                         .as_ref()
                         .ok_or(violation("resolved local must have a value"))?
                         .clone();
-                    let value = if function.proven_ivars.contains(frame.ip - 1) {
+                    let value = if function.proven_ivar(program, frame.ip - 1) {
                         value
                     } else {
                         normalize_ivar(
@@ -1077,7 +1078,7 @@ impl Run {
                         return Err(instance_context_error());
                     };
                     let mut address = crate::objects::address_slot(ctx, instance, slot as usize)?;
-                    address.proven = function.proven_ivars.contains(frame.ip - 1);
+                    address.proven = function.proven_ivar(program, frame.ip - 1);
                     storage.addresses.push(ctx, address)?;
                 }
                 Op::InstanceStore(slot) | Op::BindField(slot, _) => {
@@ -1098,7 +1099,7 @@ impl Run {
                         None => stack.top()?,
                     }
                     .clone();
-                    let value = if function.proven_ivars.contains(frame.ip - 1) {
+                    let value = if function.proven_ivar(program, frame.ip - 1) {
                         value
                     } else {
                         let name = instance
@@ -1364,7 +1365,7 @@ impl Run {
                             raw.strip_prefix('@')
                                 .ok_or(violation("instance variable must start with @"))?,
                         )?;
-                        address.proven = function.proven_ivars.contains(frame.ip - 1);
+                        address.proven = function.proven_ivar(program, frame.ip - 1);
                         storage.addresses.push(ctx, address)?;
                         continue;
                     }
@@ -1419,7 +1420,7 @@ impl Run {
                             ));
                         };
                         let value = stack.top()?.clone();
-                        let value = if function.proven_ivars.contains(frame.ip - 1) {
+                        let value = if function.proven_ivar(program, frame.ip - 1) {
                             value
                         } else {
                             normalize_ivar(
@@ -1873,7 +1874,7 @@ impl Run {
                         let param = program
                             .functions
                             .at(frame.required_function()?)?
-                            .params
+                            .params(program)?
                             .at(param as usize)?;
                         let slot = frame.local_base() + param.slot;
                         let ty = match param.ty {
@@ -2226,14 +2227,7 @@ impl Run {
                     };
                     if matches!(value.0, Kind::Host(_))
                         && matches!(root.0, Kind::Hash(_))
-                        && matches!(
-                            program
-                                .functions
-                                .at(frame.required_function()?)?
-                                .code
-                                .get(frame.ip),
-                            Some(Op::CallValue)
-                        )
+                        && matches!(instructions.get(frame.ip), Some(Op::CallValue))
                     {
                         // `receiver[:name](...)` selects its callee here, before the
                         // arguments run; CallValue keeps the root only for host methods.
@@ -2951,7 +2945,7 @@ impl Run {
                     }
                 }
                 Op::IterNext => {
-                    let plain = !ctx.has_exports || function.plain_values.contains(frame.ip - 1);
+                    let plain = !ctx.has_exports || function.plain_value(program, frame.ip - 1);
                     let state = storage.loops.top_mut()?;
                     if let Some(value) = state.next_value(ctx)? {
                         if !plain {
@@ -3017,9 +3011,11 @@ impl Run {
                     )?;
                 }
                 Op::AutoCall(function, receiving) => {
-                    if let Some(value) =
-                        globals::get(ctx, storage, &program.functions.at(function as usize)?.name)?
-                    {
+                    if let Some(value) = globals::get(
+                        ctx,
+                        storage,
+                        program.functions.at(function as usize)?.name(),
+                    )? {
                         file_bindings::receive_root(
                             program,
                             ctx,
@@ -3220,7 +3216,7 @@ impl Run {
                     } else {
                         ""
                     };
-                    let plain = !ctx.has_exports || function.plain_values.contains(frame.ip - 1);
+                    let plain = !ctx.has_exports || function.plain_value(program, frame.ip - 1);
                     storage
                         .arguments
                         .top_mut()?
@@ -3458,8 +3454,8 @@ impl Run {
                                         implicit: false,
                                         instance: caller_instance,
                                     },
-                                    plain_yields: function.plain_inputs.contains(ip),
-                                    plain_result: function.plain_values.contains(ip),
+                                    plain_yields: function.plain_input(program, ip),
+                                    plain_result: function.plain_value(program, ip),
                                 },
                             )?;
                         }
@@ -3523,7 +3519,7 @@ impl Run {
                     // list, whose checks the direct call makes too unless
                     // the checker proved them plain.
                     let listed = site.iteration.is_some();
-                    if listed && !function.plain_inputs.contains(ip) {
+                    if listed && !function.plain_input(program, ip) {
                         for arg in stack.tail(base + 1)? {
                             crate::exports::check(ctx, arg)?;
                         }
@@ -3560,7 +3556,7 @@ impl Run {
                                     instance: caller_instance,
                                 },
                                 plain_yields: false,
-                                plain_result: function.plain_values.contains(ip),
+                                plain_result: function.plain_value(program, ip),
                             },
                         )?;
                     } else {
@@ -3631,7 +3627,7 @@ impl Run {
                 // A value the checker proved plain needs no scan. A call that
                 // entered a frame left no value yet.
                 && !(frames.data.len() == current + 1
-                    && function.plain_values.contains(frames.at(current)?.ip - 1))
+                    && function.plain_value(program, frames.at(current)?.ip - 1))
             {
                 let frame = frames.at(current)?;
                 let target = matches!(
@@ -3639,7 +3635,7 @@ impl Run {
                         .program
                         .functions
                         .at(frame.required_function()?)?
-                        .code
+                        .instructions(&frame.program)?
                         .get(frame.ip),
                     Some(Op::CallValue)
                 );
@@ -3772,9 +3768,7 @@ fn frame_offset(frame: &Frame) -> Option<(&crate::bytecode::Program, u32)> {
     Some((
         program,
         function
-            .locations
-            .get(frame.ip.saturating_sub(1))
-            .copied()
+            .location(program, frame.ip.saturating_sub(1))
             .unwrap_or(function.offset),
     ))
 }
@@ -3791,10 +3785,12 @@ fn diagnostic_site<'a>(
         .find_map(|(index, frame)| frame.function().map(|function| (index, frame, function)))
     {
         let owner = &frame.program.code.program;
-        let op = owner
-            .functions
-            .get(function)
-            .and_then(|function| function.code.get(frame.ip.saturating_sub(1)));
+        let op = owner.functions.get(function).and_then(|function| {
+            function
+                .instructions(owner)
+                .ok()?
+                .get(frame.ip.saturating_sub(1))
+        });
         // A frame binding its parameters, or checking the host's arguments
         // to them, reports a mismatch where it was called.
         if (!frame.binding && !frame.checked)
@@ -3829,9 +3825,9 @@ fn trace_entries<'a>(
         .rev()
         .filter(|frame| !frame.binding)
         .filter_map(|frame| frame.program.functions.get(frame.function()?))
-        .find(|function| function.name != "<block>" && !function.initializer)
-        .filter(|function| function.name != "__main__")
-        .map(|function| &function.trace_name);
+        .find(|function| function.name() != "<block>" && !function.initializer)
+        .filter(|function| function.name() != "__main__")
+        .and_then(crate::bytecode::Function::trace_name);
     std::iter::once((name, &program.source, offset)).chain(
         frames
             .iter()
@@ -3840,8 +3836,8 @@ fn trace_entries<'a>(
             .filter_map(move |(index, frame)| {
                 let owner = &frame.program.code.program;
                 let function = owner.functions.get(frame.function()?)?;
-                if function.name == "<block>"
-                    || function.name == "__main__"
+                if function.name() == "<block>"
+                    || function.name() == "__main__"
                     || function.initializer
                     || frame.binding
                 {
@@ -3853,7 +3849,7 @@ fn trace_entries<'a>(
                     .rev()
                     .find_map(frame_offset)
                     .unwrap_or((owner, function.offset));
-                Some((Some(&function.trace_name), &caller.source, at))
+                Some((function.trace_name(), &caller.source, at))
             }),
     )
 }
@@ -3904,11 +3900,20 @@ fn normalize_return(
     let Some(function) = returning.function() else {
         return Ok(value);
     };
-    let Some(ty) = program.functions.at(function)?.return_check else {
+    let definition = program.functions.at(function)?;
+    let Some(ty) = definition.return_check else {
         return Ok(value);
     };
-    let context = crate::types::Context::Return(&program.functions.at(function)?.trace_name);
-    match normalize_type(program, ctx, frames, storage, frame, (ty, context), value) {
+    let context = crate::types::Context::Return(definition.trace_label());
+    match normalize_type(
+        program,
+        ctx,
+        frames,
+        storage,
+        frame,
+        (ty as usize, context),
+        value,
+    ) {
         Ok(value) => Ok(value),
         Err(error) => Err(diagnose(program, frames.span(0, frame)?, function, error)),
     }
@@ -3932,7 +3937,7 @@ fn runtime_bound(
                 .program
                 .functions
                 .at(function)?
-                .local_names
+                .local_names(&frame.program)?
                 .iter()
                 .enumerate()
             {
@@ -4018,9 +4023,9 @@ fn property_type(
         if function
             .accessor
             .as_ref()
-            .is_some_and(|(field, setter)| field == name && *setter)
+            .is_some_and(|(field, setter)| field.as_ref() == name && *setter)
         {
-            function.params.first().and_then(|param| param.ty)
+            function.params(program)?.first().and_then(|param| param.ty)
         } else {
             None
         }
@@ -4030,8 +4035,8 @@ fn property_type(
             function
                 .accessor
                 .as_ref()
-                .filter(|(field, setter)| field == name && !setter)
-                .and(function.return_type)
+                .filter(|(field, setter)| field.as_ref() == name && !setter)
+                .and(function.return_type.map(|ty| ty as usize))
         })
     };
     Ok(ty)
@@ -4157,7 +4162,7 @@ fn resolve_type(
             let frame = frames.at(index)?;
             let function = frame.program.functions.at(frame.required_function()?)?;
             let mut found = None;
-            for (slot, candidate) in function.local_names.iter().enumerate() {
+            for (slot, candidate) in function.local_names(&frame.program)?.iter().enumerate() {
                 ctx.charge(1)?;
                 if let Some(value) = storage.locals.at(frame.local_base() + slot)? {
                     if let Some(value) =
@@ -4549,15 +4554,22 @@ fn undefined(
         let block = frame
             .function()
             .and_then(|function| frame.program.functions.get(function))
-            .is_some_and(|function| function.name == "<block>");
+            .is_some_and(|function| function.name() == "<block>");
         block.then_some(frame.parent()).flatten()
     });
     let locals = lexical.flat_map(|index| {
         let frame = frames.data.get(index);
         let local_base = frame.map_or(0, Frame::local_base);
         frame
-            .and_then(|frame| frame.program.functions.get(frame.function()?))
-            .map_or(&[][..], |function| function.local_names.as_slice())
+            .and_then(|frame| {
+                frame
+                    .program
+                    .functions
+                    .get(frame.function()?)?
+                    .local_names(&frame.program)
+                    .ok()
+            })
+            .unwrap_or_default()
             .iter()
             .enumerate()
             .filter(move |(slot, _)| {
@@ -4712,14 +4724,14 @@ fn receive_function(
     receiving: Receiving,
 ) -> Result<()> {
     let fun = program.functions.at(function)?;
-    let runs = receiving.runs_static(Some(fun.params.len()));
+    let runs = receiving.runs_static(Some(fun.parameter_count()));
     if runs {
         return enter_auto(program, ctx, frames, storage, function, base);
     }
     let member = program.members.at(receiving
         .member()
         .ok_or(violation("member access must have a member"))?)?;
-    Err(callable_member_error("function", &fun.name, member))
+    Err(callable_member_error("function", fun.name(), member))
 }
 
 /// The error for reading a host method for `receiving`.
@@ -4742,14 +4754,14 @@ fn enter_auto(
     base: usize,
 ) -> Result<()> {
     let fun = program.functions.at(function)?;
-    if fun.params.iter().any(|param| {
+    if fun.params(program)?.iter().any(|param| {
         !param.default
             && !matches!(
                 param.kind,
                 crate::syntax::ParamKind::Rest | crate::syntax::ParamKind::KeywordRest
             )
     }) {
-        return Err(callable_value_error(&fun.name, "function"));
+        return Err(callable_value_error(fun.name(), "function"));
     }
     enter(program, ctx, frames, storage, function, &[], base)
 }
@@ -4766,7 +4778,7 @@ fn enter(
     let fun = program.functions.at(function)?;
     let start = match fun.proven {
         _ if fun.plain => 0,
-        Some(start) => start,
+        Some(start) => start as usize,
         None => {
             let args = Arguments::from_values(ctx, args)?;
             return enter_arguments(program, ctx, frames, storage, function, args, base);
@@ -4776,14 +4788,24 @@ fn enter(
     if frames.data.len() >= ctx.options.limits.recursion {
         return recursion_exceeded(ctx);
     }
-    if args.len() != fun.params.len() {
-        return Err(call_arity_error(fun, args.len()));
+    if args.len() != fun.parameter_count() {
+        return Err(call_arity_error(fun.params(program)?, args.len()));
     }
-    let local_base = open_locals(ctx, program, storage, Some(function))?;
+    let local_base = open_locals(ctx, storage, fun.locals as usize)?;
     let pinned = programs::pin(ctx, storage, program.index)?;
-    for (param, arg) in fun.params.iter().zip(args) {
-        ctx.charge(1)?;
-        *storage.locals.at_mut(local_base + param.slot)? = Some(arg.clone());
+    if fun.proven.is_some() {
+        let parameters = storage
+            .locals
+            .span_mut(local_base, local_base + args.len())?;
+        for (slot, arg) in parameters.iter_mut().zip(args) {
+            ctx.charge(1)?;
+            *slot = Some(arg.clone());
+        }
+    } else {
+        for (param, arg) in fun.params(program)?.iter().zip(args) {
+            ctx.charge(1)?;
+            *storage.locals.at_mut(local_base + param.slot)? = Some(arg.clone());
+        }
     }
     // Built within the push, which spares the frame an intermediate copy.
     frames.push(
@@ -4804,9 +4826,9 @@ fn instance_context_error() -> Error {
 
 #[cold]
 #[inline(never)]
-fn call_arity_error(function: &crate::bytecode::Function, arguments: usize) -> Error {
+fn call_arity_error(params: &[crate::bytecode::Parameter], arguments: usize) -> Error {
     // Go names the first parameter left without an argument.
-    Error::argument(match function.params.get(arguments) {
+    Error::argument(match params.get(arguments) {
         Some(param) => format!("missing argument {}", param.name),
         None => "unexpected positional arguments".to_owned(),
     })
@@ -4884,7 +4906,7 @@ fn check_entry(
     let function = program
         .functions
         .at(frames.at(current)?.required_function()?)?;
-    for (index, param) in function.params.iter().enumerate() {
+    for (index, param) in function.params(program)?.iter().enumerate() {
         let Some(ty) = param.ty else {
             continue;
         };
@@ -4993,7 +5015,7 @@ fn receiving<'a>(
 ) -> Result<&'a crate::bytecode::Function> {
     let fun = program.functions.at(call.function)?;
     if fun.instance
-        && !matches!(&call.receiver, Some(Value(Kind::Instance(instance))) if fun.namespace.is_some_and(|namespace| program.namespace_matches(namespace, instance.class())))
+        && !matches!(&call.receiver, Some(Value(Kind::Instance(instance))) if fun.namespace().is_some_and(|namespace| program.namespace_matches(namespace, instance.class())))
     {
         return Err(Error::new(
             ErrorKind::Type,
@@ -5023,7 +5045,7 @@ fn bind(
         return recursion_exceeded(ctx);
     }
     let block = arguments.block;
-    let binding = Binding::new(ctx, &fun.params, arguments)?;
+    let binding = Binding::new(ctx, fun.params(program)?, arguments)?;
     let mut frame = new_frame(ctx, program, storage, Some(function), base)?;
     frame.home = (function != 0 && !fun.initializer).then_some(narrow(frames.data.len())?);
     frame.checked = checked;
@@ -5038,7 +5060,7 @@ fn bind(
         parameters.data.push(binding);
         frame.binding = true;
     } else {
-        for (i, param) in fun.params.iter().enumerate() {
+        for (i, param) in fun.params(program)?.iter().enumerate() {
             *storage.locals.at_mut(frame.local_base() + param.slot)? = binding.value(ctx, i)?;
         }
     }
@@ -5086,23 +5108,18 @@ fn new_frame(
     function: Option<usize>,
     base: usize,
 ) -> Result<Frame> {
-    let local_base = open_locals(ctx, program, storage, function)?;
+    let locals = match function {
+        Some(index) => program.functions.at(index)?.locals as usize,
+        None => 0,
+    };
+    let local_base = open_locals(ctx, storage, locals)?;
     let pinned = programs::pin(ctx, storage, program.index)?;
     Ok(Frame::new(pinned, storage, function, base, local_base)?)
 }
 
 /// Adds a function's unbound locals to storage, returning where they start.
-fn open_locals(
-    ctx: &mut CallContext,
-    program: &Program,
-    storage: &mut Storage,
-    function: Option<usize>,
-) -> Result<usize> {
+fn open_locals(ctx: &mut CallContext, storage: &mut Storage, locals: usize) -> Result<usize> {
     let local_base = storage.locals.data.len();
-    let locals = match function {
-        Some(index) => program.functions.at(index)?.locals,
-        None => 0,
-    };
     let Some(capacity) = local_base.checked_add(locals) else {
         return ctx.fail(ErrorKind::Memory, "allocation size overflow");
     };
@@ -5245,7 +5262,11 @@ fn file_bypassed(
     for bypass in &storage.bypasses.data {
         if let Bypass::File(owner, function, slot) = *bypass {
             if owner == program.index {
-                let local = program.functions.at(function)?.local_names.at(slot)?;
+                let local = program
+                    .functions
+                    .at(function)?
+                    .local_names(program)?
+                    .at(slot)?;
                 ctx.work_bytes(local.len().max(name.len()))?;
                 if local == name {
                     return Ok(true);
@@ -5285,9 +5306,13 @@ fn resolve_slot(
         .functions
         .at(resolving.required_function()?)?;
     if function.initializer && storage.locals.at(own)?.is_none() {
-        if let Some(slot) =
-            namespaces::ambient_slot(ctx, frames, storage, frame, function.local_names.at(slot)?)?
-        {
+        if let Some(slot) = namespaces::ambient_slot(
+            ctx,
+            frames,
+            storage,
+            frame,
+            function.local_names(&resolving.program)?.at(slot)?,
+        )? {
             return Ok(if skip && bypassed(ctx, storage, slot)? {
                 usize::MAX
             } else {
@@ -5311,21 +5336,18 @@ fn resolve_slot(
             .program
             .functions
             .at(resolving.required_function()?)?
-            .captures
-            .get(slot)
-            .copied()
-            .flatten()
+            .capture(&resolving.program, slot)
         else {
             return Ok(if skip { usize::MAX } else { own });
         };
-        for _ in 0..=capture.depth {
+        for _ in 0..capture.hops() {
             ctx.charge(1)?;
             frame = frames
                 .at(frame)?
                 .parent()
                 .ok_or(violation("captured local must have a parent frame"))?;
         }
-        slot = capture.slot;
+        slot = capture.slot();
     }
 }
 

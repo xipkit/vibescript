@@ -24,13 +24,14 @@ pub(super) fn run(
     if program.file {
         return Ok(());
     }
+    let instructions = function.instructions(program)?;
     // Root bindings, such as a capability's name, and host globals take the
     // place of a local that no slot binds, which the general loop resolves.
     let shadowed = !storage.bindings.buffer.data.is_empty()
         || !ctx.options.globals.is_empty()
         || !ctx.options.capabilities.is_empty();
     loop {
-        match *function.code.at(frame.ip)? {
+        match *instructions.at(frame.ip)? {
             Op::Nil => {
                 step(ctx, frame)?;
                 push(ctx, stack, Value::nil())?;
@@ -168,14 +169,14 @@ pub(super) fn run(
                     None => ops::binary(ctx, op.name(), a, b)?,
                 };
                 if let Kind::Bool(value) = value.0 {
-                    match *function.code.at(frame.ip)? {
+                    match *instructions.at(frame.ip)? {
                         Op::Dup => {
                             if let [
                                 Op::Dup,
                                 branch @ (Op::JumpFalse(_) | Op::JumpTrue(_)),
                                 Op::Pop,
                                 ..,
-                            ] = function.code.tail(frame.ip)?
+                            ] = instructions.tail(frame.ip)?
                             {
                                 let (target, taken) = match *branch {
                                     Op::JumpFalse(target) => (target, !value),
@@ -231,12 +232,12 @@ pub(super) fn run(
                 if matches!(
                     stack.at(stack.data.len() - n as usize - 1)?.0,
                     Kind::Instance(_)
-                ) || (ctx.has_exports && !function.plain_values.contains(frame.ip))
+                ) || (ctx.has_exports && !function.plain_value(program, frame.ip))
                 {
                     return Ok(());
                 }
                 step(ctx, frame)?;
-                index(ctx, function, frame, storage, stack, n as usize)?;
+                index(ctx, instructions, frame, storage, stack, n as usize)?;
             }
             Op::IndexLiteral(slot) => {
                 if !index_literal(ctx, program, function, frame, stack, slot as usize)? {
@@ -251,8 +252,8 @@ pub(super) fn run(
                 // Exported values need their arguments and result checked,
                 // unless the checker proved them plain.
                 let checked = ctx.has_exports
-                    && !(function.plain_values.contains(frame.ip)
-                        && function.plain_inputs.contains(frame.ip));
+                    && !(function.plain_value(program, frame.ip)
+                        && function.plain_input(program, frame.ip));
                 if checked || !direct(ctx, program, frame, stack, site, n as usize)? {
                     return Ok(());
                 }
@@ -305,7 +306,7 @@ pub(super) fn run(
             Op::BlockArg(index, autosplat) => {
                 // Exported values need their depth checked when read, unless
                 // the checker proved the block's parameters plain.
-                if ctx.has_exports && !function.plain_values.contains(frame.ip) {
+                if ctx.has_exports && !function.plain_value(program, frame.ip) {
                     return Ok(());
                 }
                 step(ctx, frame)?;
@@ -314,7 +315,7 @@ pub(super) fn run(
                 // Plain block parameters already have their own shadowed slot.
                 // Keep each instruction's charge and location, while avoiding
                 // the temporary operand and the Store/Pop dispatches.
-                if let [Op::Store(slot), Op::Pop, ..] = function.code.tail(frame.ip)? {
+                if let [Op::Store(slot), Op::Pop, ..] = instructions.tail(frame.ip)? {
                     let slot = frame.local_base() + *slot as usize;
                     if storage.locals.at(slot)?.is_some() {
                         step(ctx, frame)?;
@@ -327,7 +328,7 @@ pub(super) fn run(
                 push(ctx, stack, value)?;
             }
             Op::IterNext => {
-                let plain = !ctx.has_exports || function.plain_values.contains(frame.ip);
+                let plain = !ctx.has_exports || function.plain_value(program, frame.ip);
                 step(ctx, frame)?;
                 iterate(ctx, frame, storage, stack, plain)?;
             }
@@ -442,7 +443,7 @@ fn finish_pooled(
         discard(value);
         value = Value::nil();
     }
-    if ctx.has_exports && !function.plain_values.contains(frame.ip - 1) {
+    if ctx.has_exports && !function.plain_value(&frame.program, frame.ip - 1) {
         crate::exports::check(ctx, &value)?;
     }
     while stack.data.len() > frame.base() {
@@ -570,7 +571,7 @@ fn special_value(ctx: &mut CallContext, value: &Value) -> Result<Value> {
 
 #[inline]
 fn instruction(program: &Program, function: &Function, frame: &Frame) -> Access<Extended> {
-    let Op::Extended(index) = *function.code.at(frame.ip)? else {
+    let Op::Extended(index) = *function.instructions(program)?.at(frame.ip)? else {
         return Err(violation("outlined instruction expected"));
     };
     Ok(*program.extended.at(index)?)
@@ -630,7 +631,7 @@ fn mutate(
     };
     // Only direct array updates, which need no scan of their
     // result, run here.
-    let direct = !(ctx.has_exports && !function.plain_values.contains(frame.ip))
+    let direct = !(ctx.has_exports && !function.plain_value(program, frame.ip))
         && updatable(storage.addresses.top()?, site, false);
     if !direct {
         return Ok(false);
@@ -754,7 +755,7 @@ fn index_literal(
     };
     if hash.object
         || hash.tag != crate::hash::Tag::None
-        || (ctx.has_exports && !function.plain_values.contains(frame.ip))
+        || (ctx.has_exports && !function.plain_value(program, frame.ip))
     {
         return Ok(false);
     }
@@ -774,7 +775,7 @@ fn index_literal(
 #[inline(never)]
 fn index(
     ctx: &mut CallContext,
-    function: &Function,
+    instructions: &[Op],
     frame: &mut Frame,
     storage: &mut Storage,
     stack: &mut Buffer<Value>,
@@ -790,7 +791,7 @@ fn index(
     };
     if matches!(value.0, Kind::Host(_))
         && matches!(root.0, Kind::Hash(_))
-        && matches!(function.code.get(frame.ip), Some(Op::CallValue))
+        && matches!(instructions.get(frame.ip), Some(Op::CallValue))
     {
         // `receiver[:name](...)` keeps its root for the host method.
         let receiver = root.clone();
@@ -1061,7 +1062,7 @@ fn target(
     if function.initializer {
         return Ok(None);
     }
-    Ok(match function.captures.get(local).copied().flatten() {
+    Ok(match function.capture(&frame.program, local) {
         None => Some((own, 0)),
         Some(capture) => Some(captured(outer, frame, storage, own, capture)?),
     })
@@ -1081,18 +1082,18 @@ fn captured(
     let mut hops = 0;
     let mut current = frame;
     loop {
-        for _ in 0..=capture.depth {
+        for _ in 0..capture.hops() {
             hops += 1;
             current = outer.at(current
                 .parent()
                 .ok_or(violation("capture must have a parent frame"))?)?;
         }
-        let slot = current.local_base() + capture.slot;
+        let slot = current.local_base() + capture.slot();
         if storage.locals.at(slot)?.is_some() {
             return Ok((slot, hops));
         }
         let function = current.program.functions.at(current.required_function()?)?;
-        match function.captures.get(capture.slot).copied().flatten() {
+        match function.capture(&current.program, capture.slot()) {
             Some(next) => capture = next,
             None => return Ok((own, hops)),
         }

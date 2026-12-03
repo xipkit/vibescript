@@ -144,10 +144,10 @@ impl<'x> Compiling<'_, 'x> {
                 c.emit(Op::CallMember(site));
                 if let Some(skip) = skip {
                     let done = c.emit(Op::Jump(0));
-                    let end = c.code.len();
+                    let end = c.instructions.code.len();
                     c.patch(skip, end)?;
                     c.emit(Op::CallValue);
-                    let end = c.code.len();
+                    let end = c.instructions.code.len();
                     c.patch(done, end)?;
                 }
             }
@@ -171,14 +171,14 @@ impl<'x> Compiling<'_, 'x> {
                     c.constant(shape)?;
                     c.emit(Op::CallValue);
                     let done = c.emit(Op::Jump(0));
-                    let end = c.code.len();
+                    let end = c.instructions.code.len();
                     c.patch(guard, end)?;
                     done
                 };
                 // A shape's fallback is a bare name, so this recursion stays shallow.
                 framed(self.work, self.call_target(fallback, arguments))?.await?;
                 let mut c = self.c();
-                let end = c.code.len();
+                let end = c.instructions.code.len();
                 c.patch(done, end)?;
             }
             _ => {

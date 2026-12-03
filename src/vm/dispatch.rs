@@ -31,7 +31,7 @@ pub(super) fn member(
             .program
             .functions
             .at(block.function())?
-            .block_arity;
+            .block_arity as usize;
         if let Some(iteration) = members::direct::start_block(
             ctx,
             call.site.iteration,
@@ -262,7 +262,7 @@ fn invoke(
                 .program
                 .functions
                 .at(block.function())?
-                .block_arity,
+                .block_arity as usize,
         ),
         None => None,
     };

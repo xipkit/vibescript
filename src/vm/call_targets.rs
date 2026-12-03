@@ -17,7 +17,7 @@ pub(super) fn identifier(
     let name = program.members.at(index)?;
     let frame = frames.at(current)?;
     let namespace = match frame.function() {
-        Some(f) => frame.program.functions.at(f)?.namespace,
+        Some(f) => frame.program.functions.at(f)?.namespace(),
         None => None,
     };
     if let Some(Some(value)) = storage.locals.data.get(slot) {

@@ -301,6 +301,10 @@ fn nested_blocks_use_the_active_call_stack_and_to_s_uses_its_source_expression()
     check_position(&error, source, source.rfind("//").unwrap());
     let call = &error.diagnostic.as_ref().unwrap().frames[1];
     assert_eq!(&*call.function, "to_s");
+    assert!(Arc::ptr_eq(
+        &error.diagnostic.as_ref().unwrap().frames[0].function,
+        &call.function
+    ));
     assert_eq!(
         call.position,
         Position {

@@ -174,7 +174,7 @@ fn open<'a>(
                 .program
                 .functions
                 .get(function.index)
-                .map_or("", |function| function.name.as_str())
+                .map_or("", |function| function.name())
         ),
         (Kind::Builtin(builtin), Mode::Display) => write!(f, "<builtin {}>", builtin.name()),
         (Kind::Offset(offset), Mode::Display) => write!(f, "<builtin {}>", offset.name()),
@@ -278,7 +278,7 @@ end
             .program
             .functions
             .iter()
-            .position(|function| function.name == "helper")
+            .position(|function| function.name() == "helper")
             .unwrap();
         let function = crate::exports::Function::new(&mut ctx, code, environment, helper).unwrap();
         assert_eq!(

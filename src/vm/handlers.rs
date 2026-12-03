@@ -342,7 +342,7 @@ fn declare(
             let name = program
                 .functions
                 .at(owner.required_function()?)?
-                .local_names
+                .local_names(program)?
                 .at(slot)?;
             file_bindings::declare(program, ctx, storage, name)?;
         } else if !requires::local(ctx, frames, storage, frame, slot, resolved)? {
@@ -697,7 +697,7 @@ pub(super) fn class_constant_bound(
     let frame = frames.at(current)?;
     let program = &frame.program;
     let module = match frame.function() {
-        Some(f) => program.functions.at(f)?.namespace,
+        Some(f) => program.functions.at(f)?.namespace(),
         None => None,
     };
     if let Some(module) = module {
@@ -759,7 +759,7 @@ pub(super) fn guard_loop(
     for (index, frame) in frames.data.iter().enumerate().rev() {
         ctx.charge(1)?;
         let block = match frame.function() {
-            Some(i) => frame.program.functions.at(i)?.name == "<block>",
+            Some(i) => frame.program.functions.at(i)?.name() == "<block>",
             None => true,
         };
         if has_loops(frames, storage, index) || block {
@@ -786,7 +786,7 @@ fn invalid_loop_control(
     let mut crosses_block = false;
     for (index, f) in frames.span(0, frame)?.iter().enumerate() {
         let block = match f.function() {
-            Some(i) => f.program.functions.at(i)?.name == "<block>",
+            Some(i) => f.program.functions.at(i)?.name() == "<block>",
             None => true,
         };
         if has_loops(frames, storage, index) || block {
@@ -941,7 +941,7 @@ pub(super) fn apply_control(
                     if function.initializer {
                         Some(
                             function
-                                .namespace
+                                .namespace()
                                 .ok_or(violation("initializer must have a namespace"))?,
                         )
                     } else {

@@ -173,7 +173,11 @@ impl Execution {
                     .or_insert_with(|| value.clone());
             }
         }
-        let names = &code.program.functions.at(entry)?.local_names;
+        let names = code
+            .program
+            .functions
+            .at(entry)?
+            .local_names(&code.program)?;
         for (slot, value) in locals.data {
             bindings.insert(names.at(slot)?.clone(), value);
         }
@@ -302,7 +306,7 @@ pub(super) fn capture_root_locals(
 ) -> Result<()> {
     let function = frame.program.functions.at(frame.required_function()?)?;
     let mut captured = Buffer::empty();
-    for (slot, name) in function.local_names.iter().enumerate() {
+    for (slot, name) in function.local_names(&frame.program)?.iter().enumerate() {
         ctx.charge(1)?;
         if name.is_empty() || name.starts_with('\0') {
             continue;
