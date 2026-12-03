@@ -134,6 +134,8 @@ def main():
         "command": sys.argv,
         "binary_sha256": {name: hashlib.sha256((out / name).read_bytes()).hexdigest() for name in ["timing", "allocations", "vibes-stripped"]},
     }
+    if sys.platform.startswith("linux"):
+        environment["cpu_affinity"] = sorted(os.sched_getaffinity(0))
     (out / "environment.json").write_text(json.dumps(environment, indent=2) + "\n")
     summary = summarize(samples, stripped.stat().st_size, paired=baseline is not None)
     (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
@@ -143,6 +145,8 @@ def main():
         for key in ["calls", "source_bytes"]:
             assert previous["workload"][key] == summary["workload"][key], "baseline workload differs"
         baseline_environment["measurement_command"] = sys.argv
+        if "cpu_affinity" in environment:
+            baseline_environment["measurement_cpu_affinity"] = environment["cpu_affinity"]
         (out / "baseline/environment.json").write_text(json.dumps(baseline_environment, indent=2) + "\n")
         (out / "baseline/summary.json").write_text(json.dumps(previous, indent=2) + "\n")
     print(json.dumps(summary, indent=2))
