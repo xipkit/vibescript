@@ -548,6 +548,16 @@ impl Addresses {
         // A handler or type guard can observe a rejected update. Keep the binding
         // intact until publication; otherwise transfer ownership for in-place writes.
         if bindings.guard.is_none() && !bindings.recover {
+            if let Root::Local(slot) = root
+                && path_len == 0
+                && self.items.data.is_empty()
+            {
+                let binding = bindings.locals.at_mut(slot)?;
+                *binding = None;
+                let (updated, result) = action(ctx, value)?;
+                *binding = Some(updated);
+                return Ok(result);
+            }
             bindings.set(ctx, &root, None)?;
         }
         let pending = &mut self.items.data;
