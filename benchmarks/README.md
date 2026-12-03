@@ -35,6 +35,35 @@ log workload and construction/access controls before and after sharing fixed
 keys and empty fields. `scripts/bench_match_data.py` reproduces its paired
 SIMD/portable measurements with separate timing and allocator binaries.
 
+## Adding core benchmark cases
+
+Each workload added to `benchmark_cases()` in `scripts/fixtures.py` also adds
+two cases to the `conformance` corpus. Give the workload an independent
+`expected` result and list both exact case IDs in a `cases.json` file. For a
+workload named `new_workload`, use this selector.
+
+```json
+{"conformance": ["new_workload/metered", "new_workload/unlimited"]}
+```
+
+From the repository root, record the selected cases using the workflow in the
+[golden corpora guide](../tests/golden/README.md).
+
+```sh
+python3 scripts/golden.py --record --corpus conformance --cases cases.json
+```
+
+On the same machine, build the portable harness and check the selected
+observations and accounting counters against the recording.
+
+```sh
+./scripts/cargo build --locked --offline --workspace --profile gate --no-default-features --example golden
+python3 scripts/golden.py --no-build --corpus conformance --cases cases.json --strict-counters
+```
+
+Commit both `tests/golden/conformance.jsonl` and
+`tests/golden/conformance.counters.jsonl.gz` with the fixture change.
+
 ## Service footprint
 
 `scripts/footprint.py` measures a fresh embedding process at startup, after
