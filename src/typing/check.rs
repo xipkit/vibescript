@@ -3269,8 +3269,8 @@ impl<'a> Checker<'a> {
             || self.program.enum_names.contains_key(name.as_str())
             || self.program.functions.contains_key(name.as_str())
             || self.program.hosts.contains_key(name.as_str())
-            || super::sigs::index().module(name).is_some()
-            || super::sigs::index().globals.contains_key(name.as_str());
+            || crate::signatures::builtins::module_index(name).is_some()
+            || crate::signatures::builtins::functions(name).is_some();
         if reserved {
             self.report(Diagnostic::error(
                 Code::LOCAL_TYPE_CHANGED,

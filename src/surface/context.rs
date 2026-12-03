@@ -2,6 +2,7 @@
 //! declarations, the locals in scope, and the edits made so far.
 
 use super::{Rewrite, Rule, edits::Edits, parse, syntax::*};
+use crate::signatures::builtins;
 use crate::tooling::TokenKind;
 use std::collections::{HashMap, HashSet};
 
@@ -39,26 +40,13 @@ pub fn literal_type(surface: &Surface<'_>, expr: &Expr) -> Option<&'static str> 
 /// a member the signature table or the rename table has on hashes or on
 /// every value, except `string`, which a hash always read as a field.
 pub fn hash_method(name: &str) -> bool {
-    static TABLE: std::sync::OnceLock<HashSet<&'static str>> = std::sync::OnceLock::new();
-    let table = TABLE.get_or_init(|| {
-        crate::signatures::table()
-            .items
-            .iter()
-            .filter_map(|item| match item {
-                crate::signatures::Item::Class(class) if matches!(class.base(), "hash" | "T") => {
-                    Some(class.members.iter().map(|member| member.name()))
-                }
-                _ => None,
-            })
-            .flatten()
-            .collect()
-    });
     matches!(name, "to_s" | "as")
-        || table.contains(name)
+        || builtins::declares("hash", name)
+        || builtins::declares("T", name)
         || name != "string"
             && super::patterns::patterns().iter().any(|pattern| {
                 pattern.callee == super::patterns::Callee::Member
-                    && matches!(pattern.receiver.as_str(), "hash" | "T")
+                    && matches!(pattern.receiver, "hash" | "T")
                     && pattern.name == name
             })
 }
@@ -425,20 +413,25 @@ pub fn namespace_name(name: &str) -> bool {
 
 /// Whether a builtin namespace member can be called without arguments.
 pub fn namespace_member_takes_no_arguments(namespace: &str, member: &str) -> bool {
-    let table = crate::signatures::table();
     let namespace = if namespace == "Regexp" {
         "Regex"
     } else {
         namespace
     };
-    table.module(namespace).is_some_and(|module| {
-        module.named(member).any(|member| match member {
-            crate::signatures::Member::Function(function) => function.params.iter().all(|param| {
-                param.optional || param.kind != crate::signatures::ParamKind::Positional
-            }),
-            _ => false,
+    builtins::module_index(namespace)
+        .and_then(|index| builtins::MODULES.get(index))
+        .is_some_and(|module| {
+            module
+                .members
+                .iter()
+                .filter(|m| m.name() == member)
+                .any(|member| match member {
+                    builtins::Member::Function(function) => function.params.iter().all(|param| {
+                        param.optional || param.kind != crate::signatures::ParamKind::Positional
+                    }),
+                    _ => false,
+                })
         })
-    })
 }
 
 /// An expression that is safe to repeat: a local, instance variable, `self`

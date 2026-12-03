@@ -488,7 +488,9 @@ impl<'a> Checker<'a> {
         if let Some(&id) = self.program.enum_names.get(name) {
             return Some(self.types.intern(Kind::EnumType(id)));
         }
-        if let Some(index) = sigs::index().module(name) {
+        if let Some(index) = crate::signatures::builtins::module_index(name)
+            .and_then(|index| u32::try_from(index).ok())
+        {
             return Some(self.types.intern(Kind::Builtin(index)));
         }
         self.constants.get(&(None, self.copy(name))).copied()

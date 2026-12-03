@@ -38,31 +38,36 @@ impl Rename {
         let Replacement::Rewrite(template) = &self.replacement else {
             return None;
         };
-        let arguments = self
-            .pattern
-            .get(self.pattern.find('(').unwrap_or(self.pattern.len())..)?;
-        let (namespace, rest) = match template.strip_prefix("$x.") {
-            Some(rest) => (None, rest),
-            None if self.receiver == "global" && !template.contains('.') => {
-                (None, template.as_str())
-            }
-            None => {
-                let (namespace, rest) = template.split_once('.')?;
-                if !namespace.starts_with(|c: char| c.is_ascii_uppercase()) {
-                    return None;
-                }
-                (Some(namespace), rest)
-            }
-        };
-        let end = rest.find('(').unwrap_or(rest.len());
-        let name = rest.get(..end)?;
-        let plain = !name.is_empty()
-            && name
-                .trim_end_matches(['?', '!'])
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_');
-        (plain && rest.get(end..) == Some(arguments)).then_some((namespace, name))
+        canonical(&self.receiver, &self.pattern, template)
     }
+}
+
+/// Recognizes replacements that keep the same receiver and arguments.
+pub(super) fn canonical<'a>(
+    receiver: &str,
+    pattern: &str,
+    template: &'a str,
+) -> Option<(Option<&'a str>, &'a str)> {
+    let arguments = pattern.get(pattern.find('(').unwrap_or(pattern.len())..)?;
+    let (namespace, rest) = match template.strip_prefix("$x.") {
+        Some(rest) => (None, rest),
+        None if receiver == "global" && !template.contains('.') => (None, template),
+        None => {
+            let (namespace, rest) = template.split_once('.')?;
+            if !namespace.starts_with(|c: char| c.is_ascii_uppercase()) {
+                return None;
+            }
+            (Some(namespace), rest)
+        }
+    };
+    let end = rest.find('(').unwrap_or(rest.len());
+    let name = rest.get(..end)?;
+    let plain = !name.is_empty()
+        && name
+            .trim_end_matches(['?', '!'])
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_');
+    (plain && rest.get(end..) == Some(arguments)).then_some((namespace, name))
 }
 
 const RENAMES: &str = include_str!("renames.txt");
