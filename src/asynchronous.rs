@@ -67,6 +67,7 @@ impl Runner {
         keywords: Vec<(String, Value)>,
         mut options: CallOptions,
     ) -> Result<Outcome> {
+        options.validate()?;
         options.cancellation = options.cancellation.child_token();
         let _guard = CancelOnDrop(options.cancellation.clone());
         let mut future = pin!(crate::vm::asynchronous::call(

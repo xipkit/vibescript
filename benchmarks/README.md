@@ -99,6 +99,8 @@ The [performance improvement roadmap](roadmap.md) charts prioritized memory and
 runtime optimization lanes (`VIBE-212`–`VIBE-223`) from current baselines.
 The [script frame return design](script-frame-returns.md) isolates the cost of direct
 calls and ordinary returns on M4 and Intel for the R2 follow-up.
+The [no-accounting report](no-accounting.md) compares unlimited execution with and
+without step/memory counters (`--no-accounting`, `scripts/bench_no_accounting.py`).
 
 ## History
 

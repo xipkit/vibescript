@@ -13,7 +13,7 @@ use std::{
 use vibescript::tooling::{self, ItemKind};
 use vibescript::{CallOptions, Engine, Error, ErrorKind, Limits, ModuleConfig, Script, Value};
 
-const FLAGS: [Flag; 8] = [
+const FLAGS: [Flag; 9] = [
     Flag::new(
         &["function"],
         Kind::String,
@@ -38,6 +38,11 @@ const FLAGS: [Flag; 8] = [
     profiles::FLAGS[1],
     profiles::FLAGS[2],
     profiles::FLAGS[3],
+    Flag::new(
+        &["no-accounting"],
+        Kind::Bool,
+        "disable step and memory accounting counters (requires unlimited step and memory quotas)",
+    ),
 ];
 
 pub const SPEC: Spec = Spec {
@@ -65,6 +70,7 @@ pub struct Invocation {
     pub module_dirs: Vec<PathBuf>,
     pub arguments: Vec<Value>,
     pub limits: Limits,
+    pub accounting: bool,
 }
 
 /// Runs `vibes run` with the arguments after the command name.
@@ -74,6 +80,12 @@ pub fn command(args: &[OsString]) -> Result<(), String> {
         Outcome::Parsed(flags) => flags,
     };
     let limits = profiles::resolve(&flags).map_err(|error| format!("vibes run: {error}"))?;
+    let accounting = !flags.bool("no-accounting");
+    if !accounting && (limits.steps.is_some() || limits.memory_bytes.is_some()) {
+        return Err(
+            "vibes run: --no-accounting requires unlimited step and memory quotas".to_owned(),
+        );
+    }
     let module_paths = flags.strings("module-path");
     if let Some(snippet) = flags.value("e") {
         if flags.bool("watch") {
@@ -86,7 +98,7 @@ pub fn command(args: &[OsString]) -> Result<(), String> {
             return Err("vibes run: -e does not accept positional arguments".to_owned());
         }
         let snippet = String::from_utf8_lossy(&compat::bytes(snippet)).into_owned();
-        return evaluate(&snippet, &module_paths, limits);
+        return evaluate(&snippet, &module_paths, limits, accounting);
     }
     let Some((script, arguments)) = flags.positionals.split_first() else {
         return Err("vibes run: script path required".to_owned());
@@ -105,6 +117,7 @@ pub fn command(args: &[OsString]) -> Result<(), String> {
             .map(|argument| Value::bytes(compat::bytes(argument).into_owned()))
             .collect(),
         limits,
+        accounting,
     };
     if flags.bool("watch") {
         return watch::watch(
@@ -173,7 +186,7 @@ pub fn execute(invocation: &Invocation, out: &Sink, err: &Sink) -> Result<(), St
             return Err(text);
         }
     }
-    let options = options(invocation.limits.clone());
+    let options = options_with_accounting(invocation.limits.clone(), invocation.accounting);
     let outcome = script
         .call(function, &invocation.arguments, options)
         .map_err(|error| format!("execution failed: {}", render::error(&error, None)))?;
@@ -211,16 +224,27 @@ fn has_top_level_statements(script: &Script) -> Result<bool, String> {
 
 /// Call options with the given limits and the process interrupt token.
 pub fn options(limits: Limits) -> CallOptions {
+    options_with_accounting(limits, true)
+}
+
+/// Call options with the given limits, accounting mode, and interrupt token.
+pub fn options_with_accounting(limits: Limits, accounting: bool) -> CallOptions {
     CallOptions {
         limits,
         cancellation: signal::token(),
+        accounting,
         ..CallOptions::default()
     }
 }
 
 /// Evaluates `-e`: a snippet whose top-level statements run, with the
 /// working directory as its first module root.
-fn evaluate(snippet: &str, module_paths: &[OsString], limits: Limits) -> Result<(), String> {
+fn evaluate(
+    snippet: &str,
+    module_paths: &[OsString],
+    limits: Limits,
+    accounting: bool,
+) -> Result<(), String> {
     if compat::trim_space(snippet).is_empty() {
         return Err("vibes run: -e requires a non-empty snippet".to_owned());
     }
@@ -232,7 +256,7 @@ fn evaluate(snippet: &str, module_paths: &[OsString], limits: Limits) -> Result<
     let script = engine
         .compile(snippet)
         .map_err(|error| compile_failure(&error, snippet, "<eval>", Some(snippet)))?;
-    let options = options(limits);
+    let options = options_with_accounting(limits, accounting);
     let outcome = script
         .run(options)
         .map_err(|error| format!("execution failed: {}", render::error(&error, Some(snippet))))?;

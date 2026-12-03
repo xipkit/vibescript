@@ -89,6 +89,7 @@ impl Execution {
         args: &[Value],
         keywords: &[(String, Value)],
     ) -> Result<()> {
+        self.context.options.validate()?;
         self.context.checkpoint()?;
         self.function = *script.inner.code.program.names.get(name).ok_or_else(|| {
             crate::members::suggest::missing_function(
