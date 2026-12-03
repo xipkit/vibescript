@@ -115,3 +115,5 @@ casing and ASCII controls on SIMD and portable builds while preserving step and
 memory accounting. The [x86_64 downcase placement report](downcase-placement/README.md)
 separates code placement from code changes with relinked layouts on Linux, and
 stops ASCII case mapping from rescanning its input.
+The [portable substring placement report](substring-placement/README.md)
+measures the effect of moving the scalar `include?` loop on Shannon.
