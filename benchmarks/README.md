@@ -11,6 +11,12 @@ python3 scripts/compare.py --baseline DIR --rounds 12
 python3 scripts/compare.py --cases '^json_transform/' --cases '^glue_orders/' --rounds 8   # chosen core cases
 ```
 
+For timing comparisons on Apple silicon, use `--rounds 32 --target-ms 19`.
+All builds use the same launch padding within a round, and the padding changes
+between rounds to vary the stack position. On the Apple M4, timings vary enough
+with stack position that eight rounds can give noisy medians. The shorter target
+keeps the total target time per case close to that of eight rounds.
+
 Every build is an offline release build with thin LTO and one codegen unit. Each workload runs with step and memory limits enabled (`/metered`) and unset (`/unlimited`); both modes still record accounting counters. Pilot runs choose one iteration count per case, shared by every build, so that the slowest build takes about `--target-ms`. The rounds rotate the build order so that each build takes every position equally often; the round count must therefore be a multiple of the number of builds. Compilation and output encoding are outside the timer; argument import and execution are inside, and the final timed output is checked against the validated one. Separate binaries built with the `allocation-stats` feature count allocation volume per call. A fresh process per case measures peak resident set size through Python's child-resource accounting on macOS and Linux. RSS includes the harness, compilation, arguments, output encoding and repeated calls; it is not the call's tracked memory counter.
 
 The JSON suite in `scripts/json_fixtures.py` covers roughly 1 KB, 16 KB, 256 KB and 1 MB API responses, typed packets and arrays of records, filtering/projecting records into JSON requests, and medium/large nested output. Its independently computed expectations participate in validation without adding cases to the recorded golden corpora. Summaries include time, allocation count and volume, logical steps, peak and retained tracked bytes, and per-case process RSS.
