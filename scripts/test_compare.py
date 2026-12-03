@@ -337,13 +337,40 @@ class ValidationTests(unittest.TestCase):
 
 
 class MeasurementReportTests(unittest.TestCase):
+    def test_invoke_passes_padding_to_the_child_and_saves_it_on_every_sample(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            original = "existing padding"
+            for padding_bytes in (0, 528):
+                with self.subTest(padding_bytes=padding_bytes), \
+                     patch.dict(compare.os.environ, {"VIBESCRIPT_COMPARE_PADDING": original}), \
+                     patch.object(compare, "run") as run:
+                    raw_samples = [record("first"), record("second")]
+
+                    def write_records(cmd, *, stdout, **kwargs):
+                        for sample in raw_samples:
+                            stdout.write(json.dumps(sample) + "\n")
+
+                    run.side_effect = write_records
+                    path = out / "round-00-rust-portable.jsonl"
+                    samples = compare.invoke("rust-portable", out / "inputs.json", 0, "timing", path,
+                                             padding_bytes=padding_bytes)
+
+                    command = run.call_args.args[0]
+                    self.assertEqual(command[0], out / "compare-runner")
+                    self.assertEqual(len(run.call_args.kwargs["env"]["VIBESCRIPT_COMPARE_PADDING"]), padding_bytes)
+                    self.assertEqual(compare.os.environ["VIBESCRIPT_COMPARE_PADDING"], original)
+                    expected = [{**sample, "padding_bytes": padding_bytes} for sample in raw_samples]
+                    self.assertEqual(samples, expected)
+                    self.assertEqual([json.loads(line) for line in path.read_text().splitlines()], expected)
+
     def test_measure_saves_and_prints_each_binary_and_warns_only_when_unreliable(self):
         for noisy in (False, True):
             with self.subTest(noisy=noisy), tempfile.TemporaryDirectory() as directory:
                 out = Path(directory)
                 names = [f"case-{index}" for index in range(20)]
 
-                def invoke(variant, fixtures, iterations, mode, path):
+                def invoke(variant, fixtures, iterations, mode, path, *, padding_bytes=None):
                     records = []
                     for index, case in enumerate(json.loads(fixtures.read_text())):
                         timing = 100
@@ -364,6 +391,7 @@ class MeasurementReportTests(unittest.TestCase):
                     compare.measure(out, 8, 1, {name: "digest" for name in names}, cases, selection)
 
                 summary = json.loads((out / "summary.json").read_text())
+                self.assertEqual(summary["round_padding_bytes"], [0, 528, 1056, 1584, 2112, 2640, 3168, 3696])
                 self.assertEqual(summary["selection"], {"suite": "core", "patterns": [], "case_count": 20,
                                                         "suite_case_count": 20, "partial": False})
                 portable = summary["timing_reliability"]["rust-portable"]
@@ -391,7 +419,7 @@ class MeasurementReportTests(unittest.TestCase):
             chosen = ["json_transform/metered", "json_transform/unlimited", "glue_orders/metered", "glue_orders/unlimited"]
             timed, measured = [], []
 
-            def invoke(variant, fixtures, iterations, mode, path):
+            def invoke(variant, fixtures, iterations, mode, path, *, padding_bytes=None):
                 names = [case["name"] for case in json.loads(fixtures.read_text())]
                 timed.append((path.name, names))
                 return [record(name) for name in names]
@@ -433,8 +461,13 @@ class MeasurementReportTests(unittest.TestCase):
         medians = {"rust-before-portable": 100, "rust-portable": 125,
                    "rust-before-simd": 200, "rust-simd": 150}
         noisy = {"rust-before-portable", "rust-simd"}
+        round_launches = []
 
-        def invoke(variant, fixtures, iterations, mode, path):
+        def invoke(variant, fixtures, iterations, mode, path, *, padding_bytes=None):
+            if path.name.startswith("round-"):
+                round_launches.append((variant, padding_bytes))
+            else:
+                self.assertIsNone(padding_bytes)
             records = []
             for case in json.loads(fixtures.read_text()):
                 timing = 100
@@ -457,6 +490,12 @@ class MeasurementReportTests(unittest.TestCase):
                                 baseline_revision=REVISION)
             summary = json.loads((out / "summary.json").read_text())
 
+        self.assertEqual(summary["round_padding_bytes"], [0, 528, 1056, 1584])
+        self.assertEqual(round_launches, [
+            (variant, padding_bytes)
+            for order, padding_bytes in zip(summary["order"], summary["round_padding_bytes"])
+            for variant in order
+        ])
         self.assertEqual({variant: timing["median_ns"] for variant, timing in summary["cases"][name].items()}, medians)
         self.assertEqual(summary["cases"][name]["rust-before-portable"]["samples_ns"], [50, 100, 100, 100])
         self.assertEqual(stdout.getvalue().splitlines()[-10:], [
