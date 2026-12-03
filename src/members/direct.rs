@@ -77,6 +77,9 @@ pub(crate) fn call(
     if !accepts(method, receiver, args.len()) {
         return Ok(None);
     }
+    if matches!(method, Method::Fetch) {
+        return crate::collections::fetch(ctx, receiver, args).map(Some);
+    }
     ops::method(ctx, method, name, receiver.clone(), args).map(Some)
 }
 
