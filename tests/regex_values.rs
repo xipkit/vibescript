@@ -14,6 +14,62 @@ fn json(value: &Value) -> serde_json::Value {
 }
 
 #[test]
+fn reused_regex_workspace_preserves_matches_and_releases_on_every_exit() {
+    let script = Engine::new()
+        .compile(
+            r#"
+hits = 0
+for text in ["AAB", "ab", "x", "aaab"]
+  hits += 1 if text.match?(/\A[a]+b\z/i)
+  match = text.match(/\A(a+)(b)\z/)
+  hits += match.captures[0].as(string).length if match != nil
+  hits += 1 if text.match?(/ab/)
+end
+hits
+"#,
+        )
+        .unwrap();
+    let expected = script.run(CallOptions::default()).unwrap();
+    assert_eq!(expected.value.as_int(), Some(9));
+    assert_eq!(expected.stats.retained_memory_bytes, 0);
+    let unaccounted = script
+        .run(CallOptions {
+            accounting: false,
+            limits: Limits {
+                steps: None,
+                memory_bytes: None,
+                ..Limits::default()
+            },
+            ..CallOptions::default()
+        })
+        .unwrap();
+    assert_eq!(unaccounted.value.as_int(), expected.value.as_int());
+    assert_eq!(unaccounted.stats.steps, 0);
+    assert_eq!(unaccounted.stats.peak_memory_bytes, 0);
+    assert_eq!(unaccounted.stats.retained_memory_bytes, 0);
+    for limit in [expected.stats.steps, expected.stats.steps - 1] {
+        let (result, stats) = script.call_with_stats(
+            "__main__",
+            &[],
+            CallOptions {
+                limits: Limits {
+                    steps: Some(limit),
+                    ..Limits::default()
+                },
+                ..CallOptions::default()
+            },
+        );
+        if limit == expected.stats.steps {
+            assert_eq!(result.unwrap().as_int(), expected.value.as_int());
+        } else {
+            assert_eq!(result.unwrap_err().kind, ErrorKind::Steps);
+        }
+        assert_eq!(stats.steps, expected.stats.steps);
+        assert_eq!(stats.retained_memory_bytes, 0);
+    }
+}
+
+#[test]
 fn match_fetch_selects_required_numbered_and_named_captures() {
     let source = r#"
 m = /(?<x>a)(b)?(?<missing>z)?()/.match("ab").as(match_data)

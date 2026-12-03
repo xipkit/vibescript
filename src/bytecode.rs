@@ -19,6 +19,7 @@ mod namespaces;
 mod numeric;
 mod pools;
 mod regex;
+pub(crate) use regex::Imports as RegexImports;
 mod typing;
 
 /// An instruction. Sources are at most [`crate::syntax::MAX_SOURCE`] bytes,

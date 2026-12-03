@@ -1501,7 +1501,7 @@ impl Run {
                     stack.push(ctx, value)?;
                 }
                 Op::Regex(n) => {
-                    let v = program.regexes.at(n as usize)?.value(ctx)?;
+                    let v = regex_literal(ctx, program, n as usize)?;
                     stack.push(ctx, v)?;
                 }
                 Op::Constant(n) => {
@@ -5471,6 +5471,23 @@ fn shared(
         }
     };
     *storage.shared.at_mut(base + slot)? = Some(value.clone());
+    Ok(value)
+}
+
+/// Imports a regex into the call's evictable cache, with the same work on each use.
+fn regex_literal(ctx: &mut CallContext, program: &Program, slot: usize) -> Result<Value> {
+    let literal = program.regexes.at(slot)?;
+    if let Some(value) = ctx.regex_literals.get(program.index, slot).cloned() {
+        literal.charge_cached(ctx)?;
+        return Ok(value);
+    }
+    let value = literal.value(ctx)?;
+    let mut cache = std::mem::replace(
+        &mut ctx.regex_literals,
+        crate::bytecode::RegexImports::empty(),
+    );
+    cache.insert(ctx, program.index, slot, program.regexes.len(), &value)?;
+    ctx.regex_literals = cache;
     Ok(value)
 }
 

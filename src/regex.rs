@@ -2,7 +2,7 @@ use crate::checked::Checked;
 use crate::checked::violation;
 use crate::{CallContext, Error, ErrorKind, Result, Value, scan, value::Kind};
 use program::Program;
-use search::Search;
+pub(crate) use search::Search;
 
 pub(crate) mod matches;
 pub(crate) mod operations;
@@ -50,16 +50,55 @@ fn window(ctx: &mut CallContext, subject: &Value, start: usize, end: usize) -> R
     }
 }
 
+/// Dispatches regex and substitution members for supported receiver types.
+#[inline(always)]
 pub(crate) fn member(
     ctx: &mut CallContext,
     name: &str,
     receiver: &Value,
     args: &[Value],
+    keywords: &[(Value, Value)],
+    block: bool,
+) -> Result<Option<Value>> {
+    match &receiver.0 {
+        Kind::Bytes(_) | Kind::Regex(_) => {}
+        Kind::Hash(hash) if hash.tag == crate::hash::Tag::Match => {}
+        _ => return Ok(None),
+    }
+    dispatch_member(ctx, name, receiver, args, keywords, block)
+}
+
+#[inline(never)]
+fn dispatch_member(
+    ctx: &mut CallContext,
+    name: &str,
+    receiver: &Value,
+    args: &[Value],
+    keywords: &[(Value, Value)],
+    block: bool,
+) -> Result<Option<Value>> {
+    match &receiver.0 {
+        Kind::Bytes(_) => match name {
+            "sub" | "sub!" | "gsub" | "gsub!" => {
+                substitute::member(ctx, name, receiver, args, keywords)
+            }
+            "match" | "scan" => operations::member(ctx, name, receiver, args, !keywords.is_empty()),
+            "match?" => match_predicate(ctx, receiver, args, !keywords.is_empty()),
+            _ => Ok(None),
+        },
+        Kind::Regex(_) | Kind::Hash(_) => {
+            value::member(ctx, name, receiver, args, !keywords.is_empty(), block)
+        }
+        _ => Ok(None),
+    }
+}
+
+fn match_predicate(
+    ctx: &mut CallContext,
+    receiver: &Value,
+    args: &[Value],
     keywords: bool,
 ) -> Result<Option<Value>> {
-    if name != "match?" || !matches!(receiver.0, Kind::Bytes(_)) {
-        return Ok(None);
-    }
     if keywords {
         return Err(Error::new(
             ErrorKind::Argument,
@@ -122,10 +161,9 @@ pub(crate) fn member(
     if remaining > 0 {
         return Ok(Some(Value::boolean(false)));
     }
-    let mut search = Search::new(ctx, program, false)?;
-    Ok(Some(Value::boolean(
-        search.find(ctx, program, text, position)?.is_some(),
-    )))
+    Search::one(ctx, program, false, text, position, |_, found| {
+        Ok(Some(Value::boolean(found.is_some())))
+    })
 }
 
 #[cfg(test)]
@@ -186,7 +224,10 @@ mod tests {
             .find(&mut ctx, program.view().unwrap(), b"zaab", 0)
             .unwrap()
             .unwrap();
-        assert_eq!(captures.data, [1, 4, 1, 3, 3, 4]);
+        assert_eq!(&*captures, &[1, 4, 1, 3, 3, 4]);
+        let search::Captures::Groups(captures) = captures else {
+            panic!("expected group offsets")
+        };
         drop(search);
         drop(program);
         assert_eq!(
