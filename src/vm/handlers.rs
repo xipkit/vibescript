@@ -196,7 +196,14 @@ impl SavedError {
                 let charge = saved
                     ._charge
                     .as_ref()
-                    .map(|charge| ctx.reserve(charge.bytes() - header))
+                    .map(|charge| {
+                        let bytes = if charge.is_tracked() {
+                            charge.bytes() - header
+                        } else {
+                            0
+                        };
+                        ctx.reserve(bytes)
+                    })
                     .transpose()?
                     .flatten();
                 let mut error = saved.error.clone();

@@ -85,7 +85,7 @@ impl CancellationToken {
 }
 
 /// Controls one invocation. Deadlines use a monotonic clock.
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Debug)]
 pub struct CallOptions {
     /// Per-call root bindings. Script mutations are isolated from these source values.
     ///
@@ -105,9 +105,52 @@ pub struct CallOptions {
     ///
     /// Defaults to false. This does not bypass module roots, allow/deny rules or limits.
     pub allow_require: bool,
+    /// Records execution steps and tracked memory counters in [`Stats`].
+    ///
+    /// Defaults to true. Setting this to false disables step and tracked-memory
+    /// counter updates so trusted scripts can be measured without accounting
+    /// counters (`Stats` reports all zeros). Both [`Limits::steps`] and
+    /// [`Limits::memory_bytes`] must be `None` when accounting is disabled;
+    /// combining `accounting: false` with a finite step or memory quota returns
+    /// an [`ErrorKind::Argument`] error before execution starts.
+    ///
+    /// Disabling accounting preserves [`Limits::recursion`], cooperative
+    /// cancellation, deadlines, fixed language guards, and value ownership
+    /// isolation.
+    pub accounting: bool,
     /// The failures a test injects into the work of this call.
     #[cfg(test)]
     pub(crate) faults: Option<Arc<crate::checked::Faults>>,
+}
+
+impl Default for CallOptions {
+    fn default() -> Self {
+        Self {
+            globals: BTreeMap::new(),
+            capabilities: Vec::new(),
+            limits: Limits::default(),
+            cancellation: CancellationToken::default(),
+            deadline: None,
+            allow_require: false,
+            accounting: true,
+            #[cfg(test)]
+            faults: None,
+        }
+    }
+}
+
+impl CallOptions {
+    /// Rejects option combinations that cannot be honored without silently
+    /// dropping a configured quota.
+    pub(crate) fn validate(&self) -> Result<()> {
+        if !self.accounting && (self.limits.steps.is_some() || self.limits.memory_bytes.is_some()) {
+            return Err(Error::new(
+                ErrorKind::Argument,
+                "execution accounting cannot be disabled when a finite step or memory quota is configured",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Execution counters; memory measures tracked allocation capacity, not process RSS.
@@ -120,6 +163,7 @@ pub struct Stats {
 
 pub(crate) struct Memory {
     id: MemoryId,
+    accounting: bool,
     #[cfg(not(target_arch = "x86_64"))]
     used: AtomicUsize,
     #[cfg(target_arch = "x86_64")]
@@ -151,12 +195,13 @@ impl fmt::Debug for Memory {
 }
 
 impl Memory {
-    fn new() -> Self {
+    fn new(accounting: bool) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         // The counter reaches zero only after 2^64 invocations.
         let id = NonZeroU64::new(NEXT.fetch_add(1, Ordering::Relaxed)).unwrap_or(NonZeroU64::MAX);
         Self {
             id: MemoryId(id),
+            accounting,
             #[cfg(not(target_arch = "x86_64"))]
             used: AtomicUsize::new(0),
             #[cfg(target_arch = "x86_64")]
@@ -223,6 +268,10 @@ impl Charge {
         self.bytes
     }
 
+    pub(crate) fn is_tracked(&self) -> bool {
+        self.memory.accounting
+    }
+
     /// Live usage excluding a reservation's unused tail. Its owner settles
     /// the peak and releases that tail before any other reserve or return.
     pub(crate) fn reserved_usage(&self, unused: usize) -> usize {
@@ -236,6 +285,9 @@ impl Charge {
     }
 
     pub(crate) fn release(&mut self, bytes: usize) {
+        if !self.memory.accounting {
+            return;
+        }
         assert!(bytes <= self.bytes);
         self.bytes -= bytes;
         #[cfg(target_arch = "x86_64")]
@@ -259,6 +311,9 @@ impl Charge {
 
 impl Drop for Charge {
     fn drop(&mut self) {
+        if self.bytes == 0 {
+            return;
+        }
         #[cfg(target_arch = "x86_64")]
         self.memory
             .released
@@ -274,6 +329,10 @@ pub struct CallContext {
     pub(crate) strict_effects: bool,
     memory: Arc<Memory>,
     steps: u64,
+    /// Remaining logical steps before the next interruption poll when
+    /// [`CallOptions::accounting`] is false. Zero forces a checkpoint on the
+    /// next charge (at startup and after a latched failure).
+    poll: u8,
     exhausted: Option<Error>,
     pub(crate) objects: Option<Arc<crate::objects::Heap>>,
     pub(crate) pending_objects:
@@ -297,11 +356,13 @@ pub struct CallContext {
 
 impl CallContext {
     pub(crate) fn new(options: CallOptions) -> Self {
+        let accounting = options.accounting;
         Self {
             options,
             strict_effects: false,
-            memory: Arc::new(Memory::new()),
+            memory: Arc::new(Memory::new(accounting)),
             steps: 0,
+            poll: 0,
             exhausted: None,
             objects: None,
             pending_objects: Buffer::empty(),
@@ -322,9 +383,24 @@ impl CallContext {
         }
     }
 
+    /// Reports whether step and tracked-memory counters are enabled for this call.
+    #[inline]
+    pub(crate) fn accounting(&self) -> bool {
+        self.options.accounting
+    }
+
     /// Charges logical work. Exhaustion remains latched even if a callback ignores the error.
     #[inline]
     pub fn charge(&mut self, steps: u64) -> Result<()> {
+        if !self.options.accounting {
+            if let Ok(steps) = u8::try_from(steps)
+                && steps < self.poll
+            {
+                self.poll -= steps;
+                return Ok(());
+            }
+            return self.poll_checkpoint();
+        }
         // Most charges stay within the quota and the current block of 16
         // steps, so no checkpoint is due and only the counter advances.
         let old = self.steps;
@@ -339,6 +415,13 @@ impl CallContext {
             }
         }
         self.charge_slowly(steps)
+    }
+
+    #[inline(never)]
+    fn poll_checkpoint(&mut self) -> Result<()> {
+        self.checkpoint()?;
+        self.poll = 16;
+        Ok(())
     }
 
     #[inline(never)]
@@ -394,6 +477,13 @@ impl CallContext {
     /// checkpoint. The borrower must settle it before using this context.
     #[inline]
     pub(crate) fn step_allowance(&self, maximum: u64) -> u64 {
+        if !self.options.accounting {
+            return if self.poll == 0 || self.exhausted.is_some() {
+                0
+            } else {
+                maximum.min(u64::from(self.poll - 1))
+            };
+        }
         if self.steps == 0 || self.exhausted.is_some() {
             return 0;
         }
@@ -411,6 +501,12 @@ impl CallContext {
     #[inline]
     pub(crate) fn settle_step_allowance(&mut self, steps: u64) {
         debug_assert!(steps <= self.step_allowance(steps));
+        if !self.options.accounting {
+            self.poll = self
+                .poll
+                .saturating_sub(u8::try_from(steps).unwrap_or(self.poll));
+            return;
+        }
         self.steps += steps;
     }
 
@@ -571,6 +667,7 @@ impl CallContext {
     pub(crate) fn latch(&mut self, error: &Error) {
         if self.exhausted.is_none() {
             self.exhausted = Some(error.clone());
+            self.poll = 0;
             #[cfg(feature = "tokio")]
             self.memory.interrupted.store(true, Ordering::Release);
             tripped();
@@ -609,6 +706,9 @@ impl CallContext {
 
     pub(crate) fn check_memory(&mut self, bytes: usize) -> Result<()> {
         self.checkpoint()?;
+        if !self.options.accounting {
+            return Ok(());
+        }
         let used = self.memory.used();
         let Some(next) = used.checked_add(bytes) else {
             return self.fail(ErrorKind::Memory, "memory size overflow");
@@ -626,6 +726,12 @@ impl CallContext {
 
     pub(crate) fn reserve(&mut self, bytes: usize) -> Result<Option<Charge>> {
         self.check_memory(bytes)?;
+        if !self.options.accounting {
+            return Ok(Some(Charge {
+                memory: self.memory.clone(),
+                bytes: 0,
+            }));
+        }
         // Ownership controls import work even when the host sets no memory quota.
         // Execution allocates on one thread; returned values can be dropped on another.
         let actual = self.memory.reserve(bytes);
@@ -640,6 +746,12 @@ impl CallContext {
     /// peak. The caller checks interruption at each original consumption point
     /// and releases unused bytes before calling another allocator or returning.
     pub(crate) fn reserve_available(&mut self, maximum: usize) -> Charge {
+        if !self.options.accounting {
+            return Charge {
+                memory: self.memory.clone(),
+                bytes: 0,
+            };
+        }
         let used = self.memory.used();
         let limit = self.options.limits.memory_bytes.unwrap_or(usize::MAX);
         let bytes = maximum.min(limit.saturating_sub(used));
@@ -653,6 +765,12 @@ impl CallContext {
     /// Reserves temporary cleanup storage without latching exhaustion if the
     /// memory limit would be exceeded.
     pub(crate) fn reserve_cleanup(&self, bytes: usize) -> Option<Charge> {
+        if !self.options.accounting {
+            return Some(Charge {
+                memory: self.memory.clone(),
+                bytes: 0,
+            });
+        }
         let used = self.memory.used();
         let next = used.checked_add(bytes)?;
         if self
@@ -745,6 +863,17 @@ impl<T> Buffer<T> {
             Ok(n) => n,
             Err(_) => return ctx.fail(ErrorKind::Memory, "allocation size overflow"),
         };
+        if !ctx.accounting() && ctx.owns(&self.charge) {
+            ctx.checkpoint()?;
+            if self
+                .data
+                .try_reserve_exact(capacity - self.data.len())
+                .is_err()
+            {
+                return ctx.fail(ErrorKind::Memory, "allocation failed");
+            }
+            return Ok(());
+        }
         let mut charge = ctx.reserve(bytes)?;
         if self
             .data
@@ -855,7 +984,9 @@ impl<T> Buffer<T> {
         // Cleanup keeps allocation accounting active after work/cancellation has latched.
         // It cannot call user code or resume execution.
         let bytes = std::mem::size_of_val(self.data.as_slice());
-        let temporary = if let Some(charge) = &self.charge {
+        let temporary = if let Some(charge) = &self.charge
+            && charge.is_tracked()
+        {
             let used = charge.memory.used();
             let Some(next) = used.checked_add(bytes) else {
                 return;
@@ -873,7 +1004,9 @@ impl<T> Buffer<T> {
             None
         };
         self.data.shrink_to_fit();
-        if let Some(charge) = &mut self.charge {
+        if let Some(charge) = &mut self.charge
+            && charge.is_tracked()
+        {
             let bytes = self.data.capacity() * size_of::<T>();
             charge.release(charge.bytes - bytes);
         }
@@ -1174,6 +1307,45 @@ mod accounting_tests {
             .await
             .unwrap();
         assert_eq!(memory.used(), 0);
+    }
+
+    #[test]
+    fn disabled_accounting_keeps_ownership_and_zero_counters_across_buffer_cleanup() {
+        let mut ctx = CallContext::new(CallOptions {
+            limits: Limits {
+                steps: None,
+                memory_bytes: None,
+                recursion: 256,
+            },
+            accounting: false,
+            ..CallOptions::default()
+        });
+        let mut buffer = Buffer::<u8>::with_capacity(&mut ctx, 128).unwrap();
+        assert!(ctx.owns(&buffer.charge));
+        buffer.data.extend_from_slice(b"0123456789");
+        let mut available = ctx.reserve_available(1000);
+        assert!(ctx.owns_charge(&available));
+        assert_eq!(available.bytes(), 0);
+        available.release(900);
+        let temporary = ctx.reserve(256).unwrap().unwrap();
+        assert!(ctx.owns_charge(&temporary));
+        drop(temporary);
+        ctx.charge(100).unwrap();
+        assert_eq!(counters(&ctx), (0, 0, 0));
+        assert_eq!(ctx.memory.used(), 0);
+        assert_eq!(ctx.memory.peak.load(Ordering::Relaxed), 0);
+
+        let token = ctx.cancellation().clone();
+        token.cancel();
+        let error = ctx.charge(16).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Cancelled);
+        // Subsequent charges immediately return the latched error.
+        assert_eq!(ctx.charge(0).unwrap_err(), error);
+        assert_eq!(ctx.charge(1).unwrap_err(), error);
+        buffer.shrink_after_failure(None);
+        drop(buffer);
+        drop(available);
+        assert_eq!(counters(&ctx), (0, 0, 0));
     }
 }
 

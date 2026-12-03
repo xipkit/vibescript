@@ -716,6 +716,7 @@ pub struct Outcome {
 
 /// Parses JSON with accounted storage under an independent execution budget.
 pub fn parse_json(input: &[u8], options: CallOptions) -> Result<Outcome> {
+    options.validate()?;
     let mut ctx = CallContext::new(options);
     let value = json::parse(&mut ctx, input)?;
     Ok(Outcome {
@@ -726,6 +727,7 @@ pub fn parse_json(input: &[u8], options: CallOptions) -> Result<Outcome> {
 
 /// Encodes a host value as a JSON byte string under an independent execution budget.
 pub fn stringify_json(value: &Value, options: CallOptions) -> Result<Outcome> {
+    options.validate()?;
     let mut ctx = CallContext::new(options);
     let imported = ctx.import(value)?;
     let value = json::stringify(&mut ctx, &imported)?;

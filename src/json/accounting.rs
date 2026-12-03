@@ -168,6 +168,9 @@ impl Reservation {
     #[inline]
     fn draw(&mut self, ctx: &mut CallContext, bytes: usize) -> Result<()> {
         ctx.checkpoint()?;
+        if !ctx.accounting() {
+            return Ok(());
+        }
         if bytes > self.unused {
             self.settle();
             let charge = ctx.reserve(bytes)?;

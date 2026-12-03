@@ -435,3 +435,104 @@ fn refuses_type_errors_and_entry_arguments_that_are_not_strings() {
         run.stderr
     );
 }
+
+#[test]
+fn no_accounting_matches_results_and_enforces_quota_rules() {
+    let files = Files::new();
+    let script = files.write(
+        "work.vibe",
+        "def run -> int\n  total = 0\n  i = 0\n  while i < 1000\n    total += (i * 3) % 17\n    i += 1\n  end\n  total\nend\n",
+    );
+    let stock = vibes(&["run", &script]);
+    let no_acc = vibes(&["run", "--no-accounting", &script]);
+    assert_eq!(stock.status, Some(0), "{}", stock.stderr);
+    assert_eq!(no_acc, stock);
+    let single_dash = vibes(&["run", "-no-accounting", "-e", "1 + 2 * 3"]);
+    single_dash.expect(0, "7\n", "");
+
+    // Combining --no-accounting with any finite step or memory quota fails before execution.
+    for args in [
+        vec!["run", "--no-accounting", "-profile", "low", &script],
+        vec!["run", "--no-accounting", "-profile", "medium", &script],
+        vec!["run", "--no-accounting", "-profile", "high", &script],
+        vec!["run", "--no-accounting", "-step-quota", "100", &script],
+        vec![
+            "run",
+            "--no-accounting",
+            "-memory-quota",
+            "1048576",
+            &script,
+        ],
+        vec!["run", "--no-accounting", "-profile", "low", "-e", "1"],
+    ] {
+        vibes(&args).fails("vibes run: --no-accounting requires unlimited step and memory quotas");
+    }
+
+    // Overriding both step and memory quotas to unlimited allows --no-accounting on a finite profile.
+    vibes(&[
+        "run",
+        "-profile",
+        "low",
+        "-step-quota",
+        "-1",
+        "-memory-quota",
+        "-1",
+        "--no-accounting",
+        &script,
+    ])
+    .expect(0, &stock.stdout, "");
+
+    // Explicit --no-accounting=false keeps accounting enabled with a finite profile.
+    vibes(&["run", "-profile", "low", "--no-accounting=false", &script]).expect(
+        0,
+        &stock.stdout,
+        "",
+    );
+
+    // Recursion limit remains enforced when accounting is disabled.
+    let recursive = files.write("deep.vibe", "def f(n: int) -> int\n  f(n + 1)\nend\nf(0)\n");
+    let run = vibes(&[
+        "run",
+        "--no-accounting",
+        "-recursion-limit",
+        "5",
+        &recursive,
+    ]);
+    assert_eq!(run.status, Some(1));
+    assert!(
+        run.stderr
+            .starts_with("execution failed: recursion depth exceeded (limit 5)"),
+        "{}",
+        run.stderr
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn interrupt_cancels_a_running_script_with_no_accounting() {
+    use std::{io::Read, process::Stdio, time::Duration};
+    let mut child = std::process::Command::new(support::VIBES)
+        .args([
+            "run",
+            "--no-accounting",
+            "-e",
+            "puts \"started\"\nwhile true\nend",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut started = [0; 8];
+    stdout.read_exact(&mut started).unwrap();
+    assert_eq!(&started, b"started\n");
+    std::thread::sleep(Duration::from_millis(50));
+    // SAFETY: the pid names the child process this test spawned and still owns.
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGINT);
+    }
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.starts_with("execution failed: "), "{stderr}");
+}

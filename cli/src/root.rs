@@ -58,7 +58,7 @@ const COMMANDS: [&Spec; 11] = [
 ];
 
 /// Options that select the flat form when they come first.
-const FLAT_OPTIONS: [&str; 11] = [
+const FLAT_OPTIONS: [&str; 12] = [
     "-e",
     "--eval",
     "--function",
@@ -69,6 +69,7 @@ const FLAT_OPTIONS: [&str; 11] = [
     "--memory",
     "--recursion",
     "--timeout-ms",
+    "--no-accounting",
     "--stats",
 ];
 

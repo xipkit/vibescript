@@ -53,6 +53,7 @@ OPTIONS:
    --step-quota int                               override the profile's step quota (-1 = unlimited)
    --memory-quota int                             override the profile's memory quota in bytes (-1 = unlimited)
    --recursion-limit int                          override the profile's recursion limit (-1 = unlimited, which can crash on infinite recursion)
+   --no-accounting                                disable step and memory accounting counters (requires unlimited step and memory quotas)
    --help, -h                                     show help
 ";
 

@@ -34,7 +34,7 @@ The first argument alone decides what runs, in this order:
 1. `-h` or `--help` prints the root help. A first argument such as `--`, one with leading or trailing whitespace, `-help`, `--h` or a help flag with a value such as `--help=false`, prints the root help and `unknown command "..."` on stderr.
 2. A command name (`run`, `check`, `fmt`, `analyze`, `test`, `lsp`, `repl`, `guide`, `prelude`, `fix`, `help` or `h`) runs that command. A file named after a command therefore needs `vibes run check`, or a flat-form option before it.
 3. `--version` prints `vibescript VERSION`.
-4. A flat-form option (`-e`, `--eval`, `--function`, `--module-path`, `--arg`, `--kwarg`, `--steps`, `--memory`, `--recursion`, `--timeout-ms` or `--stats`), or a script path, runs the flat form. A script path is an existing file, or a spelling that contains a path separator or ends in `.vibe`.
+4. A flat-form option (`-e`, `--eval`, `--function`, `--module-path`, `--arg`, `--kwarg`, `--steps`, `--memory`, `--recursion`, `--timeout-ms`, `--no-accounting` or `--stats`), or a script path, runs the flat form. A script path is an existing file, or a spelling that contains a path separator or ends in `.vibe`.
 5. Anything else fails: `vibes` alone reports `command required` after the root help, a flag such as `-x` or `--bogus` reports `flag provided but not defined: -x`, and any other word reports `unknown command "word"` after the root help.
 
 `--` does not escape command selection: `vibes -- run` is an unknown command. Use `vibes run -- FILE`, or a flat-form option such as `vibes --stats -- FILE`, for a file whose name starts with `-`.
@@ -91,6 +91,8 @@ An interrupt (ctrl-c) cancels the running script, which then fails; a second int
 | `xhigh` (default) | unlimited | unlimited | 10,000 |
 
 `-step-quota`, `-memory-quota` and `-recursion-limit` override one quota of the selected profile: a positive value is the limit, `-1` or any negative value removes it, and `0` selects the engine default, which is the `low` value. An unknown profile fails with `unknown quota profile "NAME" (choose one of: low, medium, high, xhigh)`. The values map directly onto `vibescript::Limits`; an unlimited recursion limit is `usize::MAX`.
+
+By default, even under `xhigh` (unlimited step and memory quotas), the runtime still records execution steps and tracked memory counters. `vibes run --no-accounting` (or `-no-accounting`) disables those counters (`CallOptions.accounting = false`) so developers can measure a trusted script without them. Because step and memory quotas require those counters to enforce limits, `--no-accounting` cannot be combined with a finite step or memory quota: using it with `-profile low|medium|high` or a positive `-step-quota` / `-memory-quota` fails before execution unless both quotas are overridden to `-1`. Disabling accounting preserves the recursion limit (`-recursion-limit`), interrupt cancellation (`ctrl-c`), deadlines, fixed language guards and value ownership isolation.
 
 ### Watch mode
 
@@ -284,7 +286,9 @@ Under WASI, `vibes.wasm` sees only the directories its host preopens, and every 
 
 `--steps N` and `--memory N` set the step and tracked-memory quotas (zero disables one), `--recursion N` sets the execution call-depth limit and `--timeout-ms N` sets an absolute deadline measured from option parsing. The defaults are one million steps, 16 MiB and 256 frames, the `low` profile. Exhausted quotas, deadlines, unknown functions, read failures and parse errors print their message on stderr and exit with status 1.
 
-`--stats` prints the execution counters `steps=N peak_bytes=N retained_bytes=N` on stderr.
+`--no-accounting` disables execution step and tracked-memory counter updates (`CallOptions.accounting = false`). Because the flat form defaults to the finite `low` profile, `--no-accounting` requires `--steps 0 --memory 0` (otherwise it fails with usage exit status 2). `--recursion`, `--timeout-ms`, interrupt cancellation and fixed language guards remain active.
+
+`--stats` prints the execution counters `steps=N peak_bytes=N retained_bytes=N` on stderr; with `--no-accounting`, all three counters report `0`.
 
 ## Exit status
 
