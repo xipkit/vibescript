@@ -1,0 +1,95 @@
+diff --git a/examples/compare.rs b/examples/compare.rs
+index 9289c5ed..7e1f80b8 100644
+--- a/examples/compare.rs
++++ b/examples/compare.rs
+@@ -275,6 +275,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
+             }
+             #[cfg(feature = "allocation-stats")]
+             let before = allocations::snapshot();
++            vibescript::phase::take();
+             let start = Instant::now();
+             let mut last = None;
+             for _ in 0..n {
+@@ -285,6 +286,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
+                 )?));
+             }
+             let elapsed = start.elapsed();
++            let (times, calls) = vibescript::phase::take();
++            if calls != [n as u64; 3] {
++                return Err(format!("unexpected phase counts {calls:?}").into());
++            }
++            record.insert("phase_ns".into(), json!(times.map(|ns| ns as f64 / n as f64)));
+             #[cfg(feature = "allocation-stats")]
+             {
+                 let after = allocations::snapshot();
+diff --git a/src/json.rs b/src/json.rs
+index b4f3168a..1e8eb629 100644
+--- a/src/json.rs
++++ b/src/json.rs
+@@ -177,7 +177,10 @@ pub(crate) fn stringify(ctx: &mut CallContext, value: &Value) -> Result<Value> {
+ /// Encodes for the script builtin `JSON.stringify`, under its output limit and
+ /// with the reference's failure wording.
+ pub(crate) fn stringify_builtin(ctx: &mut CallContext, value: &Value) -> Result<Value> {
+-    stringify_with_limit(ctx, value, Some(MAX_PAYLOAD))
++    let start = std::time::Instant::now();
++    let result = stringify_with_limit(ctx, value, Some(MAX_PAYLOAD));
++    crate::phase::add(2, start);
++    result
+ }
+
+ fn stringify_with_limit(
+diff --git a/src/lib.rs b/src/lib.rs
+index c0344654..b5d98f63 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -13,6 +13,26 @@ compile_error!(
+     "the Tokio runner requires OS threads; build the WASI core without the tokio feature"
+ );
+
++#[doc(hidden)]
++pub mod phase {
++    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++    use std::time::Instant;
++
++    static TIMES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
++    static CALLS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
++
++    pub(crate) fn add(index: usize, start: Instant) {
++        TIMES[index].fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
++        CALLS[index].fetch_add(1, Relaxed);
++    }
++
++    /// Drains the single-threaded benchmark's elapsed times and invocation counts.
++    pub fn take() -> ([u64; 3], [u64; 3]) {
++        (TIMES.each_ref().map(|t| t.swap(0, Relaxed)),
++         CALLS.each_ref().map(|c| c.swap(0, Relaxed)))
++    }
++}
++
+ mod actor;
+ mod address;
+ mod arguments;
+diff --git a/src/vm.rs b/src/vm.rs
+index 7d31f24a..03c6511b 100644
+--- a/src/vm.rs
++++ b/src/vm.rs
+@@ -381,7 +381,9 @@ fn bind_entry(
+     let mut input = Arguments::empty();
+     input.positional = Buffer::with_capacity(ctx, args.len())?;
+     for arg in args {
++        let start = std::time::Instant::now();
+         let value = ctx.import(arg)?;
++        crate::phase::add(0, start);
+         crate::exports::check(ctx, &value)?;
+         input.positional.data.push(value);
+     }
+@@ -4859,7 +4861,9 @@ fn enter_checked(
+         frame.receiver = call.receiver;
+         frame.constructor = call.constructor;
+         if checked && !fun.plain {
++            let start = std::time::Instant::now();
+             check_entry(program, ctx, frames, storage)?;
++            crate::phase::add(1, start);
+         }
+         return Ok(());
+     }

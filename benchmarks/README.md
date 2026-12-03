@@ -35,6 +35,8 @@ log workload and construction/access controls before and after sharing fixed
 keys and empty fields. `scripts/bench_match_data.py` reproduces its paired
 SIMD/portable measurements with separate timing and allocator binaries.
 
+The M4 container-compaction investigation measures argument import, typed parameter checking and serialization on the 256 KiB nested-record fixture. [Phase timings and matched-address measurements](container-stringify/README.md)
+
 ## Adding core benchmark cases
 
 Each workload added to `benchmark_cases()` in `scripts/fixtures.py` also adds
