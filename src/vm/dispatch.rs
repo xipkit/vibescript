@@ -114,7 +114,10 @@ fn invoke(
         stack.top()?
     };
     let method = if mutating {
-        storage.addresses.top()?.capability.clone()
+        match &storage.addresses.top()?.target {
+            address::Target::Capability(method) => Some(method.clone()),
+            _ => None,
+        }
     } else {
         None
     };
@@ -139,7 +142,7 @@ fn invoke(
             site.auto,
         )?;
         if mutating {
-            storage.addresses.data.pop();
+            storage.addresses.discard()?;
         } else {
             stack.data.pop();
         }
@@ -147,7 +150,10 @@ fn invoke(
         return Ok(());
     }
     let retained = if mutating {
-        storage.addresses.top()?.exported.clone()
+        match &storage.addresses.top()?.target {
+            address::Target::Exported(function) => Some(function.clone()),
+            _ => None,
+        }
     } else {
         None
     };
@@ -161,7 +167,7 @@ fn invoke(
             return Err(function.value_error());
         }
         if mutating {
-            storage.addresses.data.pop();
+            storage.addresses.discard()?;
         } else {
             stack.data.pop();
         }
@@ -178,7 +184,7 @@ fn invoke(
     match selected {
         namespaces::Member::Function(function) => {
             if mutating {
-                storage.addresses.data.pop();
+                storage.addresses.discard()?;
             } else {
                 stack.data.pop();
             }
@@ -206,7 +212,7 @@ fn invoke(
                 args.block,
             )?;
             if mutating {
-                storage.addresses.data.pop();
+                storage.addresses.discard()?;
             } else {
                 stack.data.pop();
             }
@@ -216,7 +222,7 @@ fn invoke(
         namespaces::Member::IsType(receiver) => {
             let value = type_predicate(program, ctx, frames, storage, &receiver, &args)?;
             if mutating {
-                storage.addresses.data.pop();
+                storage.addresses.discard()?;
             } else {
                 stack.data.pop();
             }
@@ -299,10 +305,17 @@ fn invoke(
         return Ok(());
     }
     let value = if mutating {
-        let address = storage.addresses.pop()?;
-        let guard_program = programs::address(ctx, storage, &address)?;
-        let guard = address_guard(guard_program.as_deref(), ctx, frames, storage, &address)?;
-        address.apply(
+        let binding = top_object_binding(storage)?;
+        let guard_program =
+            programs::address_object(ctx, storage, binding.as_ref().map(|(i, _, _)| i))?;
+        let guard = address_guard(
+            guard_program.as_deref(),
+            ctx,
+            frames,
+            storage,
+            binding.as_ref(),
+        )?;
+        storage.addresses.apply_top(
             ctx,
             address::Bindings {
                 recover: !storage.handlers.data.is_empty(),
@@ -312,7 +325,6 @@ fn invoke(
                 bindings: &mut storage.bindings.buffer.data,
                 namespaces: &mut storage.namespaces.data,
             },
-            &mut storage.addresses.data,
             |ctx, receiver| members::call_keywords(ctx, site, name, receiver, &args),
         )?
     } else {

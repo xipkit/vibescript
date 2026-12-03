@@ -19,6 +19,8 @@ use crate::{
 };
 use std::sync::Arc;
 
+#[cfg(test)]
+mod address_tests;
 #[cfg(feature = "tokio")]
 pub(crate) mod asynchronous;
 #[cfg(all(test, feature = "tokio"))]
@@ -271,7 +273,6 @@ struct Storage {
     globals: Buffer<Option<Value>>,
     ambient_globals: Buffer<(Global, usize)>,
     locals: Buffer<Option<Value>>,
-    addresses: Buffer<Address>,
     bypasses: Buffer<Bypass>,
     /// The entry frame's assigned local slots and values, captured as it
     /// returns when the host asked for the run's root bindings.
@@ -285,6 +286,7 @@ struct Storage {
     /// The shared literals ([`Op::Shared`]) this call imported, each
     /// program's from the base its entry records.
     shared: Buffer<Option<Value>>,
+    addresses: address::Addresses,
 }
 
 struct LoopState {
@@ -450,7 +452,7 @@ impl Run {
             globals: Buffer::empty(),
             ambient_globals: Buffer::empty(),
             locals: Buffer::empty(),
-            addresses: Buffer::empty(),
+            addresses: address::Addresses::empty(),
             bypasses: Buffer::empty(),
             root_locals: None,
             loops: Buffer::empty(),
@@ -718,17 +720,21 @@ impl Run {
                                 storage.iterations.at_mut(iteration_base)?.take_mutation()
                             };
                             if mutating {
-                                let address = storage.addresses.pop()?;
                                 if let Some(mutation) = mutation {
-                                    let guard_program = programs::address(ctx, storage, &address)?;
+                                    let binding = top_object_binding(storage)?;
+                                    let guard_program = programs::address_object(
+                                        ctx,
+                                        storage,
+                                        binding.as_ref().map(|(i, _, _)| i),
+                                    )?;
                                     let guard = address_guard(
                                         guard_program.as_deref(),
                                         ctx,
                                         frames,
                                         storage,
-                                        &address,
+                                        binding.as_ref(),
                                     )?;
-                                    value = address.apply(
+                                    value = storage.addresses.apply_top(
                                         ctx,
                                         address::Bindings {
                                             recover: !storage.handlers.data.is_empty(),
@@ -738,9 +744,10 @@ impl Run {
                                             bindings: &mut storage.bindings.buffer.data,
                                             namespaces: &mut storage.namespaces.data,
                                         },
-                                        &mut storage.addresses.data,
                                         |ctx, receiver| mutation.apply(ctx, receiver, value),
                                     )?;
+                                } else {
+                                    storage.addresses.discard()?;
                                 }
                             }
                             unwind(frames, storage, stack, current)?;
@@ -1101,11 +1108,10 @@ impl Run {
                             .at(slot as usize)?;
                         normalize_ivar(ctx, frames, storage, &instance, name, value)?
                     };
-                    address::refresh(
+                    storage.addresses.refresh(
                         ctx,
                         address::Root::Object(instance.clone(), slot as usize),
                         &value,
-                        &mut storage.addresses.data,
                         &[],
                     )?;
                     crate::objects::set_slot(ctx, &instance, slot as usize, value.clone())?;
@@ -1240,7 +1246,7 @@ impl Run {
                 Op::PrepareMember(site, preparation) => {
                     let mutating = preparation == Preparation::Update;
                     if mutating {
-                        storage.addresses.top()?.check_present(ctx)?;
+                        storage.addresses.check_top_present(ctx)?;
                     }
                     let receiver = if mutating {
                         &storage.addresses.top()?.value
@@ -1260,13 +1266,15 @@ impl Run {
                                     method,
                                     receiver: receiver.clone(),
                                 };
-                                storage.addresses.top_mut()?.capability = Some(selected);
+                                storage.addresses.top_mut()?.target =
+                                    address::Target::Capability(selected);
                             }
                             // The receiver stays on the stack so the call can snapshot
                             // it; dispatch selects the same field from the same value.
                             Some(Value(Kind::Host(_))) => (),
                             Some(Value(Kind::Function(function))) if mutating => {
-                                storage.addresses.top_mut()?.exported = Some(function);
+                                storage.addresses.top_mut()?.target =
+                                    address::Target::Exported(function);
                             }
                             _ => (),
                         }
@@ -1799,13 +1807,9 @@ impl Run {
                     }
                     let index = program.global_base + index as usize;
                     let value = stack.top()?;
-                    address::refresh(
-                        ctx,
-                        address::Root::Global(index),
-                        value,
-                        &mut storage.addresses.data,
-                        &[],
-                    )?;
+                    storage
+                        .addresses
+                        .refresh(ctx, address::Root::Global(index), value, &[])?;
                     *storage.globals.at_mut(index)? = Some(value.clone());
                 }
                 Op::ResolveGlobalCall(index) => {
@@ -2010,7 +2014,7 @@ impl Run {
                     } else if let Some(name) = root_local {
                         requires::set(ctx, storage, name, value)?;
                     } else {
-                        address::refresh(ctx, n as usize, value, &mut storage.addresses.data, &[])?;
+                        storage.addresses.refresh(ctx, n as usize, value, &[])?;
                         *storage.locals.at_mut(n as usize)? = Some(value.clone());
                     }
                 }
@@ -2062,15 +2066,7 @@ impl Run {
                     // An immediate sum cannot fail part way, so the slot is written once.
                     if root_local.is_none() {
                         if let Some(value) = ops::immediate(ctx, Operator::Add, &a, &b)? {
-                            if !storage.addresses.data.is_empty() {
-                                address::refresh(
-                                    ctx,
-                                    n as usize,
-                                    &value,
-                                    &mut storage.addresses.data,
-                                    &[],
-                                )?;
-                            }
+                            storage.addresses.refresh(ctx, n as usize, &value, &[])?;
                             *storage.locals.at_mut(n as usize)? = Some(value.clone());
                             stack.push(ctx, value)?;
                             continue;
@@ -2101,31 +2097,25 @@ impl Run {
                     if let Some(name) = root_local {
                         requires::set(ctx, storage, name, &value)?;
                     } else {
-                        address::refresh(
-                            ctx,
-                            n as usize,
-                            &value,
-                            &mut storage.addresses.data,
-                            &[],
-                        )?;
+                        storage.addresses.refresh(ctx, n as usize, &value, &[])?;
                         *storage.locals.at_mut(n as usize)? = Some(value.clone());
                     }
                     stack.push(ctx, value)?;
                 }
                 Op::Shovel(site, last) => {
                     let value = stack.pop()?;
-                    let address = storage.addresses.pop()?;
-                    address.check_present(ctx)?;
-                    if matches!(address.value.0, Kind::Instance(_)) {
+                    storage.addresses.check_top_present(ctx)?;
+                    if matches!(storage.addresses.top()?.value.0, Kind::Instance(_)) {
                         let resolved = operators::resolve(
                             program,
                             ctx,
-                            &address.value,
+                            &storage.addresses.top()?.value,
                             "<<",
                             (namespace, caller_instance),
                         )?
                         .ok_or_else(|| ops::unsupported("<<"))?;
                         let args = Arguments::from_values(ctx, &[value])?;
+                        storage.addresses.discard()?;
                         enter_arguments(
                             program,
                             ctx,
@@ -2137,14 +2127,25 @@ impl Run {
                         )?;
                         continue;
                     }
-                    if !matches!(address.value.0, Kind::Array(_)) {
+                    if !matches!(storage.addresses.top()?.value.0, Kind::Array(_)) {
                         return Err(ops::unsupported("<<"));
                     }
-                    let exact = last && take_loop_alias(storage, &address.value)?;
-                    let guard_program = programs::address(ctx, storage, &address)?;
-                    let guard =
-                        address_guard(guard_program.as_deref(), ctx, frames, storage, &address)?;
-                    let result = address.apply(
+                    let exact = last
+                        && take_loop_alias(&mut storage.loops, &storage.addresses.top()?.value)?;
+                    let binding = top_object_binding(storage)?;
+                    let guard_program = programs::address_object(
+                        ctx,
+                        storage,
+                        binding.as_ref().map(|(i, _, _)| i),
+                    )?;
+                    let guard = address_guard(
+                        guard_program.as_deref(),
+                        ctx,
+                        frames,
+                        storage,
+                        binding.as_ref(),
+                    )?;
+                    let result = storage.addresses.apply_top(
                         ctx,
                         address::Bindings {
                             recover: !storage.handlers.data.is_empty(),
@@ -2154,7 +2155,6 @@ impl Run {
                             bindings: &mut storage.bindings.buffer.data,
                             namespaces: &mut storage.namespaces.data,
                         },
-                        &mut storage.addresses.data,
                         |ctx, receiver| {
                             let args = std::slice::from_ref(&value);
                             if exact {
@@ -2300,23 +2300,23 @@ impl Run {
                             (namespace, caller_instance),
                         )?;
                         let args = Arguments::from_values(ctx, stack.tail(base)?)?;
-                        storage.addresses.data.pop();
+                        storage.addresses.discard()?;
                         enter_arguments(program, ctx, frames, storage, call, args, base)?;
                         frames.top_mut()?.return_to = ReturnTo::Address;
                         stack.data.truncate(base);
                         continue;
                     }
-                    storage.addresses.top_mut()?.index(ctx, stack.tail(base)?)?;
+                    storage.addresses.index_top(ctx, stack.tail(base)?)?;
                     stack.data.truncate(base);
                 }
                 Op::AddressNamespaceField(site) => {
                     let name = program.members.at(site.name as usize)?;
-                    let address = storage.addresses.pop()?;
-                    if let Kind::Namespace(receiver) = &address.value.0 {
+                    let receiver_value = storage.addresses.pop_value()?;
+                    if let Kind::Namespace(receiver) = &receiver_value.0 {
                         namespaces::member(
                             ctx,
                             storage,
-                            &address.value,
+                            &receiver_value,
                             site,
                             name,
                             namespaces::Access {
@@ -2337,7 +2337,7 @@ impl Run {
                         )?;
                         storage.addresses.push(ctx, address)?;
                     } else {
-                        let (_, value) = members::call(ctx, site, name, address.value, &[])?;
+                        let (_, value) = members::call(ctx, site, name, receiver_value, &[])?;
                         storage.addresses.push(ctx, Address::new(None, value))?;
                     }
                 }
@@ -2349,7 +2349,7 @@ impl Run {
                         if site.auto && site.scope {
                             return Err(function.value_error());
                         }
-                        storage.addresses.data.pop();
+                        storage.addresses.discard()?;
                         requires::invoke(
                             ctx,
                             frames,
@@ -2381,7 +2381,7 @@ impl Run {
                             },
                         )? {
                             namespaces::Member::Function(function) => {
-                                storage.addresses.data.pop();
+                                storage.addresses.discard()?;
                                 enter_arguments(
                                     program,
                                     ctx,
@@ -2397,7 +2397,7 @@ impl Run {
                             namespaces::Member::Value(value) => {
                                 let value =
                                     capabilities::field(ctx, storage, site, value, &[], &[], None)?;
-                                storage.addresses.data.pop();
+                                storage.addresses.discard()?;
                                 value.finish(
                                     program,
                                     ctx,
@@ -2425,54 +2425,63 @@ impl Run {
                             }
                         }
                     }
-                    let address = storage.addresses.top_mut()?;
                     let key = ctx.bytes(name.as_bytes())?;
-                    let data = if let Kind::Hash(hash) = &address.value.0 {
+                    let data = if let Kind::Hash(hash) = &storage.addresses.top()?.value.0 {
                         hash.find(ctx, name.as_bytes())?
                     } else {
                         None
                     };
                     if let Some(index) = data {
-                        if !address.has_binding() {
-                            let Kind::Hash(hash) = &address.value.0 else {
-                                return Err(crate::checked::internal(
-                                    "member lookup requires a hash",
-                                ));
-                            };
-                            let value = &hash.buffer.at(index)?.1;
-                            if members::callable(value) {
-                                let value = value.clone();
-                                let value =
-                                    capabilities::field(ctx, storage, site, value, &[], &[], None)?;
-                                storage.addresses.data.pop();
-                                value.finish(
-                                    program,
-                                    ctx,
-                                    frames,
-                                    storage,
-                                    stack,
-                                    ReturnTo::Address,
-                                )?;
-                                continue;
+                        let callable_field = {
+                            let address = storage.addresses.top()?;
+                            if !address.has_binding() {
+                                let Kind::Hash(hash) = &address.value.0 else {
+                                    return Err(crate::checked::internal(
+                                        "member lookup requires a hash",
+                                    ));
+                                };
+                                let value = &hash.buffer.at(index)?.1;
+                                members::callable(value).then(|| value.clone())
+                            } else {
+                                None
                             }
+                        };
+                        if let Some(value) = callable_field {
+                            let value =
+                                capabilities::field(ctx, storage, site, value, &[], &[], None)?;
+                            storage.addresses.discard()?;
+                            value.finish(
+                                program,
+                                ctx,
+                                frames,
+                                storage,
+                                stack,
+                                ReturnTo::Address,
+                            )?;
+                            continue;
                         }
-                        address.index(ctx, &[key])?;
+                        storage.addresses.index_top(ctx, &[key])?;
                     } else {
-                        let address = storage.addresses.pop()?;
                         if !crate::bytecode::mutating_member(name) {
-                            let (_, value) = members::call(ctx, site, name, address.value, &[])?;
+                            let receiver = storage.addresses.pop_value()?;
+                            let (_, value) = members::call(ctx, site, name, receiver, &[])?;
                             storage.addresses.push(ctx, Address::new(None, value))?;
                             continue;
                         }
-                        let guard_program = programs::address(ctx, storage, &address)?;
+                        let binding = top_object_binding(storage)?;
+                        let guard_program = programs::address_object(
+                            ctx,
+                            storage,
+                            binding.as_ref().map(|(i, _, _)| i),
+                        )?;
                         let guard = address_guard(
                             guard_program.as_deref(),
                             ctx,
                             frames,
                             storage,
-                            &address,
+                            binding.as_ref(),
                         )?;
-                        let value = address.apply(
+                        let value = storage.addresses.apply_top(
                             ctx,
                             address::Bindings {
                                 recover: !storage.handlers.data.is_empty(),
@@ -2482,22 +2491,23 @@ impl Run {
                                 bindings: &mut storage.bindings.buffer.data,
                                 namespaces: &mut storage.namespaces.data,
                             },
-                            &mut storage.addresses.data,
                             |ctx, receiver| members::call(ctx, site, name, receiver, &[]),
                         )?;
                         storage.addresses.push(ctx, Address::new(None, value))?;
                     }
                 }
                 Op::AddressMemberTarget(site, read) => {
-                    let address = storage.addresses.top_mut()?;
-                    address.check_present(ctx)?;
+                    storage.addresses.check_top_present(ctx)?;
                     let name = program.members.at(site.name as usize)?;
                     let key = ctx.bytes(name.as_bytes())?;
-                    address.member_target = true;
-                    address.selectors.push(ctx, key)?;
+                    storage.addresses.top_mut()?.member_target = true;
+                    storage.addresses.push_selector_top(ctx, key)?;
                     if read {
-                        if matches!(address.value.0, Kind::Namespace(_) | Kind::Instance(_)) {
-                            let receiver = address.value.clone();
+                        if matches!(
+                            storage.addresses.top()?.value.0,
+                            Kind::Namespace(_) | Kind::Instance(_)
+                        ) {
+                            let receiver = storage.addresses.top()?.value.clone();
                             match namespaces::member(
                                 ctx,
                                 storage,
@@ -2551,24 +2561,21 @@ impl Run {
                     }
                 }
                 Op::AddressTarget(n, read) => {
-                    let base = stack.data.len() - n as usize;
-                    let address = storage.addresses.top_mut()?;
-                    address.check_present(ctx)?;
-                    address.selectors.ensure(ctx, n as usize)?;
-                    for value in stack.data.drain(base..) {
-                        ctx.charge(1)?;
-                        address.selectors.data.push(value);
-                    }
+                    storage.addresses.check_top_present(ctx)?;
+                    storage
+                        .addresses
+                        .take_selectors_top(ctx, stack, n as usize)?;
                     if read {
-                        if matches!(address.value.0, Kind::Instance(_)) {
+                        if matches!(storage.addresses.top()?.value.0, Kind::Instance(_)) {
                             let call = operators::index(
                                 program,
                                 ctx,
-                                &address.value,
+                                &storage.addresses.top()?.value,
                                 "[]",
                                 (namespace, caller_instance),
                             )?;
-                            let args = Arguments::from_values(ctx, &address.selectors.data)?;
+                            let args =
+                                Arguments::from_values(ctx, storage.addresses.top_selectors()?)?;
                             enter_arguments(
                                 program,
                                 ctx,
@@ -2580,23 +2587,23 @@ impl Run {
                             )?;
                             continue;
                         }
-                        let value = address.read_target(ctx)?;
+                        let value = storage.addresses.read_target_top(ctx)?;
                         stack.push(ctx, value)?;
                     }
                 }
                 Op::AddressStore => {
-                    let address = storage.addresses.pop()?;
                     let value = stack.pop()?;
-                    if address.member_target
-                        && matches!(address.value.0, Kind::Namespace(_) | Kind::Instance(_))
+                    let top = storage.addresses.top()?;
+                    if top.member_target
+                        && matches!(top.value.0, Kind::Namespace(_) | Kind::Instance(_))
                     {
-                        let receiver = &address.value;
-                        let name = requires::binding_name(address.selectors.at(0)?)?;
+                        let (receiver, name_value) = storage.addresses.pop_member_target()?;
+                        let name = requires::binding_name(&name_value)?;
                         if let Some(function) = namespaces::setter(
                             program,
                             ctx,
                             storage,
-                            receiver,
+                            &receiver,
                             name,
                             namespace,
                             caller_instance,
@@ -2640,27 +2647,29 @@ impl Run {
                     }
                     // Capability objects expose declared data through dot access;
                     // ordinary hashes still require an index.
-                    if address.member_target
-                        && !matches!(&address.value.0, Kind::Hash(hash) if hash.object)
+                    if top.member_target && !matches!(&top.value.0, Kind::Hash(hash) if hash.object)
                     {
+                        let kind = top.value.type_name();
+                        storage.addresses.discard()?;
                         return Err(Error::new(
                             ErrorKind::Type,
-                            format!("cannot assign to {}", address.value.type_name()),
+                            format!("cannot assign to {kind}"),
                         ));
                     }
-                    if matches!(address.value.0, Kind::Instance(_)) {
+                    if matches!(top.value.0, Kind::Instance(_)) {
                         let call = operators::index(
                             program,
                             ctx,
-                            &address.value,
+                            &top.value,
                             "[]=",
                             (namespace, caller_instance),
                         )?;
+                        let selectors = storage.addresses.top_selectors()?;
                         let mut args = Arguments::empty();
-                        args.positional =
-                            Buffer::with_capacity(ctx, address.selectors.data.len() + 1)?;
-                        args.positional.extend(ctx, &address.selectors.data)?;
+                        args.positional = Buffer::with_capacity(ctx, selectors.len() + 1)?;
+                        args.positional.extend(ctx, selectors)?;
                         args.positional.push(ctx, value.clone())?;
+                        storage.addresses.discard()?;
                         enter_arguments(
                             program,
                             ctx,
@@ -2673,10 +2682,20 @@ impl Run {
                         frames.top_mut()?.return_to = ReturnTo::Assigned(value);
                         continue;
                     }
-                    let guard_program = programs::address(ctx, storage, &address)?;
-                    let guard =
-                        address_guard(guard_program.as_deref(), ctx, frames, storage, &address)?;
-                    let value = address.assign(
+                    let binding = top_object_binding(storage)?;
+                    let guard_program = programs::address_object(
+                        ctx,
+                        storage,
+                        binding.as_ref().map(|(i, _, _)| i),
+                    )?;
+                    let guard = address_guard(
+                        guard_program.as_deref(),
+                        ctx,
+                        frames,
+                        storage,
+                        binding.as_ref(),
+                    )?;
+                    let value = storage.addresses.assign_top(
                         ctx,
                         address::Bindings {
                             recover: !storage.handlers.data.is_empty(),
@@ -2686,17 +2705,16 @@ impl Run {
                             bindings: &mut storage.bindings.buffer.data,
                             namespaces: &mut storage.namespaces.data,
                         },
-                        &mut storage.addresses.data,
                         value,
                     )?;
                     stack.push(ctx, value)?;
                 }
                 Op::AddressDrop => {
-                    storage.addresses.pop()?;
+                    storage.addresses.discard()?;
                 }
                 Op::Mutate(site, n) => {
                     let address = storage.addresses.top()?;
-                    let method = if let Some(method) = &address.capability {
+                    let method = if let address::Target::Capability(method) = &address.target {
                         Some(method.clone())
                     } else {
                         capabilities::member(
@@ -2722,12 +2740,12 @@ impl Run {
                             None,
                             site.auto,
                         )?;
-                        storage.addresses.data.pop();
+                        storage.addresses.discard()?;
                         stack.data.truncate(base);
                         value.finish(program, ctx, frames, storage, stack, ReturnTo::Stack)?;
                         continue;
                     }
-                    let function = if let Some(function) = &address.exported {
+                    let function = if let address::Target::Exported(function) = &address.target {
                         Some(function.clone())
                     } else {
                         crate::exports::member(
@@ -2744,19 +2762,21 @@ impl Run {
                         let base = stack.data.len() - n as usize;
                         let args = Arguments::from_values(ctx, stack.tail(base)?)?;
                         stack.data.truncate(base);
-                        storage.addresses.data.pop();
+                        storage.addresses.discard()?;
                         requires::invoke(ctx, frames, storage, &function, args, site.auto, base)?;
                         continue;
                     }
                     let base = stack.data.len() - n as usize;
-                    let address = storage.addresses.pop()?;
-                    if matches!(address.value.0, Kind::Namespace(_) | Kind::Instance(_)) {
-                        let receiver = &address.value;
+                    if matches!(
+                        storage.addresses.top()?.value.0,
+                        Kind::Namespace(_) | Kind::Instance(_)
+                    ) {
+                        let receiver = storage.addresses.top()?.value.clone();
                         let name = program.members.at(site.name as usize)?;
                         match namespaces::member(
                             ctx,
                             storage,
-                            receiver,
+                            &receiver,
                             site,
                             name,
                             namespaces::Access {
@@ -2768,6 +2788,7 @@ impl Run {
                         )? {
                             namespaces::Member::Function(function) => {
                                 let args = Arguments::from_values(ctx, stack.tail(base)?)?;
+                                storage.addresses.discard()?;
                                 enter_arguments(
                                     program, ctx, frames, storage, function, args, base,
                                 )?;
@@ -2779,12 +2800,13 @@ impl Run {
                                     ctx,
                                     storage,
                                     site,
-                                    Some(receiver),
+                                    Some(&receiver),
                                     value,
                                     stack.tail(base)?,
                                     &[],
                                     None,
                                 )?;
+                                storage.addresses.discard()?;
                                 stack.data.truncate(base);
                                 value.finish(
                                     program,
@@ -2801,19 +2823,30 @@ impl Run {
                                 let value = dispatch::type_predicate(
                                     program, ctx, frames, storage, &module, &args,
                                 )?;
+                                storage.addresses.discard()?;
                                 stack.data.truncate(base);
                                 stack.push(ctx, value)?;
                                 continue;
                             }
                             namespaces::Member::Missing => {
-                                namespaces::fallback(ctx, storage, receiver, name, false)?
+                                namespaces::fallback(ctx, storage, &receiver, name, false)?
                             }
                         }
                     }
-                    let guard_program = programs::address(ctx, storage, &address)?;
-                    let guard =
-                        address_guard(guard_program.as_deref(), ctx, frames, storage, &address)?;
-                    let value = address.apply(
+                    let binding = top_object_binding(storage)?;
+                    let guard_program = programs::address_object(
+                        ctx,
+                        storage,
+                        binding.as_ref().map(|(i, _, _)| i),
+                    )?;
+                    let guard = address_guard(
+                        guard_program.as_deref(),
+                        ctx,
+                        frames,
+                        storage,
+                        binding.as_ref(),
+                    )?;
+                    let value = storage.addresses.apply_top(
                         ctx,
                         address::Bindings {
                             recover: !storage.handlers.data.is_empty(),
@@ -2823,7 +2856,6 @@ impl Run {
                             bindings: &mut storage.bindings.buffer.data,
                             namespaces: &mut storage.namespaces.data,
                         },
-                        &mut storage.addresses.data,
                         |ctx, receiver| {
                             let name = program.members.at(site.name as usize)?;
                             let args = stack.tail(base)?;
@@ -2896,7 +2928,7 @@ impl Run {
                         ctx,
                         LoopState {
                             base: stack.data.len(),
-                            address_base: storage.addresses.data.len(),
+                            address_base: storage.addresses.len(),
                             bypass_base: storage.bypasses.data.len(),
                             argument_base: storage.arguments.data.len(),
                             text_base: storage.texts.len(),
@@ -2939,7 +2971,7 @@ impl Run {
                         state.last = value;
                     }
                     stack.data.truncate(state.base);
-                    storage.addresses.data.truncate(state.address_base);
+                    storage.addresses.truncate(state.address_base);
                     storage.bypasses.data.truncate(state.bypass_base);
                     storage.texts.truncate(state.text_base);
                     storage.arguments.data.truncate(state.argument_base);
@@ -2948,7 +2980,7 @@ impl Run {
                 Op::LoopEnd => {
                     let state = storage.loops.pop()?;
                     stack.data.truncate(state.base);
-                    storage.addresses.data.truncate(state.address_base);
+                    storage.addresses.truncate(state.address_base);
                     storage.bypasses.data.truncate(state.bypass_base);
                     storage.texts.truncate(state.text_base);
                     storage.arguments.data.truncate(state.argument_base);
@@ -3552,10 +3584,12 @@ impl Run {
                 Op::AddressJumpNil(target, value_result) => {
                     if matches!(storage.addresses.top()?.value.0, Kind::Nil) {
                         if value_result {
-                            storage.addresses.data.pop();
+                            storage.addresses.discard()?;
                             stack.push(ctx, Value::nil())?;
                         } else {
-                            *storage.addresses.top_mut()? = Address::new(None, Value::nil());
+                            storage
+                                .addresses
+                                .replace_top(Address::new(None, Value::nil()))?;
                         }
                         frame.ip = target as usize;
                     }
@@ -3943,11 +3977,10 @@ fn set_ivar(
     value: &Value,
 ) -> Result<()> {
     if let Some(field) = crate::objects::field_slot(ctx, instance, name)? {
-        address::refresh(
+        storage.addresses.refresh(
             ctx,
             address::Root::Object(instance.clone(), field),
             value,
-            &mut storage.addresses.data,
             &[],
         )?;
     }
@@ -4044,19 +4077,28 @@ fn prepare_type<'a>(
     }
 }
 
+fn top_object_binding(
+    storage: &Storage,
+) -> Access<Option<(Arc<crate::objects::Instance>, usize, bool)>> {
+    let address = storage.addresses.top()?;
+    Ok(address
+        .object_binding()
+        .map(|(instance, field)| (instance.clone(), field, address.proven)))
+}
+
 fn address_guard<'a>(
     program: Option<&'a Program>,
     ctx: &mut CallContext,
     frames: &Buffer<Frame>,
     storage: &mut Storage,
-    address: &Address,
+    binding: Option<&(Arc<crate::objects::Instance>, usize, bool)>,
 ) -> Result<Option<crate::types::Prepared<'a>>> {
-    let Some((instance, field)) = address.object_binding().filter(|_| !address.proven) else {
+    let Some((instance, field, false)) = binding else {
         return Ok(None);
     };
     let program = program
         .ok_or_else(|| Error::new(ErrorKind::Host, "object address has no owning program"))?;
-    let name = crate::objects::field_name(instance, field)?;
+    let name = crate::objects::field_name(instance, *field)?;
     let name = std::str::from_utf8(
         name.as_bytes()
             .ok_or(violation("object field name must be bytes"))?,
@@ -5166,7 +5208,7 @@ impl Frame {
             iteration_base: narrow(storage.iterations.data.len())?,
             base: narrow(base)?,
             local_base: narrow(local_base)?,
-            address_base: narrow(storage.addresses.data.len())?,
+            address_base: narrow(storage.addresses.len())?,
             bypass_base: narrow(storage.bypasses.data.len())?,
             text_base: narrow(storage.texts.len())?,
             loop_base: narrow(storage.loops.data.len())?,
@@ -5322,8 +5364,8 @@ fn enter_block(
 }
 
 /// Drops an unused loop-tail array alias before the next append to that array.
-fn take_loop_alias(storage: &mut Storage, receiver: &Value) -> Access<bool> {
-    let state = storage.loops.top_mut()?;
+fn take_loop_alias(loops: &mut Buffer<LoopState>, receiver: &Value) -> Access<bool> {
+    let state = loops.top_mut()?;
     if let (Kind::Array(last), Kind::Array(receiver)) = (&state.last.0, &receiver.0)
         && Arc::ptr_eq(last, receiver)
     {
@@ -5486,7 +5528,7 @@ fn unwind(
     storage.locals.data.truncate(frame.local_base());
     storage.iterations.data.truncate(frame.iteration_base());
     release_iteration_pool(storage, pooled);
-    storage.addresses.data.truncate(frame.address_base());
+    storage.addresses.truncate(frame.address_base());
     storage.bypasses.data.truncate(frame.bypass_base());
     storage.texts.truncate(frame.text_base());
     frames.data.truncate(target);

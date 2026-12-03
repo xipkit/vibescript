@@ -360,7 +360,7 @@ fn restore(
         unwind(frames, storage, stack, owner + 1)?;
     }
     stack.data.truncate(state.stack);
-    storage.addresses.data.truncate(state.addresses);
+    storage.addresses.truncate(state.addresses);
     storage.bypasses.data.truncate(state.bypasses);
     storage.texts.truncate(state.texts);
     storage.iterations.data.truncate(state.iterations);
@@ -387,7 +387,7 @@ pub(super) fn begin(
     let owner = frames.data.len() - 1;
     let snapshot = Snapshot {
         stack: stack.data.len(),
-        addresses: storage.addresses.data.len(),
+        addresses: storage.addresses.len(),
         bypasses: storage.bypasses.data.len(),
         texts: storage.texts.len(),
         arguments: storage.arguments.data.len(),
@@ -897,7 +897,7 @@ pub(super) fn apply_control(
             state.broken = true;
             state.break_value = value;
             stack.data.truncate(state.base);
-            storage.addresses.data.truncate(state.address_base);
+            storage.addresses.truncate(state.address_base);
             storage.bypasses.data.truncate(state.bypass_base);
             storage.texts.truncate(state.text_base);
             storage.arguments.data.truncate(state.argument_base);
@@ -911,7 +911,7 @@ pub(super) fn apply_control(
             storage.loops.data.truncate(loop_index + 1);
             let state = storage.loops.at(loop_index)?;
             stack.data.truncate(state.base);
-            storage.addresses.data.truncate(state.address_base);
+            storage.addresses.truncate(state.address_base);
             storage.bypasses.data.truncate(state.bypass_base);
             storage.texts.truncate(state.text_base);
             storage.arguments.data.truncate(state.argument_base);
@@ -980,7 +980,7 @@ pub(super) fn apply_control(
                 ReturnTo::Assigned(value) => stack.push(ctx, value)?,
                 ReturnTo::Negate => stack.push(ctx, Value::boolean(!value.truthy()))?,
                 ReturnTo::Local(slot) => {
-                    address::refresh(ctx, slot, &value, &mut storage.addresses.data, &[])?;
+                    storage.addresses.refresh(ctx, slot, &value, &[])?;
                     *storage.locals.at_mut(slot)? = Some(value.clone());
                     stack.push(ctx, value)?;
                 }

@@ -59,21 +59,26 @@ pub(super) fn set_field(
     }
     programs::imported(ctx, storage, &value)?;
     if let Some(found) = location {
-        let mut address = open(ctx, storage, found)?;
-        address.selectors.push(ctx, key)?;
-        address.assign(
-            ctx,
-            address::Bindings {
-                guard: None,
-                recover: true,
-                locals: &mut storage.locals.data,
-                globals: &mut storage.globals.data,
-                bindings: &mut storage.bindings.buffer.data,
-                namespaces: &mut storage.namespaces.data,
-            },
-            &mut storage.addresses.data,
-            value,
-        )?;
+        let base = storage.addresses.len();
+        let assigned = (|| -> Result<()> {
+            open(ctx, storage, found)?;
+            storage.addresses.push_selector_top(ctx, key)?;
+            storage.addresses.assign_top(
+                ctx,
+                address::Bindings {
+                    guard: None,
+                    recover: true,
+                    locals: &mut storage.locals.data,
+                    globals: &mut storage.globals.data,
+                    bindings: &mut storage.bindings.buffer.data,
+                    namespaces: &mut storage.namespaces.data,
+                },
+                value,
+            )?;
+            Ok(())
+        })();
+        storage.addresses.truncate(base);
+        assigned?;
         if let Some(current) = read(ctx, storage, found)? {
             *receiver = current;
         }
@@ -215,12 +220,15 @@ fn text(name: &Value) -> &str {
 }
 
 /// Opens a write address at a location `read` has just confirmed.
-fn open(ctx: &mut CallContext, storage: &mut Storage, location: &Location) -> Result<Address> {
-    let mut address = requires::binding_address(ctx, storage, text(&location.name))?;
+fn open(ctx: &mut CallContext, storage: &mut Storage, location: &Location) -> Result<()> {
+    let address = requires::binding_address(ctx, storage, text(&location.name))?;
+    storage.addresses.push(ctx, address)?;
     for key in &location.path.data {
-        address.index(ctx, std::slice::from_ref(key))?;
+        storage
+            .addresses
+            .index_top(ctx, std::slice::from_ref(key))?;
     }
-    Ok(address)
+    Ok(())
 }
 
 /// Reads the hash currently stored at `location`.

@@ -490,14 +490,20 @@ pub(super) fn set(
     let index = state(program, ctx, storage, module)?;
     if let Some(backing) = &storage.namespaces.at(index)?.backing {
         if let Some(field) = crate::objects::field_slot(ctx, backing, name)? {
-            address::refresh(
+            let backing = backing.clone();
+            storage.addresses.refresh(
                 ctx,
-                address::Root::Environment(backing.clone(), field),
+                address::Root::Environment(backing, field),
                 &value,
-                &mut storage.addresses.data,
                 &[],
             )?;
         }
+        let backing = storage
+            .namespaces
+            .at(index)?
+            .backing
+            .as_ref()
+            .ok_or(violation("namespace backing must be present"))?;
         return crate::objects::set(ctx, backing, name, &value);
     }
     if let Some(field) = storage
@@ -506,13 +512,9 @@ pub(super) fn set(
         .fields
         .find(ctx, name.as_bytes())?
     {
-        address::refresh(
-            ctx,
-            address::Root::Field(index, field),
-            &value,
-            &mut storage.addresses.data,
-            &[],
-        )?;
+        storage
+            .addresses
+            .refresh(ctx, address::Root::Field(index, field), &value, &[])?;
     }
     storage
         .namespaces

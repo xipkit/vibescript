@@ -61,13 +61,9 @@ pub(super) fn set(
     value: &Value,
 ) -> Result<()> {
     if let Some(field) = storage.bindings.find(ctx, name.as_bytes())? {
-        address::refresh(
-            ctx,
-            address::Root::Binding(field),
-            value,
-            &mut storage.addresses.data,
-            &[],
-        )?;
+        storage
+            .addresses
+            .refresh(ctx, address::Root::Binding(field), value, &[])?;
     }
     storage
         .bindings

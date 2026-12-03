@@ -184,6 +184,20 @@ The [differential tests](../../docs/checker-diff.md), extended to hosts, nested 
 
 ## Counter log
 
+- Shared address hop and selector stacks (2026-12-02, `VIBE-217`): pending
+  write addresses keep their `path` hops and `selectors` on shared stacks in
+  `Storage::addresses` instead of per-`Address` `Buffer`s, shrinking `Address`
+  from 160 to 80 bytes and reusing the selector and hop buffers across indexed
+  writes. Retaining the shared selector buffer (16 B on single-key writes) and
+  hop buffer (256 B on nested writes) until call exit adds +16 B or +256 B to
+  later peaks in 459 cases, while exact selector growth on member targets
+  (-112 B) and sharing hops across nested addresses (-256 B) lower peaks in 44
+  cases. A paired same-checkout sweep of 197,937 cases against `22f564d0`
+  isolates 503 peak-byte changes with zero step, retained-byte, observation or
+  quota-outcome changes (aside from the four clock-dependent replay cases), and
+  SIMD and portable accounting match on all 148,384 stable cases. Recorded only
+  32 conformance, 178 language, 11 compatibility and 282 replay cases via
+  `--cases`; every unselected counter and all observations are preserved.
 - Copy-on-write in-place string append and interpolation scratch reuse (2026-12-02):
   uniquely-owned, unshared, budget-owned `Bytes::Owned` operands append in place
   with amortized doubling (clamped to remaining memory headroom) and shrink back
@@ -207,7 +221,6 @@ The [differential tests](../../docs/checker-diff.md), extended to hosts, nested 
   3,144 peak bytes; `string_build/metered` from 15,100 to 14,600 steps and
   19,968 to 19,658 peak bytes; `99_bottles_of_beer.vibe` from 35,889 to 16,489
   steps and 38,450 to 28,380 peak bytes (retained 11,996 unchanged).
-
 - Root capability and global bindings now live in a flat `Hash` on `Storage`
   instead of allocating an `objects::Heap` environment instance, `CallContext`
   no longer allocates a separate `capability_names` buffer, and pure,
@@ -219,7 +232,6 @@ The [differential tests](../../docs/checker-diff.md), extended to hosts, nested 
   retained bytes; all observations and quota outcomes stay unchanged aside from
   the four pre-existing clock- and UUID-dependent replay cases. Only those 629
   counter deltas were applied.
-
 - Distinct-key hash literals (2026-12-02): hash literals whose compile-time
   keys are all distinct and below `INDEX_THRESHOLD` (`16`) now emit
   `Extended::Hash(n, true)` and run through an outlined helper from
@@ -238,7 +250,6 @@ The [differential tests](../../docs/checker-diff.md), extended to hosts, nested 
   step deltas were applied to existing records, preserving all observations and
   pre-existing path/platform offsets. See the
   [paired audit](../../benchmarks/results/distinct-hash-literals/counter-audit.json.gz).
-
 - Strings and symbols up to 14 bytes now fit in the Value slot. Across
   233,902 paired engine and parser cases, 113,840 successful calls use a lower
   tracked peak and 58,382 retain fewer bytes. Every call that succeeded in both
@@ -247,7 +258,6 @@ The [differential tests](../../docs/checker-diff.md), extended to hosts, nested 
   clock- and UUID-dependent observations vary. The
   [paired audit](../../benchmarks/results/inline-strings/counter-audit.json.gz)
   records every counter and quota delta against `20247675`.
-
 - Cheap eager match data (2026-11-06): fixed field keys and empty values are
   immutable process constants, and captures are built without a temporary
   whole-match vector. Dynamic fields, offsets, buffers and hash headers remain
