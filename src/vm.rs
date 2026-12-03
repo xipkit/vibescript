@@ -4797,15 +4797,24 @@ fn enter(
     if frames.data.len() >= ctx.options.limits.recursion {
         return recursion_exceeded(ctx);
     }
-    let params = fun.params(program)?;
-    if args.len() != params.len() {
-        return Err(call_arity_error(params, args.len()));
+    if args.len() != fun.parameter_count() {
+        return Err(call_arity_error(fun.params(program)?, args.len()));
     }
-    let local_base = open_locals(ctx, program, storage, Some(function))?;
+    let local_base = open_locals(ctx, storage, fun.locals as usize)?;
     let pinned = programs::pin(ctx, storage, program.index)?;
-    for (param, arg) in params.iter().zip(args) {
-        ctx.charge(1)?;
-        *storage.locals.at_mut(local_base + param.slot)? = Some(arg.clone());
+    if fun.proven.is_some() {
+        let parameters = storage
+            .locals
+            .span_mut(local_base, local_base + args.len())?;
+        for (slot, arg) in parameters.iter_mut().zip(args) {
+            ctx.charge(1)?;
+            *slot = Some(arg.clone());
+        }
+    } else {
+        for (param, arg) in fun.params(program)?.iter().zip(args) {
+            ctx.charge(1)?;
+            *storage.locals.at_mut(local_base + param.slot)? = Some(arg.clone());
+        }
     }
     // Built within the push, which spares the frame an intermediate copy.
     frames.push(
@@ -5108,23 +5117,18 @@ fn new_frame(
     function: Option<usize>,
     base: usize,
 ) -> Result<Frame> {
-    let local_base = open_locals(ctx, program, storage, function)?;
+    let locals = match function {
+        Some(index) => program.functions.at(index)?.locals as usize,
+        None => 0,
+    };
+    let local_base = open_locals(ctx, storage, locals)?;
     let pinned = programs::pin(ctx, storage, program.index)?;
     Ok(Frame::new(pinned, storage, function, base, local_base)?)
 }
 
 /// Adds a function's unbound locals to storage, returning where they start.
-fn open_locals(
-    ctx: &mut CallContext,
-    program: &Program,
-    storage: &mut Storage,
-    function: Option<usize>,
-) -> Result<usize> {
+fn open_locals(ctx: &mut CallContext, storage: &mut Storage, locals: usize) -> Result<usize> {
     let local_base = storage.locals.data.len();
-    let locals = match function {
-        Some(index) => program.functions.at(index)?.locals as usize,
-        None => 0,
-    };
     let Some(capacity) = local_base.checked_add(locals) else {
         return ctx.fail(ErrorKind::Memory, "allocation size overflow");
     };

@@ -624,9 +624,9 @@ pub(crate) struct Function {
     pub plain: bool,
     /// Where a call from checked code starts, past the prologue's parameter
     /// checks, when every parameter is a required positional one that such
-    /// a call binds directly: untyped, or typed with a type whose check the
-    /// checker proves (see [`crate::types::Type::unproven`]). Host entry
-    /// calls still run the prologue.
+    /// a call binds directly in the first local slots: untyped, or typed with
+    /// a type whose check the checker proves (see [`crate::types::Type::unproven`]).
+    /// Host entry calls still check their arguments.
     pub proven: Option<u32>,
     pub locals: u32,
     instructions: Span,
@@ -674,10 +674,10 @@ struct QualifiedName {
 }
 
 impl FunctionName {
-    fn new(name: String) -> Self {
+    fn new(name: &str) -> Self {
         if name.contains(['.', '#']) {
             Self::Qualified(Box::new(QualifiedName {
-                full: name.into_boxed_str(),
+                full: name.into(),
                 trace: OnceLock::new(),
             }))
         } else {
@@ -708,6 +708,9 @@ impl Span {
     }
 
     fn append<T>(buffer: &mut Vec<T>, values: &mut Vec<T>) -> crate::checked::Access<Self> {
+        if values.is_empty() {
+            return Ok(Self::default());
+        }
         let span = Self::new(buffer.len(), values.len())?;
         buffer.append(values);
         Ok(span)
@@ -1048,12 +1051,16 @@ pub(crate) fn compile_parsed(
             work,
         )?;
     }
+    // Only named definitions have formal parameters. Their total is known
+    // before any bytecode is emitted, including generated namespace methods.
+    program.params = Vec::with_capacity(defs.iter().map(|def| def.params.len()).sum());
     program.functions = (0..defs.len()).map(|_| Function::default()).collect();
     // The locals each function's `begin`s have their handlers reset, which
     // the program keeps: charged until the whole program is compiled, not
     // only until each function is.
     let mut handler_locals = None;
-    let mut scratch = Vec::<Instructions>::new();
+    let mut instructions = Instructions::default();
+    let mut scratch = Vec::new();
     for (index, def) in defs.into_iter().enumerate() {
         work.bytes(def.name.len())?;
         let mut binds_parameters = false;
@@ -1066,7 +1073,6 @@ pub(crate) fn compile_parsed(
         }
         plain &= !binds_parameters;
         let params_start = program.params.len();
-        let instructions = scratch.pop().unwrap_or_default();
         let compiling = Compiling::new(Compiler {
             work,
             facts,
@@ -1081,7 +1087,7 @@ pub(crate) fn compile_parsed(
             outer_typed: Buffer::new(),
             locals: Table::new(),
             slots: 0,
-            instructions,
+            instructions: std::mem::take(&mut instructions),
             scratch: &mut scratch,
             offset: def.offset,
             parameters: Table::new(),
@@ -1144,7 +1150,7 @@ pub(crate) fn compile_parsed(
                 .map(|(name, setter)| (name.into_string().into_boxed_str(), setter)),
             namespace: contexts.at(index)?.0.map(narrow).transpose()?,
             initializer: contexts.at(index)?.1,
-            name: FunctionName::new(def.name.into_string()),
+            name: FunctionName::new(&def.name),
             params,
             binds_parameters,
             plain,
@@ -1157,7 +1163,7 @@ pub(crate) fn compile_parsed(
             ..Function::default()
         };
         c.instructions.finish(c.program, &mut function)?;
-        c.scratch.push(c.instructions);
+        instructions = c.instructions;
         *program.functions.at_mut(index)? = function;
     }
     program.shared_slots = HashMap::new();
@@ -1176,7 +1182,6 @@ pub(crate) fn compile_parsed(
     }
     program.instructions.shrink_to_fit();
     program.locations.shrink_to_fit();
-    program.params.shrink_to_fit();
     program.local_names.shrink_to_fit();
     program.captures.shrink_to_fit();
     program.bits.shrink_to_fit();
@@ -2468,7 +2473,12 @@ impl<'a, 'x> Compiling<'a, 'x> {
                 c.emit(Op::BindEnd);
             }
             let mut direct = additions.prologue.is_empty();
-            for (param, compiled) in def.params.iter().zip(c.program.params.tail(params_start)?) {
+            for (index, (param, compiled)) in def
+                .params
+                .iter()
+                .zip(c.program.params.tail(params_start)?)
+                .enumerate()
+            {
                 work.checkpoint()?;
                 work.charge(1)?;
                 let proven_type = match compiled.ty {
@@ -2476,6 +2486,7 @@ impl<'a, 'x> Compiling<'a, 'x> {
                     None => true,
                 };
                 direct &= param.kind == ParamKind::Positional
+                    && compiled.slot == index
                     && param.default.is_none()
                     && !(c.instance && param.ivar.is_some())
                     && proven_type;
