@@ -208,6 +208,8 @@ class CommandLineTests(unittest.TestCase):
                         for suffix in ["", "-alloc"]:
                             self.assertEqual(seen["bins"][f"rust-before-{flavor}{suffix}"], f"baseline rust-{flavor}{suffix}".encode())
                     self.assertEqual(measure.called, arguments != ["--validate-only"])
+                    if measure.called:
+                        self.assertEqual(measure.call_args.kwargs["baseline_revision"], REVISION)
             validate = Mock(return_value={})
             self.assertEqual(self.main(Path(directory) / "alone", "--validate-only", validate=validate)[0], 0)
             validate.assert_called_once_with((Path(directory) / "alone").resolve(), None)
@@ -376,6 +378,7 @@ class MeasurementReportTests(unittest.TestCase):
                               f"medians >1.2x own best: {portable['pulled_up_medians']}/20; "
                               f"{'UNRELIABLE' if noisy else 'ok'}\n", stdout.getvalue())
                 self.assertIn("rust-simd: disturbed rounds [] of 8; medians >1.2x own best: 0/20; ok\n", stdout.getvalue())
+                self.assertNotIn("Median timing changes", stdout.getvalue())
                 if noisy:
                     self.assertIn("WARNING: rust-portable timing is UNRELIABLE", stderr.getvalue())
                     self.assertNotIn("rust-simd", stderr.getvalue())
@@ -423,6 +426,89 @@ class MeasurementReportTests(unittest.TestCase):
                 self.assertIn(f"{variant}: disturbed rounds [] of 4; medians >1.2x own best: 0/4; "
                               "ok (partial run: 4 of 8 core cases)\n", stdout.getvalue())
             self.assertEqual(stderr.getvalue(), "")
+
+    def test_paired_partial_report_shows_reliability_for_both_binaries(self):
+        """Report median deltas even when either side of a pair has noisy samples."""
+        name = "json_transform/metered"
+        medians = {"rust-before-portable": 100, "rust-portable": 125,
+                   "rust-before-simd": 200, "rust-simd": 150}
+        noisy = {"rust-before-portable", "rust-simd"}
+
+        def invoke(variant, fixtures, iterations, mode, path):
+            records = []
+            for case in json.loads(fixtures.read_text()):
+                timing = 100
+                if case["name"] == name:
+                    timing = medians[variant.removesuffix("-alloc")]
+                    if variant in noisy and path.name.startswith("round-00-"):
+                        timing /= 2
+                records.append(record(case["name"], timing))
+            return records
+
+        with tempfile.TemporaryDirectory() as directory, suite(NAMES):
+            out = Path(directory)
+            cases, selection = compare.select("core", [compare.case_pattern("^json_transform/")])
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with patch.object(compare, "VARIANTS", list(medians)), \
+                 patch.object(compare, "invoke", side_effect=invoke), \
+                 patch.object(compare, "run", side_effect=rss_run), \
+                 contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                compare.measure(out, 4, 1, {case["name"]: "digest" for case in cases}, cases, selection,
+                                baseline_revision=REVISION)
+            summary = json.loads((out / "summary.json").read_text())
+
+        self.assertEqual({variant: timing["median_ns"] for variant, timing in summary["cases"][name].items()}, medians)
+        self.assertEqual(summary["cases"][name]["rust-before-portable"]["samples_ns"], [50, 100, 100, 100])
+        self.assertEqual(stdout.getvalue().splitlines()[-10:], [
+            f"Median timing changes from baseline {REVISION} to current",
+            "Timing coverage: 2 of 8 core cases (partial run). All timings in summary.json.",
+            "portable timing reliability (baseline: UNRELIABLE, current: ok)",
+            "  Largest slowdowns (1 of 1)",
+            f"    {name}: +25.00% (100.00 -> 125.00 ns)",
+            "  No speedups",
+            "simd timing reliability (baseline: ok, current: UNRELIABLE)",
+            "  No slowdowns",
+            "  Largest speedups (1 of 1)",
+            f"    {name}: -25.00% (200.00 -> 150.00 ns)",
+        ])
+
+    def test_full_paired_report_shows_the_largest_changes_in_each_direction(self):
+        """Rank percentages ahead of absolute deltas and cap each direction independently."""
+        timings = {}
+        for percent in (10, 30, 20, 60, 40, 50):
+            baseline = 100 if percent == 60 else 1000
+            for direction, sign in [("slower", 1), ("faster", -1)]:
+                timings[f"{direction}-{percent}"] = {
+                    "rust-before-portable": {"median_ns": baseline},
+                    "rust-portable": {"median_ns": baseline * (100 + sign * percent) / 100},
+                    "rust-before-simd": {"median_ns": 1000},
+                    "rust-simd": {"median_ns": 1000},
+                }
+        timings["slower-060"] = timings["slower-60"]
+        timings["faster-10"]["rust-before-simd"]["median_ns"] = 0
+        size = len(timings)
+        summary = {
+            "selection": {"suite": "core", "case_count": size, "suite_case_count": size, "partial": False},
+            "cases": timings,
+            "timing_reliability": {variant: {"reliable": True} for variant in timings["slower-10"]},
+        }
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            compare.report_timing_changes(summary, REVISION)
+
+        self.assertIn(f"Timing coverage: {size} of {size} core cases. All timings in summary.json.", stdout.getvalue())
+        self.assertIn("Largest slowdowns (5 of 7)", stdout.getvalue())
+        self.assertIn("Largest speedups (5 of 6)", stdout.getvalue())
+        self.assertEqual([line.strip().split(":")[0] for line in stdout.getvalue().splitlines() if line.startswith("    ")], [
+            "slower-060", "slower-60", "slower-50", "slower-40", "slower-30",
+            "faster-60", "faster-50", "faster-40", "faster-30", "faster-20",
+        ])
+        self.assertEqual(stdout.getvalue().splitlines()[-4:], [
+            "simd timing reliability (baseline: ok, current: ok)",
+            "  Cases with zero baseline median: 1 (relative change unavailable)",
+            "  No slowdowns",
+            "  No speedups",
+        ])
 
 
 if __name__ == "__main__":

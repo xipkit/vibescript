@@ -5,10 +5,14 @@ Validation checks every build against the golden corpora and the fixture
 expectations. --baseline adds preserved builds of an earlier revision to
 validation and timing, for before-and-after comparisons, and validation reports
 each fixture whose accounting differs from the baseline build of its flavor.
+Paired timing reports the largest per-case median changes in each direction
+for each flavor.
 --cases times only the suite's cases whose names match, and the summary records
 the run as partial. Timing summaries flag medians and rounds that may have been
 disturbed by load.
 """
+from __future__ import annotations
+
 import argparse
 import hashlib
 import json
@@ -39,6 +43,7 @@ ACCOUNTING=["steps","tracked_peak_bytes","tracked_retained_bytes"]
 BASELINE_PAIRS={flavor:(f"rust-before-{flavor}",f"rust-{flavor}") for flavor in ["portable","simd"]}
 # Like golden.py's counter drift, an accounting report prints only its first few fixtures.
 SHOWN_CHANGES=10
+SHOWN_TIMING_CHANGES=5
 # The case generators that --suite chooses between.
 SUITES={"core":benchmark_cases,"site":site_benchmark_cases,"json":json_benchmark_cases,"text":text_benchmark_cases,"parse":parse_benchmark_cases}
 
@@ -201,7 +206,46 @@ def coverage(selection):
     return f"{selection['case_count']} of {selection['suite_case_count']} {selection['suite']} cases"
 
 
-def measure(out,rounds,target_ms,expected,cases,selection):
+def report_timing_changes(summary: dict, baseline_revision: str) -> None:
+    """Print the largest paired median changes by relative size within each flavor."""
+    selection = summary["selection"]
+    partial = " (partial run)" if selection["partial"] else ""
+    print(f"Median timing changes from baseline {baseline_revision} to current", flush=True)
+    print(f"Timing coverage: {coverage(selection)}{partial}. All timings in summary.json.", flush=True)
+
+    reliability = summary["timing_reliability"]
+    for flavor, (before, current) in BASELINE_PAIRS.items():
+        baseline_status = "ok" if reliability[before]["reliable"] else "UNRELIABLE"
+        current_status = "ok" if reliability[current]["reliable"] else "UNRELIABLE"
+        print(f"{flavor} timing reliability (baseline: {baseline_status}, current: {current_status})", flush=True)
+
+        slowdowns, speedups = [], []
+        zero_baselines = 0
+        for name, timings in summary["cases"].items():
+            old_ns = timings[before]["median_ns"]
+            new_ns = timings[current]["median_ns"]
+            if old_ns == 0:
+                zero_baselines += 1
+                continue
+            if old_ns != new_ns:
+                percent = 100 * (new_ns - old_ns) / old_ns
+                changes = slowdowns if percent > 0 else speedups
+                changes.append((percent, name, old_ns, new_ns))
+        if zero_baselines:
+            print(f"  Cases with zero baseline median: {zero_baselines} (relative change unavailable)", flush=True)
+
+        for label, changes in [("slowdowns", slowdowns), ("speedups", speedups)]:
+            if not changes:
+                print(f"  No {label}", flush=True)
+                continue
+            shown = sorted(changes, key=lambda change: (-abs(change[0]), change[1]))[:SHOWN_TIMING_CHANGES]
+            print(f"  Largest {label} ({len(shown)} of {len(changes)})", flush=True)
+            for percent, name, old_ns, new_ns in shown:
+                print(f"    {name}: {percent:+.2f}% ({old_ns:,.2f} -> {new_ns:,.2f} ns)", flush=True)
+
+
+def measure(out, rounds, target_ms, expected, cases, selection, *, baseline_revision: str | None = None) -> None:
+    """Measure and save each binary's timings, allocations and RSS, then report paired changes if requested."""
     cases=[{k:v for k,v in case.items() if k!="expected"} for case in cases]
     path=out/"measurement-inputs.json";path.write_text(json.dumps(cases,ensure_ascii=False,sort_keys=True)+"\n")
     pilot={};pilot_digests={}
@@ -260,6 +304,8 @@ def measure(out,rounds,target_ms,expected,cases,selection):
         print(f"{variant}: disturbed rounds {report['disturbed_rounds']} of {rounds}; medians >1.2x own best: {report['pulled_up_medians']}/{report['case_count']}; {'ok' if report['reliable'] else 'UNRELIABLE'}{partial}",flush=True)
         if not report["reliable"]:
             print(f"WARNING: {variant} timing is UNRELIABLE; machine load may have disturbed the run. Rerun on a quiet machine before drawing performance conclusions.",file=sys.stderr,flush=True)
+    if baseline_revision is not None:
+        report_timing_changes(summary, baseline_revision)
 
 
 def cpu_name():
@@ -277,7 +323,7 @@ def cpu_name():
 def main():
     parser=argparse.ArgumentParser();parser.add_argument("--out",type=Path,default=ROOT/"benchmarks/results"/time.strftime("%Y-%m-%d-%H%M%S"));parser.add_argument("--skip-build",action="store_true");parser.add_argument("--validate-only",action="store_true");parser.add_argument("--rounds",type=int,default=8);parser.add_argument("--target-ms",type=float,default=75);parser.add_argument("--suite",choices=list(SUITES),default="core",help="core micro-benchmarks, site programs, API JSON, glue text, or parser workloads")
     parser.add_argument("--cases",type=case_pattern,action="append",default=[],metavar="PATTERN",help="time only the suite's cases whose names match this regular expression anywhere; repeat to add cases. Validation still covers every case")
-    parser.add_argument("--baseline",type=Path,help="Directory containing prior rust-portable/rust-simd timing and allocation binaries, plus a revision file. Validation reports each fixture whose accounting differs from them")
+    parser.add_argument("--baseline",type=Path,help="Directory containing prior rust-portable/rust-simd timing and allocation binaries, plus a revision file. Reports per-case accounting differences and the largest median timing changes from those builds")
     args=parser.parse_args()
     cases=selection=None
     if args.validate_only:
@@ -312,7 +358,7 @@ def main():
     metadata["allocation_binary_sha256"]={name+"-alloc":hashlib.sha256((BINS/(name+"-alloc")).read_bytes()).hexdigest() for name in VARIANTS}
     (out/"environment.json").write_text(json.dumps(metadata,indent=2)+"\n")
     expected=validate(out,baseline_revision)
-    if not args.validate_only: measure(out,args.rounds,args.target_ms,expected,cases,selection)
+    if not args.validate_only: measure(out,args.rounds,args.target_ms,expected,cases,selection,baseline_revision=baseline_revision)
 
 
 if __name__=="__main__": main()
