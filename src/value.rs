@@ -12,6 +12,7 @@ mod bytes;
 mod depth_tests;
 pub(crate) mod destroy;
 mod import;
+mod plain;
 mod render;
 
 /// An element type whose nested containers can be destroyed without deep recursion.

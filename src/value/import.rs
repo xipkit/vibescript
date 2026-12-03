@@ -6,7 +6,7 @@
 //! routines recurse through environments, which are bounded separately by
 //! `MAX_ENVIRONMENT_DEPTH`.
 
-use super::{Bytes, Heap, Kind, Value};
+use super::{Bytes, Heap, Kind, Value, plain::Plain};
 use crate::checked::Checked;
 use crate::{
     CallContext, ErrorKind, Result,
@@ -160,33 +160,12 @@ impl CallContext {
                 frame.accept(value);
             }
             if let Frame::Array { source, out } = frame {
-                // Plain scalars import as copies, so a run of them is charged
-                // its per-element steps at once and copied into the capacity
-                // reserved when the frame opened.
                 let rest = source.buffer.tail(out.data.len())?;
-                let run = rest
-                    .iter()
-                    .take(CHUNK)
-                    .take_while(|value| {
-                        matches!(
-                            value.0,
-                            Kind::Nil
-                                | Kind::Bool(_)
-                                | Kind::Int(_)
-                                | Kind::Float(_)
-                                | Kind::Money(_)
-                                | Kind::Duration(_)
-                                | Kind::Time(_)
-                        )
-                    })
-                    .count();
-                if run > 0 {
-                    self.charge_each(run as u64)?;
-                    out.data
-                        .extend(rest.span(0, run)?.iter().map(|value| match value.0 {
-                            Kind::Int(n) => Value::int(n),
-                            _ => value.clone(),
-                        }));
+                let scalars = Plain::prefix(rest, CHUNK)?;
+                let count = scalars.len();
+                if count > 0 {
+                    self.charge_each(count as u64)?;
+                    scalars.append(&mut out.data)?;
                     continue;
                 }
             }
