@@ -49,6 +49,11 @@ and +3.9% to +5.6% for import. Both writer intervals included zero
 (−0.3% to +1.5% and −0.4% to +1.7%). These intervals describe the sampled
 placements on this machine.
 
+A fresh extraction and rebuild of both revisions reproduced all 35 entry
+addresses at every placement. In that replay, matched import took 4.29%
+longer portable and 4.78% longer SIMD. The writer took 0.94% and 0.88%
+longer, and the uninstrumented whole call took 1.73% and 1.70% longer.
+
 Adding the clocks also changes code generation. At matched addresses the
 instrumented total grew 1.32% portable and 1.92% SIMD. A separate sweep
 used the saved VIBE-216 executables from the original VIBE-249 measurement
