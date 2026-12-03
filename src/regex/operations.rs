@@ -118,11 +118,11 @@ pub(super) fn first(
     let Some(start) = offset(ctx, text, start)? else {
         return Ok(Value::nil());
     };
-    let mut search = Search::new(ctx, regex.view()?, true)?;
-    match search.find(ctx, regex.view()?, text, start)? {
-        Some(indices) => matches::data(ctx, regex.view()?, subject, &indices.data),
+    let program = regex.view()?;
+    Search::one(ctx, program, true, text, start, |ctx, found| match found {
+        Some(indices) => matches::data(ctx, program, subject, indices),
         None => Ok(Value::nil()),
-    }
+    })
 }
 
 pub(crate) fn member(
@@ -157,7 +157,7 @@ impl Cursor {
         search: &mut Search,
         program: View<'_>,
         text: &[u8],
-    ) -> Result<Option<Buffer<usize>>> {
+    ) -> Result<Option<super::search::Captures>> {
         while !self.done {
             ctx.charge(1)?;
             let Some(indices) = search.find(ctx, program, text, self.position)? else {
@@ -259,7 +259,7 @@ fn materialize(ctx: &mut CallContext, regex: &Regex, subject: &Value) -> Result<
         count += 1;
         guard = guard
             .saturating_add(32)
-            .saturating_add(reference_element(&indices.data)?);
+            .saturating_add(reference_element(&indices)?);
         if guard > super::MAX_TEXT {
             return ctx.fail(
                 ErrorKind::OutputLimit,
@@ -268,13 +268,15 @@ fn materialize(ctx: &mut CallContext, regex: &Regex, subject: &Value) -> Result<
         }
         projected = projected
             .saturating_add(size_of::<Value>())
-            .saturating_add(element_bytes(text, &indices.data)?);
+            .saturating_add(element_bytes(text, &indices)?);
         ctx.check_memory(projected)?;
+        indices.retain(ctx);
     }
     let mut output = Buffer::with_capacity(ctx, count)?;
     cursor = Cursor::default();
     while let Some(indices) = cursor.next(ctx, &mut search, program, text)? {
-        output.data.push(element(ctx, subject, &indices.data)?);
+        output.data.push(element(ctx, subject, &indices)?);
+        indices.retain(ctx);
     }
     Value::from_array(ctx, output)
 }
@@ -348,12 +350,12 @@ impl Driver {
         ctx.check_memory(if self.single {
             0
         } else {
-            element_bytes(self.receiver.require_bytes()?, &indices.data)?
+            element_bytes(self.receiver.require_bytes()?, &indices)?
         })?;
         let value = if self.single {
-            matches::data(ctx, self.regex.view()?, &self.receiver, &indices.data)?
+            matches::data(ctx, self.regex.view()?, &self.receiver, &indices)?
         } else {
-            element(ctx, &self.receiver, &indices.data)?
+            element(ctx, &self.receiver, &indices)?
         };
         self.waiting = true;
         Ok(Progress::Yield([value, Value::nil(), Value::nil()], 1))

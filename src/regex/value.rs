@@ -164,8 +164,9 @@ impl Regex {
         }
         let bytes = text.require_bytes()?;
         super::text_limit(ctx, bytes, method, "text")?;
-        let mut search = Search::new(ctx, self.view()?, false)?;
-        Ok(search.find(ctx, self.view()?, bytes, 0)?.is_some())
+        Search::one(ctx, self.view()?, false, bytes, 0, |_, found| {
+            Ok(found.is_some())
+        })
     }
 
     pub fn render(
@@ -420,17 +421,17 @@ pub(crate) fn binary(ctx: &mut CallContext, op: &str, a: &Value, b: &Value) -> R
     };
     let bytes = text.require_bytes()?;
     super::text_limit(ctx, bytes, op, "text")?;
-    let mut search = Search::new(ctx, regex.view()?, false)?;
-    let found = search.find(ctx, regex.view()?, bytes, 0)?;
-    if op == "!~" {
-        return Ok(Value::boolean(found.is_none()));
-    }
-    match found {
-        Some(found) => Ok(Value::int(crate::numeric::to_i64(
-            ops::runes(ctx, bytes.span(0, *found.at(0)?)?)?.0,
-        ))),
-        None => Ok(Value::nil()),
-    }
+    Search::one(ctx, regex.view()?, false, bytes, 0, |ctx, found| {
+        if op == "!~" {
+            return Ok(Value::boolean(found.is_none()));
+        }
+        match found {
+            Some(found) => Ok(Value::int(crate::numeric::to_i64(
+                ops::runes(ctx, bytes.span(0, *found.at(0)?)?)?.0,
+            ))),
+            None => Ok(Value::nil()),
+        }
+    })
 }
 
 #[cfg(test)]
@@ -474,12 +475,13 @@ mod tests {
                     .unwrap()
             );
             drop(imported);
+            second.regex_search = None;
             assert_eq!(second.stats().retained_memory_bytes, 0);
         }
     }
 
     #[test]
-    fn compiled_values_reuse_storage_and_release_search_scratch() {
+    fn compiled_values_reuse_storage_and_search_scratch() {
         let mut ctx = CallContext::new(CallOptions::default());
         let value =
             Regex::compile(&mut ctx, Value::bytes(b"(?<x>a+)(b)?"), 0, "Regexp.new").unwrap();
@@ -487,14 +489,26 @@ mod tests {
         let Kind::Regex(regex) = &value.0 else {
             panic!("unexpected test fixture")
         };
+        assert!(
+            regex
+                .matches(&mut ctx, &Value::bytes(b"aaab"), "regex.match?")
+                .unwrap()
+        );
+        let warmed = ctx.stats();
         for _ in 0..100 {
             assert!(
                 regex
                     .matches(&mut ctx, &Value::bytes(b"aaab"), "regex.match?")
                     .unwrap()
             );
-            assert_eq!(ctx.stats().retained_memory_bytes, baseline);
+            assert_eq!(
+                ctx.stats().retained_memory_bytes,
+                warmed.retained_memory_bytes
+            );
+            assert_eq!(ctx.stats().peak_memory_bytes, warmed.peak_memory_bytes);
         }
+        ctx.regex_search = None;
+        assert_eq!(ctx.stats().retained_memory_bytes, baseline);
         drop(value);
         assert_eq!(ctx.stats().retained_memory_bytes, 0);
     }

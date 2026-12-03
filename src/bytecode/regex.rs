@@ -1,7 +1,76 @@
 //! Regex constants share code without retaining an invocation's memory budget.
 
-use crate::{CallContext, Result, Value, actor::Actor, regex::value::Regex};
+use crate::{
+    CallContext, Result, Value, actor::Actor, budget::Buffer, checked::Checked, regex::value::Regex,
+};
 use std::sync::OnceLock;
+
+/// An invocation's imported regexes, indexed by program and literal slot.
+pub(crate) struct Imports {
+    first: Option<((usize, usize), Value)>,
+    programs: Buffer<Buffer<Option<Value>>>,
+}
+
+impl Imports {
+    /// Starts with room for one literal without allocating a table.
+    pub fn empty() -> Self {
+        Self {
+            first: None,
+            programs: Buffer::empty(),
+        }
+    }
+
+    /// Looks up an import for the current invocation.
+    pub fn get(&self, program: usize, slot: usize) -> Option<&Value> {
+        if let Some((key, value)) = &self.first
+            && *key == (program, slot)
+        {
+            return Some(value);
+        }
+        self.programs.data.get(program)?.data.get(slot)?.as_ref()
+    }
+
+    /// Keeps the import if the invocation has room for the cache entry.
+    pub fn insert(
+        &mut self,
+        ctx: &CallContext,
+        program: usize,
+        slot: usize,
+        slots: usize,
+        value: &Value,
+    ) -> Result<()> {
+        if self.first.is_none() {
+            self.first = Some(((program, slot), value.clone()));
+            return Ok(());
+        }
+        if !self.programs.try_ensure(ctx, program + 1) {
+            return Ok(());
+        }
+        if self.programs.data.len() <= program {
+            self.programs.data.resize_with(program + 1, Buffer::empty);
+        }
+        let literals = self.programs.at_mut(program)?;
+        if literals.try_ensure(ctx, slots) {
+            literals.data.resize(slots, None);
+            *literals.at_mut(slot)? = Some(value.clone());
+        }
+        Ok(())
+    }
+
+    /// Discards a program's imports before its index is assigned to another program.
+    pub fn clear_program(&mut self, program: usize) {
+        if self
+            .first
+            .as_ref()
+            .is_some_and(|((index, _), _)| *index == program)
+        {
+            self.first = None;
+        }
+        if let Some(literals) = self.programs.data.get_mut(program) {
+            *literals = Buffer::empty();
+        }
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct Literal {
@@ -13,6 +82,17 @@ pub(crate) struct Literal {
 }
 
 impl Literal {
+    /// Checks for interruption and charges the work of importing a compiled literal.
+    pub fn charge_cached(&self, ctx: &mut CallContext) -> Result<()> {
+        ctx.checkpoint()?;
+        ctx.charge(1)?; // The regex value.
+        ctx.charge(1)?; // The source text.
+        if self.flags != 0 {
+            ctx.charge(1)?; // The flagged pattern text.
+        }
+        Ok(())
+    }
+
     /// Compiles a host constant now, or defers compilation inside a budgeted
     /// invocation until evaluation, where its work has always been charged.
     pub fn new(source: Value, flags: u8, unmetered: bool) -> Self {
@@ -67,6 +147,29 @@ mod tests {
     use super::*;
     use crate::{CallOptions, ErrorKind, Limits};
     use std::sync::Arc;
+
+    #[test]
+    fn cache_hits_charge_the_same_steps_at_the_same_limits_as_imports() {
+        for flags in 0..4 {
+            let literal = Literal::new(Value::bytes(br"\A([a-z]+)\z"), flags, true);
+            for limit in 0..=3 {
+                let options = CallOptions {
+                    limits: Limits {
+                        steps: Some(limit),
+                        ..Limits::default()
+                    },
+                    ..CallOptions::default()
+                };
+                let mut reference = CallContext::new(options.clone());
+                let mut cached = CallContext::new(options);
+                assert_eq!(
+                    literal.value(&mut reference).map(drop),
+                    literal.charge_cached(&mut cached)
+                );
+                assert_eq!(reference.stats().steps, cached.stats().steps);
+            }
+        }
+    }
 
     #[test]
     fn imports_keep_full_capacity_charges_and_release_each_call() {

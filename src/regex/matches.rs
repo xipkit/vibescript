@@ -422,7 +422,7 @@ mod tests {
         let baseline = ctx.stats();
         ctx.options.limits.memory_bytes = Some(baseline.retained_memory_bytes + 65536);
         assert_eq!(
-            data(&mut ctx, program.view().unwrap(), &subject, &indices.data)
+            data(&mut ctx, program.view().unwrap(), &subject, &indices)
                 .unwrap_err()
                 .kind,
             ErrorKind::Memory
