@@ -413,6 +413,11 @@ pub(super) fn state(
         index
     } else {
         let index = storage.namespaces.data.len();
+        if index == 0 {
+            // Most calls open only a few namespaces. Their inline field
+            // tables should not determine how many slots the call reserves.
+            storage.namespaces.ensure(ctx, 4)?;
+        }
         storage.namespaces.push(ctx, value)?;
         index
     };

@@ -184,6 +184,18 @@ The [differential tests](../../docs/checker-diff.md), extended to hosts, nested 
 
 ## Counter log
 
+- Compact array and hash headers (2026-12-03, `VIBE-216`). With Arc counters,
+  the 64-bit array header falls from 104 to 80 bytes and the hash from 120 to
+  88 bytes. Each container holds one charge for its header and backing storage.
+  Deep key transforms and namespace tables start with four slots to keep their
+  initial allocations small as their inline hashes shrink. Across 233,906
+  paired engine and parser cases against `9cc23027`, 135,000 calls have lower
+  peaks and 84,981 retain fewer bytes. Every call that succeeds in both builds
+  keeps its step count. Of the memory-limited replay cases, 219 now succeed and
+  75 hit their quota at a different point. Measured deltas update the existing
+  counters while preserving the observation files, four pre-existing variable
+  replay records, and platform or checkout-path offsets.
+  [Paired counter audit](../../benchmarks/results/container-headers/counter-audit.jsonl.gz)
 - With `VIBE-218`, a call keeps one imported regex value per evaluated literal
   and reuses its single-search buffers.
   Matches without group captures keep the two span offsets inline. The memory

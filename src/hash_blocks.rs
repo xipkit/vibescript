@@ -65,8 +65,10 @@ impl Driver {
                         "hash.deep_transform_keys requires a block",
                     ));
                 }
-                let mut frames = Buffer::empty();
-                frames.push(ctx, WalkFrame::new(receiver.clone()))?;
+                // Most inputs nest only a few levels. Start with four frames
+                // regardless of how much their inline output hash occupies.
+                let mut frames = Buffer::with_capacity(ctx, 4)?;
+                frames.data.push(WalkFrame::new(receiver.clone()));
                 Ok(Some(Self::Deep(Deep {
                     frames,
                     waiting: false,

@@ -848,12 +848,86 @@ impl CallContext {
 const LARGE: usize = 128;
 
 #[derive(Debug)]
-pub(crate) struct Buffer<T> {
+pub(crate) struct BudgetBuffer<T, const CONTAINER: bool> {
     pub data: Vec<T>,
     charge: Option<Charge>,
 }
 
-impl<T> Buffer<T> {
+pub(crate) type Buffer<T> = BudgetBuffer<T, false>;
+
+/// A buffer whose charge can also cover the container holding it.
+pub(crate) type ContainerBuffer<T> = BudgetBuffer<T, true>;
+
+impl<T> ContainerBuffer<T> {
+    /// Charges a container header to the same account as its backing storage.
+    pub(crate) fn reserve_header(&mut self, ctx: &mut CallContext, bytes: usize) -> Result<()> {
+        if let Some(charge) = &mut self.charge {
+            if !ctx.owns_charge(charge) {
+                return Err(crate::checked::violation("buffer must belong to the call").into());
+            }
+            ctx.check_memory(bytes)?;
+            if charge.is_tracked() {
+                let actual = charge.memory.reserve(bytes);
+                charge.memory.publish_peak(actual);
+                charge.bytes += bytes;
+            }
+        } else {
+            let total = self
+                .data
+                .capacity()
+                .checked_mul(size_of::<T>())
+                .and_then(|storage| storage.checked_add(bytes))
+                .ok_or_else(|| Error::new(ErrorKind::Memory, "allocation size overflow"))?;
+            self.charge = ctx.reserve(total)?;
+        }
+        Ok(())
+    }
+
+    /// Tests whether this buffer and its container header belong to this call.
+    pub(crate) fn owned_by(&self, ctx: &CallContext) -> bool {
+        ctx.owns(&self.charge)
+    }
+
+    /// Takes the backing vector out of the container, releasing any header charge.
+    pub(crate) fn into_storage(mut self) -> Buffer<T> {
+        if let Some(charge) = &mut self.charge
+            && charge.is_tracked()
+        {
+            let header = charge.bytes - self.data.capacity() * size_of::<T>();
+            if header != 0 {
+                charge.release(header);
+            }
+        }
+        Buffer {
+            data: self.data,
+            charge: self.charge,
+        }
+    }
+
+    /// Replaces the vector and its charge, retaining any container header charge.
+    pub(crate) fn replace_storage(
+        &mut self,
+        ctx: &CallContext,
+        replacement: Buffer<T>,
+    ) -> Result<()> {
+        let (data, charge) = replacement.into_parts();
+        let old_capacity = self.data.capacity();
+        self.check_header_owner(ctx, old_capacity)?;
+        if charge
+            .as_ref()
+            .map_or_else(|| data.capacity() != 0, |charge| !ctx.owns_charge(charge))
+        {
+            return Err(
+                crate::checked::violation("replacement buffer must belong to the call").into(),
+            );
+        }
+        self.data = data;
+        self.replace_charge(old_capacity, charge);
+        Ok(())
+    }
+}
+
+impl<T, const CONTAINER: bool> BudgetBuffer<T, CONTAINER> {
     /// The capacity allocated by the first push into an empty buffer.
     pub const fn initial_capacity() -> usize {
         if size_of::<T>() > LARGE { 4 } else { 8 }
@@ -873,6 +947,33 @@ impl<T> Buffer<T> {
         (self.data, self.charge)
     }
 
+    fn check_header_owner(&self, ctx: &CallContext, capacity: usize) -> Result<()> {
+        if CONTAINER
+            && let Some(charge) = &self.charge
+            && (!charge.is_tracked() || charge.bytes > capacity * size_of::<T>())
+            && !ctx.owns_charge(charge)
+        {
+            return Err(
+                crate::checked::violation("container header must belong to the call").into(),
+            );
+        }
+        Ok(())
+    }
+
+    fn replace_charge(&mut self, old_capacity: usize, mut replacement: Option<Charge>) {
+        if CONTAINER && let Some(charge) = &mut self.charge {
+            let old_bytes = old_capacity * size_of::<T>();
+            if charge.bytes > old_bytes {
+                charge.release(old_bytes);
+                Charge::merge(&mut replacement, self.charge.take());
+            } else if replacement.is_none() && !charge.is_tracked() {
+                // A call without accounting keeps ownership in a zero-byte charge.
+                return;
+            }
+        }
+        self.charge = replacement;
+    }
+
     pub fn with_capacity(ctx: &mut CallContext, capacity: usize) -> Result<Self> {
         let mut buf = Self::empty();
         buf.ensure(ctx, capacity)?;
@@ -880,9 +981,11 @@ impl<T> Buffer<T> {
     }
 
     pub fn ensure(&mut self, ctx: &mut CallContext, capacity: usize) -> Result<()> {
-        if capacity <= self.data.capacity() {
+        let old_capacity = self.data.capacity();
+        if capacity <= old_capacity {
             return Ok(());
         }
+        self.check_header_owner(ctx, old_capacity)?;
         let bytes = capacity
             .checked_mul(size_of::<T>())
             .ok_or_else(|| Error::new(ErrorKind::Memory, "allocation size overflow"));
@@ -917,7 +1020,7 @@ impl<T> Buffer<T> {
                     .ok_or_else(|| Error::new(ErrorKind::Memory, "allocation size overflow"))?,
             )?;
         }
-        self.charge = charge;
+        self.replace_charge(old_capacity, charge);
         Ok(())
     }
 
@@ -936,6 +1039,16 @@ impl<T> Buffer<T> {
         }
         self.data.push(value);
         Ok(())
+    }
+}
+
+impl<T> Buffer<T> {
+    /// Transfers the vector and its charge into a container under construction.
+    pub(crate) fn into_container(self) -> ContainerBuffer<T> {
+        ContainerBuffer {
+            data: self.data,
+            charge: self.charge,
+        }
     }
 
     /// Pushes `value` using cleanup-budgeted storage, returning `false` without
@@ -1102,7 +1215,7 @@ impl Buffer<u8> {
     }
 }
 
-impl<T: Clone> Buffer<T> {
+impl<T: Clone, const CONTAINER: bool> BudgetBuffer<T, CONTAINER> {
     pub fn extend(&mut self, ctx: &mut CallContext, values: &[T]) -> Result<()> {
         let capacity = self
             .data
@@ -1134,6 +1247,69 @@ mod accounting_tests {
             stats.peak_memory_bytes,
             stats.retained_memory_bytes,
         )
+    }
+
+    #[test]
+    fn container_header_charge_survives_storage_changes() {
+        let mut ctx = CallContext::new(CallOptions::default());
+        let mut buffer = Buffer::<u8>::with_capacity(&mut ctx, 8)
+            .unwrap()
+            .into_container();
+        buffer.reserve_header(&mut ctx, 64).unwrap();
+        assert_eq!(Arc::strong_count(&ctx.memory), 2);
+        assert_eq!(counters(&ctx), (0, 72, 72));
+        assert!(buffer.owned_by(&ctx));
+
+        buffer.ensure(&mut ctx, 16).unwrap();
+        assert_eq!(Arc::strong_count(&ctx.memory), 2);
+        assert_eq!(counters(&ctx), (0, 88, 80));
+
+        let replacement = Buffer::with_capacity(&mut ctx, 4).unwrap();
+        buffer.replace_storage(&ctx, replacement).unwrap();
+        assert_eq!(Arc::strong_count(&ctx.memory), 2);
+        assert_eq!(counters(&ctx), (0, 88, 68));
+
+        buffer.replace_storage(&ctx, Buffer::empty()).unwrap();
+        assert_eq!(counters(&ctx), (0, 88, 64));
+        assert!(buffer.owned_by(&ctx));
+        assert!(!buffer.owned_by(&CallContext::new(CallOptions::default())));
+
+        ctx.options.limits.memory_bytes = Some(71);
+        assert_eq!(
+            buffer.ensure(&mut ctx, 8).unwrap_err().kind,
+            ErrorKind::Memory
+        );
+        assert_eq!(counters(&ctx), (0, 88, 64));
+        drop(buffer);
+        assert_eq!(counters(&ctx), (0, 88, 0));
+        assert_eq!(Arc::strong_count(&ctx.memory), 1);
+    }
+
+    #[test]
+    fn container_storage_keeps_its_owner_without_accounting() {
+        let mut ctx = CallContext::new(CallOptions {
+            accounting: false,
+            limits: Limits {
+                steps: None,
+                memory_bytes: None,
+                ..Limits::default()
+            },
+            ..CallOptions::default()
+        });
+        let mut buffer = Buffer::<u8>::with_capacity(&mut ctx, 8)
+            .unwrap()
+            .into_container();
+        buffer.reserve_header(&mut ctx, 64).unwrap();
+        buffer.ensure(&mut ctx, 16).unwrap();
+        assert_eq!(counters(&ctx), (0, 0, 0));
+
+        buffer.replace_storage(&ctx, Buffer::empty()).unwrap();
+        assert!(buffer.owned_by(&ctx));
+        buffer.push(&mut ctx, 7).unwrap();
+        let (data, charge) = buffer.into_storage().into_parts();
+        assert_eq!(data, [7]);
+        assert!(ctx.owns(&charge));
+        assert_eq!(counters(&ctx), (0, 0, 0));
     }
 
     #[test]
