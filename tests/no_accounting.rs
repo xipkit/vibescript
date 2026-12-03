@@ -314,6 +314,16 @@ fn preserves_recursion_limit_cancellation_deadline_and_fixed_guards() {
     assert_eq!(stats.steps, 0);
     assert_eq!(stats.peak_memory_bytes, 0);
 
+    // Already-cancelled token stops immediately (including on single-threaded WASI).
+    let precancelled = CancellationToken::new();
+    precancelled.cancel();
+    let mut precancel_opts = unlimited(false);
+    precancel_opts.cancellation = precancelled;
+    let (result, stats) = endless.call_with_stats("run", &[], precancel_opts);
+    assert_eq!(result.unwrap_err().kind, ErrorKind::Cancelled);
+    assert_eq!(stats.steps, 0);
+    assert_eq!(stats.peak_memory_bytes, 0);
+
     // Cooperative cancellation interrupts an infinite loop from another thread.
     #[cfg(not(target_os = "wasi"))]
     {
