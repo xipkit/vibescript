@@ -187,7 +187,9 @@ The [differential tests](../../docs/checker-diff.md), extended to hosts, nested 
 - With `VIBE-218`, a call keeps one imported regex value per evaluated literal
   and reuses its single-search buffers.
   Matches without group captures keep the two span offsets inline. The memory
-  quota can reclaim idle search and capture buffers and imported literals. In
+  quota can reclaim idle search and capture buffers and imported literals.
+  Each search takes a buffer of the size it would otherwise allocate at that
+  point, leaving unused buffers available for reclamation. In
   233,902 paired engine and parser cases against `74bb1cdf`, the same
   observations and quota outcomes hold across the stable cases. Portable and
   SIMD counters agree for 148,384 stable successful cases. Applied only peak-byte deltas to 6
@@ -197,7 +199,7 @@ The [differential tests](../../docs/checker-diff.md), extended to hosts, nested 
   all 11,518 previously passing probes successful. All five benchmark targets
   complete at their baseline's minimum memory quota. `regex_loop/metered`
   peaks at 5,899 instead of 6,251 bytes, and `regex_record_fields/metered`
-  peaks at 43,987 instead of 42,020 bytes.
+  peaks at 43,979 instead of 42,020 bytes.
 
 - Shared address hop and selector stacks (2026-12-02, `VIBE-217`): pending
   write addresses keep their `path` hops and `selectors` on shared stacks in

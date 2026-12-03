@@ -72,6 +72,40 @@ pub(crate) struct Search {
     slots: usize,
     literal: Literal,
     anchored: bool,
+    reuse_workspace: bool,
+}
+
+/// Takes idle storage only at an allocation the fresh search would make.
+/// Every other buffer remains on the context for quota reclamation.
+fn reuse_buffer<T>(
+    ctx: &mut CallContext,
+    buffer: &mut Buffer<T>,
+    capacity: usize,
+    select: impl FnOnce(&mut Search) -> &mut Buffer<T>,
+) -> Result<()> {
+    if buffer.data.capacity() == 0
+        && capacity != 0
+        && let Some(idle) = ctx.regex_search.as_mut().map(select)
+        && idle.data.capacity() == capacity
+    {
+        *buffer = std::mem::replace(idle, Buffer::empty());
+        buffer.data.clear();
+        ctx.checkpoint()?;
+    }
+    Ok(())
+}
+
+fn push_buffer<T>(
+    ctx: &mut CallContext,
+    buffer: &mut Buffer<T>,
+    value: T,
+    reuse: bool,
+    select: impl FnOnce(&mut Search) -> &mut Buffer<T>,
+) -> Result<()> {
+    if reuse {
+        reuse_buffer(ctx, buffer, Buffer::<T>::initial_capacity(), select)?;
+    }
+    buffer.push(ctx, value)
 }
 
 /// Proves that every path to a rune or a match passes BeginText first. Other
@@ -163,12 +197,8 @@ fn prefix(
     program: View<'_>,
     visited: &mut [u32],
     literal: &mut Literal,
+    reuse_workspace: bool,
 ) -> Result<bool> {
-    literal.runes.data.clear();
-    literal.table.data.clear();
-    literal.saves.data.clear();
-    literal.fold = false;
-    literal.complete = false;
     // Many prefixes end at the first capture's body. Keep its save inline
     // until another save or a complete literal makes the table necessary.
     let mut last_save = None;
@@ -179,12 +209,20 @@ fn prefix(
         match instruction.op {
             Op::Save(slot) => {
                 if let Some(save) = last_save.replace((slot, literal.runes.data.len())) {
-                    literal.saves.push(ctx, save)?;
+                    push_buffer(ctx, &mut literal.saves, save, reuse_workspace, |idle| {
+                        &mut idle.literal.saves
+                    })?;
                 }
             }
             Op::Rune(rune, fold) if literal.runes.data.is_empty() || fold == literal.fold => {
                 literal.fold = fold;
-                literal.runes.push(ctx, canonical(rune, fold))?;
+                push_buffer(
+                    ctx,
+                    &mut literal.runes,
+                    canonical(rune, fold),
+                    reuse_workspace,
+                    |idle| &mut idle.literal.runes,
+                )?;
             }
             Op::Match => {
                 literal.complete = true;
@@ -195,19 +233,24 @@ fn prefix(
         pc = instruction.next;
     }
     if literal.runes.data.is_empty() {
-        literal.runes = Buffer::empty();
-        literal.table = Buffer::empty();
         literal.saves = Buffer::empty();
         return anchored(ctx, program, pc, visited);
     }
     if literal.complete {
         if let Some(save) = last_save {
-            literal.saves.push(ctx, save)?;
+            push_buffer(ctx, &mut literal.saves, save, reuse_workspace, |idle| {
+                &mut idle.literal.saves
+            })?;
         }
     } else {
         literal.saves = Buffer::empty();
     }
     let runes = &literal.runes.data;
+    if reuse_workspace {
+        reuse_buffer(ctx, &mut literal.table, runes.len(), |idle| {
+            &mut idle.literal.table
+        })?;
+    }
     literal.table.ensure(ctx, runes.len())?;
     literal.table.data.push(0);
     let mut matched = 0;
@@ -337,6 +380,7 @@ impl Search {
                 saves: Buffer::empty(),
             },
             anchored: false,
+            reuse_workspace: false,
         }
     }
 
@@ -356,9 +400,23 @@ impl Search {
         from: usize,
         finish: impl FnOnce(&mut CallContext, Option<&[usize]>) -> Result<R>,
     ) -> Result<R> {
-        let mut search = ctx.regex_search.take().unwrap_or_else(Self::empty);
-        search.prepare(ctx, program, captures)?;
-        let found = search.find(ctx, program, text, from)?;
+        let mut search = Self::empty();
+        search.reuse_workspace = true;
+        let found = search
+            .prepare(ctx, program, captures)
+            .and_then(|()| search.find(ctx, program, text, from));
+        let found = match found {
+            Ok(found) => found,
+            Err(err) => {
+                ctx.regex_search = None;
+                return Err(err);
+            }
+        };
+        if search.pool.data.capacity() == 0
+            && let Some(pool) = search.idle_pool(ctx)
+        {
+            search.pool = std::mem::replace(pool, Buffer::empty());
+        }
         ctx.regex_search = Some(search);
         let result = finish(ctx, found.as_deref());
         if result.is_err() {
@@ -371,21 +429,25 @@ impl Search {
 
     fn prepare(&mut self, ctx: &mut CallContext, program: View<'_>, captures: bool) -> Result<()> {
         self.slots = if captures { 2 * program.names.len() } else { 2 };
-        // A search starts by seeding `next`. A match without a consuming
-        // instruction may have left its only thread buffer in `current`.
-        if self.current.data.capacity() > self.next.data.capacity() {
-            std::mem::swap(&mut self.current, &mut self.next);
+        if self.reuse_workspace {
+            reuse_buffer(ctx, &mut self.visited, program.instructions.len(), |idle| {
+                &mut idle.visited
+            })?;
         }
         self.visited.ensure(ctx, program.instructions.len())?;
-        self.visited.data.clear();
         for chunk in program.instructions.chunks(4096 / size_of::<u32>()) {
             ctx.work_bytes(chunk.len() * size_of::<u32>())?;
             self.visited
                 .data
                 .resize(self.visited.data.len() + chunk.len(), 0);
         }
-        self.epoch = 1;
-        self.anchored = prefix(ctx, program, &mut self.visited.data, &mut self.literal)?;
+        self.anchored = prefix(
+            ctx,
+            program,
+            &mut self.visited.data,
+            &mut self.literal,
+            self.reuse_workspace,
+        )?;
         Ok(())
     }
 
@@ -436,7 +498,7 @@ impl Search {
             ctx.work_bytes(2 * size_of::<usize>())?;
             return Ok(Captures::Span([ABSENT; 2]));
         }
-        let mut captures = self.capture_buffer(ctx);
+        let mut captures = self.capture_buffer(ctx)?;
         captures.ensure(ctx, self.slots)?;
         captures.data.clear();
         for start in (0..self.slots).step_by(512) {
@@ -447,20 +509,45 @@ impl Search {
         Ok(Captures::Groups(captures))
     }
 
-    fn capture_buffer(&mut self, ctx: &mut CallContext) -> Buffer<usize> {
+    fn idle_pool<'a>(&self, ctx: &'a mut CallContext) -> Option<&'a mut Buffer<Buffer<usize>>> {
+        ctx.regex_search
+            .as_mut()
+            .filter(|idle| self.reuse_workspace && idle.slots == self.slots)
+            .map(|idle| &mut idle.pool)
+    }
+
+    fn capture_buffer(&mut self, ctx: &mut CallContext) -> Result<Buffer<usize>> {
         if let Some(groups) = self.pool.data.pop() {
-            return groups;
+            return Ok(groups);
+        }
+        if let Some(pool) = self.idle_pool(ctx)
+            && pool
+                .data
+                .last()
+                .is_some_and(|groups| groups.data.capacity() == self.slots)
+            && let Some(groups) = pool.data.pop()
+        {
+            ctx.checkpoint()?;
+            return Ok(groups);
         }
         // Take the spare only where a fresh buffer would need this capacity.
         if ctx.regex_captures.data.capacity() == self.slots {
-            return std::mem::replace(&mut ctx.regex_captures, Buffer::empty());
+            return Ok(std::mem::replace(&mut ctx.regex_captures, Buffer::empty()));
         }
-        Buffer::empty()
+        Ok(Buffer::empty())
     }
 
     fn recycle(&mut self, ctx: &mut CallContext, captures: Captures) -> Result<()> {
         if let Captures::Groups(groups) = captures {
-            self.pool.push(ctx, groups)?;
+            // Idle storage can take this buffer back without allocating.
+            if let Some(pool) = self
+                .idle_pool(ctx)
+                .filter(|pool| pool.data.len() < pool.data.capacity())
+            {
+                pool.data.push(groups);
+            } else {
+                self.pool.push(ctx, groups)?;
+            }
         }
         Ok(())
     }
@@ -479,7 +566,13 @@ impl Search {
             after,
         } = boundary;
         let indices = captures.indices_mut();
-        self.actions.push(ctx, Action::Visit(pc))?;
+        push_buffer(
+            ctx,
+            &mut self.actions,
+            Action::Visit(pc),
+            self.reuse_workspace,
+            |idle| &mut idle.actions,
+        )?;
         while let Some(action) = self.actions.data.pop() {
             ctx.charge(1)?;
             match action {
@@ -515,16 +608,27 @@ impl Search {
                                 ctx.work_bytes(size_of_val(indices))?;
                                 Captures::Span([start, end])
                             } else {
-                                let mut saved = self.capture_buffer(ctx);
+                                let mut saved = self.capture_buffer(ctx)?;
                                 saved.data.clear();
                                 saved.extend(ctx, indices)?;
                                 Captures::Groups(saved)
                             };
-                            self.next.push(
+                            push_buffer(
                                 ctx,
+                                &mut self.next,
                                 Thread {
                                     pc,
                                     captures: saved,
+                                },
+                                self.reuse_workspace,
+                                |idle| {
+                                    if idle.next.data.capacity()
+                                        == Buffer::<Thread>::initial_capacity()
+                                    {
+                                        &mut idle.next
+                                    } else {
+                                        &mut idle.current
+                                    }
                                 },
                             )?;
                         }
@@ -748,6 +852,52 @@ mod tests {
             ctx.stats().retained_memory_bytes,
             warm.retained_memory_bytes
         );
+    }
+
+    #[test]
+    fn different_searches_fit_the_quota_of_independent_searches() {
+        let mut compiler = context(None);
+        let groups = Program::compile(
+            &mut compiler,
+            Value::bytes(b"(a+)(b?)(c?)(d?)(e?)"),
+            "Regex.match",
+        )
+        .unwrap();
+        let text = b"x".repeat(512);
+        let literal =
+            Program::compile(&mut compiler, Value::bytes(text.as_slice()), "Regex.match").unwrap();
+        let capture = |ctx: &mut CallContext| {
+            Search::one(
+                ctx,
+                groups.view().unwrap(),
+                true,
+                b"aaabcde",
+                0,
+                |_, found| {
+                    assert_eq!(found.unwrap().len(), 12);
+                    Ok(())
+                },
+            )
+        };
+        let predicate = |ctx: &mut CallContext| {
+            Search::one(ctx, literal.view().unwrap(), false, &text, 0, |_, found| {
+                assert_eq!(found, Some(&[0, text.len()][..]));
+                Ok(())
+            })
+        };
+
+        let mut independent = context(None);
+        capture(&mut independent).unwrap();
+        independent.regex_search = None;
+        independent.regex_captures = Buffer::empty();
+        predicate(&mut independent).unwrap();
+        let baseline = independent.stats();
+
+        let mut reused = context(Some(baseline.steps));
+        reused.options.limits.memory_bytes = Some(baseline.peak_memory_bytes);
+        capture(&mut reused).unwrap();
+        predicate(&mut reused).unwrap();
+        assert_eq!(reused.stats().steps, baseline.steps);
     }
 
     #[test]

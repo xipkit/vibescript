@@ -854,6 +854,11 @@ pub(crate) struct Buffer<T> {
 }
 
 impl<T> Buffer<T> {
+    /// The capacity allocated by the first push into an empty buffer.
+    pub const fn initial_capacity() -> usize {
+        if size_of::<T>() > LARGE { 4 } else { 8 }
+    }
+
     pub fn empty() -> Self {
         Self {
             data: Vec::new(),
@@ -918,8 +923,8 @@ impl<T> Buffer<T> {
 
     pub fn push(&mut self, ctx: &mut CallContext, value: T) -> Result<()> {
         if self.data.len() == self.data.capacity() {
-            let capacity = if self.data.capacity() == 0 && size_of::<T>() > LARGE {
-                4
+            let capacity = if self.data.capacity() == 0 {
+                Self::initial_capacity()
             } else {
                 self.data
                     .capacity()
@@ -938,8 +943,8 @@ impl<T> Buffer<T> {
     /// the growth.
     pub fn try_push_cleanup(&mut self, ctx: &CallContext, value: T) -> bool {
         if self.data.len() == self.data.capacity() {
-            let capacity = if self.data.capacity() == 0 && size_of::<T>() > LARGE {
-                4
+            let capacity = if self.data.capacity() == 0 {
+                Self::initial_capacity()
             } else {
                 let Some(next) = self.data.capacity().max(4).checked_mul(2) else {
                     return false;
