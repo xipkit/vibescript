@@ -85,8 +85,11 @@ CARGO_BUILD_JOBS=4 python3 scripts/footprint.py --rounds 8 --check --out .cache/
 
 Pass `--baseline /path/to/previous/output` to alternate preserved baseline and
 current binaries in fresh processes. The tool verifies baseline binary hashes,
-the full compiler identity (including distribution) and `RUSTFLAGS`, then writes
-the new baseline samples and summary under `baseline/` in the output. Each
+the full compiler identity (including distribution) and `RUSTFLAGS`. After
+measuring, it checks that both binaries ran the same workload: the call count,
+the source bytes, and a digest of the ordered program names and sources, so an
+edited or reordered fixture can't pass as a compiler change. It then writes the
+new baseline samples and summary under `baseline/` in the output. Each
 executable receives one unmeasured launch before the measured rounds so a
 freshly copied binary does not skew round 0, and paired preparation ends on the
 candidate so block 0 sees the same preceding-binary transition as later blocks.
