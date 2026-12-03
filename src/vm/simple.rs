@@ -11,12 +11,10 @@ use crate::bytecode::{Extended, Function, Method, Operator};
 /// Runs the executing frame's simple instructions, stopping before the first
 /// one it declines. A declined instruction is left unexecuted and uncharged.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 pub(super) fn run(
     ctx: &mut CallContext,
     program: &Program,
     function: &Function,
-    instructions: &[Op],
     outer: &[Frame],
     frame: &mut Frame,
     storage: &mut Storage,
@@ -26,6 +24,7 @@ pub(super) fn run(
     if program.file {
         return Ok(());
     }
+    let instructions = function.instructions(program)?;
     // Root bindings, such as a capability's name, and host globals take the
     // place of a local that no slot binds, which the general loop resolves.
     let shadowed = !storage.bindings.buffer.data.is_empty()
