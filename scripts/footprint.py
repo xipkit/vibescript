@@ -19,6 +19,15 @@ def run(command, **kwargs):
     return subprocess.run([str(part) for part in command], cwd=ROOT, check=True, text=True, **kwargs)
 
 
+def run_binary(executable, *extra_args):
+    try:
+        return run([executable, *extra_args], capture_output=True)
+    except subprocess.CalledProcessError as error:
+        sys.stderr.write(error.stdout or "")
+        sys.stderr.write(error.stderr or "")
+        raise
+
+
 def summarize(samples, stripped_size, paired=False):
     summary = {"rounds": len(samples["timing"]), "stripped_vibes_bytes": stripped_size,
                "timing_aggregation": "median of two-round means" if paired else "median", "stages": {}}
@@ -104,18 +113,20 @@ def main():
             shutil.copy2(ROOT / "target/release/examples/footprint", binary)
             samples[variant] = []
             baseline_samples[variant] = []
+            # Give every executable one unmeasured launch before the measured
+            # rounds so a freshly copied binary does not pay first-launch OS
+            # overhead in round 0. Ending paired preparation on the candidate
+            # also gives block 0 the same preceding-binary transition as later
+            # blocks.
+            for prior in ([True, False] if baseline else [False]):
+                run_binary(baseline / variant if prior else binary)
             for index in range(args.rounds):
                 order = [False, True] if baseline else [False]
                 if index % 2:
                     order.reverse()
                 for prior in order:
                     check_flags = ["--check"] if args.check and variant == "allocations" and not prior else []
-                    try:
-                        result = run([baseline / variant if prior else binary, *check_flags], capture_output=True)
-                    except subprocess.CalledProcessError as error:
-                        sys.stderr.write(error.stdout or "")
-                        sys.stderr.write(error.stderr or "")
-                        raise
+                    result = run_binary(baseline / variant if prior else binary, *check_flags)
                     destination = out / "baseline" if prior else out
                     (destination / f"{variant}-{index:02}.jsonl").write_text(result.stdout)
                     (baseline_samples if prior else samples)[variant].append([json.loads(line) for line in result.stdout.splitlines()])

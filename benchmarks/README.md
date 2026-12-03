@@ -80,11 +80,14 @@ CARGO_BUILD_JOBS=4 python3 scripts/footprint.py --rounds 8 --check --out .cache/
 Pass `--baseline /path/to/previous/output` to alternate preserved baseline and
 current binaries in fresh processes. The tool verifies baseline binary hashes,
 the full compiler identity (including distribution) and `RUSTFLAGS`, then writes
-the new baseline samples and summary under `baseline/` in the output. Paired runs
-require an even round count. Their timing summary is the median of adjacent
-two-round means, so both binaries run first and second within each block. This
-avoids a pooled median falling between distinct cold-start modes. Raw timings
-and block samples are retained. `scripts/footprint.py --summarize /path/to/output`
+the new baseline samples and summary under `baseline/` in the output. Each
+executable receives one unmeasured launch before the measured rounds so a
+freshly copied binary does not skew round 0, and paired preparation ends on the
+candidate so block 0 sees the same preceding-binary transition as later blocks.
+Paired runs require an even round count. Their timing summary is the median of
+adjacent two-round means, so both binaries run first and second within each
+block. This avoids a pooled median falling between distinct cold-start modes.
+Raw timings and block samples are retained. `scripts/footprint.py --summarize /path/to/output`
 recomputes summaries from saved samples without building or launching binaries.
 
 The fixture is the 100 largest self-contained site programs with a no-argument
