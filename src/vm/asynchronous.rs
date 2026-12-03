@@ -824,6 +824,9 @@ impl Driver<Worker> {
     }
 }
 
+/// How often a [`Watch`] looks for an interruption.
+pub(super) const WATCH_INTERVAL: Duration = Duration::from_millis(5);
+
 struct Watch {
     cancellation: CancellationToken,
     deadline: Option<Instant>,
@@ -849,7 +852,7 @@ impl Watch {
             {
                 return;
             }
-            crate::asynchronous::pause(Duration::from_millis(5)).await;
+            crate::asynchronous::pause(WATCH_INTERVAL).await;
         }
     }
 }
