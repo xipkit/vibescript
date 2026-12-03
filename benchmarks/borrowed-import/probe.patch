@@ -1,0 +1,80 @@
+--- a/examples/compare.rs
++++ b/examples/compare.rs
+@@ -67,2 +67,3 @@
+ fn main() -> Result<(), Box<dyn std::error::Error>> {
++    vibescript::import_probe::init();
+     let args: Vec<_> = std::env::args().collect();
+@@ -278,2 +279,3 @@
+             let start = Instant::now();
++            vibescript::import_probe::take();
+             let mut last = None;
+@@ -287,2 +289,6 @@
+             let elapsed = start.elapsed();
++            let (times, counts) = vibescript::import_probe::take();
++            assert_eq!(counts[0], n);
++            record.insert("phase_ns".into(), json!(times.map(|x| x as f64 / n as f64)));
++            record.insert("phase_calls".into(), json!(counts));
+             #[cfg(feature = "allocation-stats")]
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -15,2 +15,45 @@
+
++#[doc(hidden)]
++pub mod import_probe {
++    use std::cell::Cell;
++    use std::time::Instant;
++    use crate::{CallContext, Result, Value};
++
++    thread_local! {
++        static NS: Cell<[u64; 2]> = const { Cell::new([0; 2]) };
++        static CALLS: Cell<[usize; 2]> = const { Cell::new([0; 2]) };
++        static FINISH: Cell<bool> = const { Cell::new(false) };
++        static PAD: Cell<bool> = const { Cell::new(false) };
++    }
++    pub fn init() {
++        FINISH.set(std::env::var_os("FINISH").is_some());
++        PAD.set(std::env::var_os("PAD").is_some());
++    }
++    pub(crate) fn finish_clock() -> Option<Instant> {
++        FINISH.get().then(Instant::now)
++    }
++    pub(crate) fn elapsed(slot: usize, start: Instant) {
++        let ns = start.elapsed().as_nanos() as u64;
++        let mut times = NS.get();
++        times[slot] += ns;
++        NS.set(times);
++        let mut counts = CALLS.get();
++        counts[slot] += 1;
++        CALLS.set(counts);
++    }
++    #[inline(never)]
++    fn timed<const N: usize>(ctx: &mut CallContext, arg: &Value) -> Result<Value> {
++        let pad = std::mem::MaybeUninit::<[u8; N]>::uninit();
++        std::hint::black_box(&pad);
++        let start = Instant::now();
++        let value = ctx.import(arg);
++        elapsed(0, start);
++        std::hint::black_box(&pad);
++        value
++    }
++    pub(crate) fn import(ctx: &mut CallContext, arg: &Value) -> Result<Value> {
++        if PAD.get() { timed::<192>(ctx, arg) } else { timed::<0>(ctx, arg) }
++    }
++    pub fn take() -> ([u64; 2], [usize; 2]) { (NS.take(), CALLS.take()) }
++}
+ mod actor;
+--- a/src/value/import.rs
++++ b/src/value/import.rs
+@@ -191,3 +191,5 @@
+                         .ok_or(crate::checked::violation("import frame expected"))?;
++                    let start = crate::import_probe::finish_clock();
+                     produced = Some(frame.finish(self)?);
++                    if let Some(start) = start { crate::import_probe::elapsed(1, start); }
+                 }
+--- a/src/vm.rs
++++ b/src/vm.rs
+@@ -383,3 +383,3 @@
+     for arg in args {
+-        let value = ctx.import(arg)?;
++        let value = crate::import_probe::import(ctx, arg)?;
+         crate::exports::check(ctx, &value)?;

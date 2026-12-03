@@ -14,27 +14,26 @@ use crate::{
     hash::Hash,
     range::Range,
 };
-use std::sync::Arc;
 
-enum Frame {
+enum Frame<'a> {
     Array {
-        source: Arc<Heap<Value>>,
+        source: &'a Heap<Value>,
         out: Buffer<Value>,
     },
     Hash {
-        source: Arc<Hash>,
+        source: &'a Hash,
         out: Buffer<(Value, Value)>,
         key: Option<Value>,
     },
 }
 
-impl Frame {
-    fn next_child(&self) -> Option<Value> {
+impl<'a> Frame<'a> {
+    fn next_child(&self) -> Option<&'a Value> {
         match self {
-            Self::Array { source, out } => source.buffer.data.get(out.data.len()).cloned(),
+            Self::Array { source, out } => source.buffer.data.get(out.data.len()),
             Self::Hash { source, out, key } => {
                 let (k, v) = source.buffer.data.get(out.data.len())?;
-                Some(if key.is_none() { k } else { v }.clone())
+                Some(if key.is_none() { k } else { v })
             }
         }
     }
@@ -179,9 +178,9 @@ impl CallContext {
                 Some(child) => {
                     self.charge(1)?;
                     if key {
-                        produced = Some(keys.import(self, &child)?);
+                        produced = Some(keys.import(self, child)?);
                     } else {
-                        produced = self.open(&child, rooted, &mut frames)?;
+                        produced = self.open(child, rooted, &mut frames)?;
                     }
                 }
                 None => {
@@ -202,11 +201,11 @@ impl CallContext {
     }
 
     /// Imports a leaf, shares a container already charged to this call, or opens a frame.
-    fn open(
+    fn open<'a>(
         &mut self,
-        value: &Value,
+        value: &'a Value,
         rooted: bool,
-        frames: &mut Buffer<Frame>,
+        frames: &mut Buffer<Frame<'a>>,
     ) -> Result<Option<Value>> {
         match &value.0 {
             Kind::Array(heap) => {
@@ -214,13 +213,7 @@ impl CallContext {
                     return Ok(Some(value.clone()));
                 }
                 let out = Buffer::with_capacity(self, heap.buffer.data.len())?;
-                frames.push(
-                    self,
-                    Frame::Array {
-                        source: heap.clone(),
-                        out,
-                    },
-                )?;
+                frames.push(self, Frame::Array { source: heap, out })?;
                 Ok(None)
             }
             Kind::Hash(hash) => {
@@ -231,7 +224,7 @@ impl CallContext {
                 frames.push(
                     self,
                     Frame::Hash {
-                        source: hash.clone(),
+                        source: hash,
                         out,
                         key: None,
                     },
@@ -297,6 +290,7 @@ impl CallContext {
 mod tests {
     use super::*;
     use crate::{CallOptions, Capability, Engine, HostMethod};
+    use std::sync::Arc;
 
     fn object_data_keys() -> Value {
         let mut value = Value::object(vec![
