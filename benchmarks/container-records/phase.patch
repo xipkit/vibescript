@@ -1,0 +1,81 @@
+diff --git a/examples/compare.rs b/examples/compare.rs
+index 9289c5ed..11651674 100644
+--- a/examples/compare.rs
++++ b/examples/compare.rs
+@@ -277,2 +277,3 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
+             let before = allocations::snapshot();
++            vibescript::record_probe::take();
+             let start = Instant::now();
+@@ -287,2 +288,5 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
+             let elapsed = start.elapsed();
++            let (times, calls) = vibescript::record_probe::take();
++            assert_eq!(calls, [n, if input[0].as_array().is_some() { n } else { 0 }, n]);
++            record.insert("phase_ns".into(), json!(times.map(|ns| ns as f64 / n as f64)));
+             #[cfg(feature = "allocation-stats")]
+diff --git a/src/lib.rs b/src/lib.rs
+index c0344654..d1051b73 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -15,2 +15,42 @@ compile_error!(
+
++#[doc(hidden)]
++pub mod record_probe {
++    use super::Value;
++    use std::cell::{Cell, RefCell};
++    use std::time::Instant;
++
++    thread_local! {
++        static ROOT: RefCell<Option<Value>> = const { RefCell::new(None) };
++        static TIMES: Cell<[u64; 3]> = const { Cell::new([0; 3]) };
++        static CALLS: Cell<[usize; 3]> = const { Cell::new([0; 3]) };
++    }
++
++    pub(crate) fn elapsed(index: usize, start: Instant) {
++        let ns = start.elapsed().as_nanos() as u64;
++        let mut slots = TIMES.get();
++        slots[index] += ns;
++        TIMES.set(slots);
++        let mut slots = CALLS.get();
++        slots[index] += 1;
++        CALLS.set(slots);
++    }
++    pub(crate) fn retain(value: &Value) {
++        if value.as_array().is_some() {
++            assert!(ROOT.replace(Some(value.clone())).is_none());
++        }
++    }
++    pub(crate) fn release() {
++        if let Some(value) = ROOT.take() {
++            if let super::value::Kind::Array(root) = &value.0 {
++                assert_eq!(std::sync::Arc::strong_count(root), 1);
++            }
++            let start = Instant::now();
++            drop(value);
++            elapsed(1, start);
++        }
++    }
++    pub fn take() -> ([u64; 3], [usize; 3]) {
++        (TIMES.take(), CALLS.take())
++    }
++}
+ mod actor;
+diff --git a/src/vm.rs b/src/vm.rs
+index 7d31f24a..a53f7aa1 100644
+--- a/src/vm.rs
++++ b/src/vm.rs
+@@ -383,3 +383,6 @@ fn bind_entry(
+     for arg in args {
++        let started = std::time::Instant::now();
+         let value = ctx.import(arg)?;
++        crate::record_probe::elapsed(0, started);
++        crate::record_probe::retain(&value);
+         crate::exports::check(ctx, &value)?;
+@@ -496,2 +499,3 @@ impl Run {
+     fn run(&mut self, ctx: &mut CallContext) -> Result<Value> {
++        let started = std::time::Instant::now();
+         let result = self.until(ctx, None).and_then(|exit| match exit {
+@@ -502,2 +506,4 @@ impl Run {
+         });
++        crate::record_probe::elapsed(2, started);
++        crate::record_probe::release();
+         ctx.latch_internal(result)
