@@ -8,8 +8,10 @@ each fixture whose accounting differs from the baseline build of its flavor.
 Paired timing reports the largest per-case median changes in each direction
 for each flavor.
 --cases times only the suite's cases whose names match, and the summary records
-the run as partial. Timing summaries flag medians and rounds that may have been
-disturbed by load.
+the run as partial. Each timing round shares one launch environment padding
+across builds, recorded in the raw samples and as round_padding_bytes in the
+summary. Timing summaries flag medians and rounds that may have been disturbed
+by load.
 """
 from __future__ import annotations
 
@@ -44,6 +46,9 @@ BASELINE_PAIRS={flavor:(f"rust-before-{flavor}",f"rust-{flavor}") for flavor in 
 # Like golden.py's counter drift, an accounting report prints only its first few fixtures.
 SHOWN_CHANGES=10
 SHOWN_TIMING_CHANGES=5
+# Spread even short runs across a 4 KiB range while advancing the alignment by 16 bytes.
+PADDING_STRIDE = 512 + 16
+PADDING_SPAN = 4096
 # The case generators that --suite chooses between.
 SUITES={"core":benchmark_cases,"site":site_benchmark_cases,"json":json_benchmark_cases,"text":text_benchmark_cases,"parse":parse_benchmark_cases}
 
@@ -76,11 +81,22 @@ def executable(variant,out):
     return runner
 
 
-def invoke(variant,fixtures,n,mode,path):
-    runner=executable(variant,path.parent)
+def invoke(variant: str, fixtures: Path, n: int, mode: str, path: Path, *,
+           padding_bytes: int | None = None) -> list[dict]:
+    """Run a benchmark binary and record its launch padding when supplied."""
+    runner = executable(variant, path.parent)
+    env = None if padding_bytes is None else {
+        **os.environ, "VIBESCRIPT_COMPARE_PADDING": "x" * padding_bytes,
+    }
     with path.open("w") as output:
-        run([runner,fixtures,n,mode],cwd=ROOT,stdout=output)
-    return [json.loads(line) for line in path.read_text().splitlines()]
+        run([runner, fixtures, n, mode], cwd=ROOT, stdout=output, env=env)
+    records = [json.loads(line) for line in path.read_text().splitlines()]
+    if padding_bytes is not None:
+        with path.open("w") as output:
+            for record in records:
+                record["padding_bytes"] = padding_bytes
+                output.write(json.dumps(record) + "\n")
+    return records
 
 
 def equal_json(actual,expected):
@@ -265,13 +281,15 @@ def measure(out, rounds, target_ms, expected, cases, selection, *, baseline_revi
     path.write_text(json.dumps(cases,ensure_ascii=False,sort_keys=True)+"\n")
     samples={variant:{case["name"]:[] for case in cases} for variant in VARIANTS}
     order=[]
-    for round_index in range(rounds):
+    round_padding_bytes = [index * PADDING_STRIDE % PADDING_SPAN for index in range(rounds)]
+    for round_index, padding_bytes in enumerate(round_padding_bytes):
         width=len(VARIANTS)
         base=VARIANTS if (round_index//width)%2==0 else list(reversed(VARIANTS))
         variants=base[round_index%width:]+base[:round_index%width]
         order.append(variants)
         for variant in variants:
-            records=invoke(variant,path,0,"timing",out/f"round-{round_index:02}-{variant}.jsonl")
+            records = invoke(variant, path, 0, "timing", out/f"round-{round_index:02}-{variant}.jsonl",
+                             padding_bytes=padding_bytes)
             for record in records:
                 assert record["digest"]==expected[record["name"]],(variant,record["name"],"result changed")
                 samples[variant][record["name"]].append(record["ns_per_call"])
@@ -290,7 +308,10 @@ def measure(out, rounds, target_ms, expected, cases, selection, *, baseline_revi
                 run([sys.executable,ROOT/"scripts/rss.py",executable(variant,out),rss_input,20,"timing"],cwd=ROOT,stdout=output,stderr=err)
             line=next(line for line in rss_file.read_text().splitlines() if "maximum resident set size" in line.lower())
             rss[variant][case["name"]]=int(line.split()[0])
-    summary={"selection":selection,"rounds":rounds,"order":order,"peak_rss_bytes":rss,"cases":{}}
+    summary = {
+        "selection": selection, "rounds": rounds, "order": order,
+        "round_padding_bytes": round_padding_bytes, "peak_rss_bytes": rss, "cases": {},
+    }
     for case in cases:
         name=case["name"];summary["cases"][name]={}
         for variant in VARIANTS:
