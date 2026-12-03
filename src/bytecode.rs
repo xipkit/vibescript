@@ -9,7 +9,7 @@ use crate::{
         Target,
     },
 };
-use std::collections::HashMap;
+use std::{collections::HashMap, num::NonZeroUsize};
 
 mod aliases;
 mod calls;
@@ -17,6 +17,7 @@ mod errors;
 mod loops;
 mod namespaces;
 mod numeric;
+mod pools;
 mod regex;
 mod typing;
 
@@ -629,6 +630,7 @@ pub(crate) struct Function {
     pub captures: Vec<Option<Capture>>,
     pub block_arity: usize,
     pub local_names: Vec<String>,
+    /// The result type when needed for a return check or a property's type.
     pub return_type: Option<usize>,
     /// The declared result type when the runtime still checks the returned
     /// value against it: an unproven type, or any result of an instance
@@ -652,7 +654,7 @@ pub(crate) struct Program {
     pub source: crate::source::Source,
     pub namespaces: Vec<std::sync::Arc<crate::namespace::Definition>>,
     pub type_guards: Vec<Vec<String>>,
-    pub types: Vec<crate::types::Type>,
+    pub types: Box<[crate::types::Type]>,
     /// The instance variables each class declares, with their types, by
     /// namespace index.
     pub ivars: HashMap<usize, Vec<(String, usize)>>,
@@ -675,7 +677,7 @@ pub(crate) struct Program {
     shared_slots: HashMap<(bool, crate::value::Bytes), usize>,
     pub names: HashMap<String, usize>,
     pub hosts: Vec<String>,
-    pub members: Vec<String>,
+    pub members: pools::MemberNames,
     /// The class each `raise` names ([`Op::RaiseStart`]): its name index,
     /// and the slot of a local that may shadow it.
     pub raises: Vec<(usize, Option<usize>)>,
@@ -793,7 +795,7 @@ pub(crate) fn compile_parsed(
         source: crate::source::Source::compile(source, work)?,
         namespaces: Vec::new(),
         type_guards: Vec::new(),
-        types: Vec::new(),
+        types: Box::default(),
         ivars: HashMap::new(),
         field_layouts: HashMap::new(),
         declarations,
@@ -807,7 +809,7 @@ pub(crate) fn compile_parsed(
         shared_slots: HashMap::new(),
         names,
         hosts,
-        members: Vec::new(),
+        members: pools::MemberNames::default(),
         raises: Vec::new(),
         selections: Vec::new(),
         extended: Vec::new(),
@@ -818,8 +820,17 @@ pub(crate) fn compile_parsed(
             || parsed.modules.iter().any(|module| module.name == name)
     };
     let mut typing = typing::Typing::new(parsed.additions, &parsed.modules, declared, work)?;
+    let mut members = pools::Members::default();
+    let mut types = pools::Types::default();
     for module in parsed.modules {
-        program.register_module(module, "", &mut defs, &mut contexts, &mut typing, work)?;
+        program.register_module(
+            module,
+            &mut defs,
+            &mut contexts,
+            &mut typing,
+            &mut types,
+            work,
+        )?;
     }
     program.functions = (0..defs.len()).map(|_| Function::default()).collect();
     // The locals each function's `begin`s have their handlers reset, which
@@ -844,6 +855,8 @@ pub(crate) fn compile_parsed(
             namespace: contexts.at(index)?.0,
             instance: contexts.at(index)?.2,
             program: &mut program,
+            members: &mut members,
+            types: &mut types,
             block: None,
             typed: Table::new(),
             outer_typed: Buffer::new(),
@@ -885,23 +898,23 @@ pub(crate) fn compile_parsed(
             && !contexts.at(index)?.1;
         let plain_finish = returns_nil || c.plain_result(&def.body);
         c.mark_plain(finish, plain_finish);
-        let return_type = def
-            .return_type
-            .as_ref()
-            .map(|ty| c.annotation(ty))
-            .transpose()?;
         // A method may return an instance variable its class never assigned,
         // which reads as nil whatever its declared type, so a method keeps
         // its result check unless the checker proves its class assigns every
         // variable before any method can read it.
         let unassigned = contexts.at(index)?.2 && !facts.proven_result(&def);
-        let return_check = match return_type {
-            Some(ty)
-                if facts.keep_type_checks || unassigned || c.program.types.at(ty)?.unproven() =>
-            {
-                Some(ty)
+        let (return_type, return_check) = match &def.return_type {
+            Some(ty) => {
+                let ty = c.compile_type(ty)?;
+                let check = unassigned || c.needs_check(&ty);
+                let slot = if check || def.accessor.is_some() {
+                    Some(c.types.intern(ty)?)
+                } else {
+                    None
+                };
+                (slot, slot.filter(|_| check))
             }
-            _ => None,
+            None => (None, None),
         };
         debug_assert_eq!(c.code.len(), c.locations.len());
         let function = Function {
@@ -940,6 +953,8 @@ pub(crate) fn compile_parsed(
         *program.functions.at_mut(index)? = function;
     }
     program.shared_slots = HashMap::new();
+    program.members = members.finish();
+    program.types = types.finish();
     loops::discarded(&mut program.functions, &mut program.extended);
     program.prove_instance_variables(work)?;
     if facts.keep_type_checks {
@@ -998,7 +1013,7 @@ impl Program {
                 work.checkpoint()?;
                 work.charge(1)?;
                 let name = match *op {
-                    Op::BindIvar(name, _) => self.members.at(name as usize)?.as_str(),
+                    Op::BindIvar(name, _) => self.members.at(name as usize)?,
                     Op::NamespaceVariable(name, _)
                     | Op::NamespaceStore(name)
                     | Op::NamespaceAddress(name, _) => {
@@ -1139,13 +1154,15 @@ struct Compiler<'a> {
     instance: bool,
     namespace: Option<usize>,
     program: &'a mut Program,
+    members: &'a mut pools::Members,
+    types: &'a mut pools::Types,
     /// The declared block of the function being generated, which each
     /// `yield` in it and its blocks is checked against.
     block: Option<BlockContract>,
-    /// The declared type and check subject of each typed local.
-    typed: Table<(usize, usize)>,
+    /// Each typed local's runtime check, including bindings with a proven type.
+    typed: Table<Option<TypeCheck>>,
     /// The typed locals of each enclosing scope, parallel to `outer`.
-    outer_typed: Buffer<Table<(usize, usize)>>,
+    outer_typed: Buffer<Table<Option<TypeCheck>>>,
     locals: Table<usize>,
     slots: usize,
     code: Vec<Op>,
@@ -1173,15 +1190,28 @@ struct Compiler<'a> {
 /// A declared block's argument and result types, each with its check
 /// subject. Without a result type the block's value is discarded.
 struct BlockContract {
-    params: Vec<(usize, usize)>,
-    result: Option<(usize, usize)>,
+    params: Vec<Option<TypeCheck>>,
+    result: BlockResult,
+}
+
+#[derive(Clone, Copy)]
+enum BlockResult {
+    Discard,
+    Keep(Option<TypeCheck>),
+}
+
+#[derive(Clone, Copy)]
+struct TypeCheck {
+    ty: usize,
+    // One-based so an optional check takes two words in the metered local table.
+    subject: NonZeroUsize,
 }
 
 /// The state of the function being generated, set aside while a nested block
 /// is generated in its place.
 struct Scope {
-    typed: Table<(usize, usize)>,
-    outer_typed: Buffer<Table<(usize, usize)>>,
+    typed: Table<Option<TypeCheck>>,
+    outer_typed: Buffer<Table<Option<TypeCheck>>>,
     locals: Table<usize>,
     slots: usize,
     code: Vec<Op>,
@@ -1764,40 +1794,55 @@ impl Compiler<'_> {
         Ok(())
     }
     fn call_site(&mut self, name: &str, auto: bool) -> crate::checked::Access<CallSite> {
-        let index = self.program.members.len();
-        self.program.members.push(name.to_owned());
         Ok(CallSite {
-            name: narrow(index)?,
+            name: self.members.intern(name)?,
             method: Method::parse(name),
             iteration: crate::iteration::MethodKind::parse(name),
             auto,
             scope: false,
         })
     }
-    fn annotation(&mut self, ty: &crate::compilation::Type) -> Result<usize> {
-        let index = self.program.types.len();
+    fn compile_type(&self, ty: &crate::compilation::Type) -> Result<crate::types::Type> {
         let scope = aliases::scope(&self.program.namespaces, self.namespace);
-        let compiled = self.aliases.compile(scope, ty, self.work)?;
-        self.program.types.push(compiled);
-        Ok(index)
+        self.aliases.compile(scope, ty, self.work)
     }
-    /// Adds the subject a value check names in its failure, such as
-    /// `local variable count`.
-    fn subject(&mut self, parts: &[&str]) -> Result<usize> {
+    fn annotation(&mut self, ty: &crate::compilation::Type) -> Result<usize> {
+        let ty = self.compile_type(ty)?;
+        Ok(self.types.intern(ty)?)
+    }
+    fn needs_check(&self, ty: &crate::types::Type) -> bool {
+        self.facts.keep_type_checks || ty.unproven()
+    }
+    fn subject_text(&self, parts: &[&str]) -> Result<Buffer<u8>> {
         let mut text = Buffer::new();
         for part in parts {
             text.extend_from_slice(self.work, part.as_bytes())?;
         }
-        let index = self.program.constants.len();
-        self.program.constants.push(Value::bytes_from_slice(&text));
-        Ok(index)
+        Ok(text)
     }
-    /// The declared type and check subject of a typed local visible here.
-    fn local_type(&self, name: &str) -> Result<Option<(usize, usize)>> {
+    /// Retains check operands only for checks the VM can execute.
+    fn type_check(&mut self, ty: crate::types::Type, parts: &[&str]) -> Result<Option<TypeCheck>> {
+        // Build the label for the compilation work it accounts for even if
+        // the checker proved the type and there will be no runtime diagnostic.
+        let text = self.subject_text(parts)?;
+        if !self.needs_check(&ty) {
+            return Ok(None);
+        }
+        let ty = self.types.intern(ty)?;
+        Ok(Some(self.check_operands(ty, &text)?))
+    }
+    fn check_operands(&mut self, ty: usize, text: &[u8]) -> crate::checked::Access<TypeCheck> {
+        let subject = NonZeroUsize::new(self.program.constants.len() + 1)
+            .ok_or(violation("type check subject index overflow"))?;
+        self.program.constants.push(Value::bytes_from_slice(text));
+        Ok(TypeCheck { ty, subject })
+    }
+    /// Finds a typed binding and its check, which may have been proved.
+    fn local_type(&self, name: &str) -> Result<Option<&Option<TypeCheck>>> {
         if self.typed.is_empty() && self.outer_typed.is_empty() {
             return Ok(None);
         }
-        if let Some(&typed) = self.typed.get(self.work, name)? {
+        if let Some(typed) = self.typed.get(self.work, name)? {
             return Ok(Some(typed));
         }
         if self.parameters.contains(self.work, name)? {
@@ -1807,7 +1852,7 @@ impl Compiler<'_> {
             return Ok(None);
         };
         Ok(match self.outer_typed.get(capture.depth) {
-            Some(typed) => typed.get(self.work, name)?.copied(),
+            Some(typed) => typed.get(self.work, name)?,
             None => None,
         })
     }
@@ -1848,21 +1893,18 @@ impl Compiler<'_> {
             Some(_) => false,
         }
     }
-    /// Checks the value on top of the stack against `ty`, naming it by
-    /// `subject`, unless the checker proves the check (see
-    /// [`crate::types::Type::unproven`]).
-    fn check(&mut self, ty: usize, subject: usize) -> crate::checked::Access<()> {
-        // A type the table lacks is checked, so the VM reports the bug.
-        if self.facts.keep_type_checks || self.program.types.get(ty).is_none_or(|ty| ty.unproven())
-        {
-            self.emit(Op::Check(narrow(ty)?, narrow(subject)?));
-        }
+    /// Checks the value on top of the stack using the retained operands.
+    fn check(&mut self, check: TypeCheck) -> crate::checked::Access<()> {
+        self.emit(Op::Check(
+            narrow(check.ty)?,
+            narrow(check.subject.get() - 1)?,
+        ));
         Ok(())
     }
     /// Checks a value stored into `name` when it is a typed local.
     fn check_local(&mut self, name: &str) -> Result<()> {
-        if let Some((ty, subject)) = self.local_type(name)? {
-            self.check(ty, subject)?;
+        if let Some(&Some(check)) = self.local_type(name)? {
+            self.check(check)?;
         }
         Ok(())
     }
@@ -2118,13 +2160,15 @@ impl<'a, 'x> Compiling<'a, 'x> {
             let mut c = self.c();
             let mut params = Vec::with_capacity(block.params.len());
             for (index, ty) in block.params.iter().enumerate() {
-                let ty = c.annotation(ty)?;
-                let subject = c.subject(&["yield argument ", &(index + 1).to_string()])?;
-                params.push((ty, subject));
+                let ty = c.compile_type(ty)?;
+                params.push(c.type_check(ty, &["yield argument ", &(index + 1).to_string()])?);
             }
             let result = match &block.result {
-                Some(ty) => Some((c.annotation(ty)?, c.subject(&["block result"])?)),
-                None => None,
+                Some(ty) => {
+                    let ty = c.compile_type(ty)?;
+                    BlockResult::Keep(c.type_check(ty, &["block result"])?)
+                }
+                None => BlockResult::Discard,
             };
             c.block = Some(BlockContract { params, result });
         }
@@ -2147,7 +2191,8 @@ impl<'a, 'x> Compiling<'a, 'x> {
                 // The checker proves most defaults' types.
                 let checked = match ty {
                     Some(ty) => {
-                        self.c().facts.keep_type_checks || self.c().program.types.at(ty)?.unproven()
+                        let c = self.c();
+                        c.needs_check(c.types.get(ty)?)
                     }
                     None => false,
                 };
@@ -2195,7 +2240,7 @@ impl<'a, 'x> Compiling<'a, 'x> {
                 work.checkpoint()?;
                 work.charge(1)?;
                 let proven_type = match compiled.ty {
-                    Some(ty) => !c.program.types.at(ty)?.unproven(),
+                    Some(ty) => !c.types.get(ty)?.unproven(),
                     None => true,
                 };
                 direct &= param.kind == ParamKind::Positional
@@ -2207,9 +2252,11 @@ impl<'a, 'x> Compiling<'a, 'x> {
             if c.facts.keep_type_checks {
                 for param in &params {
                     if let Some(ty) = param.ty {
-                        let subject = c.subject(&["parameter ", &param.name])?;
+                        let text = c.subject_text(&["parameter ", &param.name])?;
+                        let check = c.check_operands(ty, &text)?;
+                        drop(text);
                         c.emit(Op::Load(narrow(param.slot)?));
-                        c.check(ty, subject)?;
+                        c.check(check)?;
                         c.emit(Op::Pop);
                     }
                 }
@@ -2699,15 +2746,17 @@ impl<'a, 'x> Compiling<'a, 'x> {
         self.assignment_rhs(target, &[rhs]).await?;
         let check = {
             let mut c = self.c();
-            let ty = c.annotation(ty)?;
+            let ty = c.compile_type(ty)?;
             let kind = if c.namespace_binding(name)? {
                 "constant "
             } else {
                 "local variable "
             };
-            let subject = c.subject(&[kind, name])?;
-            c.check(ty, subject)?;
-            (ty, subject)
+            let check = c.type_check(ty, &[kind, name])?;
+            if let Some(check) = check {
+                c.check(check)?;
+            }
+            check
         };
         let Target::Typed(inner, _) = target else {
             return Err(crate::checked::internal("typed assignment target expected"));
@@ -2743,13 +2792,14 @@ impl<'a, 'x> Compiling<'a, 'x> {
                 {
                     let mut c = self.c();
                     let work = c.work;
-                    let ty = c.annotation(ty)?;
+                    let ty = c.compile_type(ty)?;
                     let mut text = Buffer::new();
                     target_label(target, &mut text, work)?;
                     if text.is_empty() {
                         text.extend_from_slice(work, b"destructured value")?;
                     }
-                    if c.facts.keep_type_checks || c.program.types.at(ty)?.unproven() {
+                    if c.needs_check(&ty) {
+                        let ty = c.types.intern(ty)?;
                         let label = c.program.constants.len();
                         c.program.constants.push(Value::bytes_from_slice(&text));
                         c.emit(Op::Normalize(narrow(ty)?, narrow(label)?));
@@ -2956,21 +3006,21 @@ impl<'a, 'x> Compiling<'a, 'x> {
                     self.expr(arg).await?;
                     let mut c = self.c();
                     let check = c.block.as_ref().and_then(|block| block.params.get(index));
-                    if let Some(&(ty, subject)) = check {
-                        c.check(ty, subject)?;
+                    if let Some(&Some(check)) = check {
+                        c.check(check)?;
                     }
                 }
                 let mut c = self.c();
                 c.emit(Op::Yield(narrow(args.len())?));
                 match c.block.as_ref().map(|block| block.result) {
-                    Some(Some((ty, subject))) => {
-                        c.check(ty, subject)?;
+                    Some(BlockResult::Keep(Some(check))) => {
+                        c.check(check)?;
                     }
-                    Some(None) => {
+                    Some(BlockResult::Discard) => {
                         c.emit(Op::Pop);
                         c.emit(Op::Nil);
                     }
-                    None => (),
+                    Some(BlockResult::Keep(None)) | None => (),
                 }
             }
             Node::BlockCall(call, block) => {
@@ -4122,6 +4172,34 @@ mod budget_tests {
         let receiving = Receiving::of("value", limit - 1, CallForm::Auto, 0).unwrap();
         assert_eq!(receiving.member(), Some(limit - 1));
         assert!(Receiving::of("value", limit, CallForm::Auto, 0).is_err());
+    }
+
+    #[test]
+    fn annotations_share_slots_and_proven_checks_drop_their_operands() {
+        let source = "def label(a: int, b: int) -> string\n  text: string = (a + b).to_s\n  text = text + '!'\n  text\nend";
+        for keep_type_checks in [false, true] {
+            let mut facts = crate::typing::Facts::default();
+            facts.keep_type_checks = keep_type_checks;
+            let parsed = syntax::parse(source, &()).unwrap();
+            let program = compile_parsed(source, parsed, Vec::new(), false, &facts, &()).unwrap();
+            let function = &program.functions[1];
+            assert_eq!(function.params[0].ty, function.params[1].ty);
+            assert_eq!(program.types.len(), if keep_type_checks { 2 } else { 1 });
+            assert_eq!(function.return_check.is_some(), keep_type_checks);
+            assert!(
+                !function
+                    .code
+                    .iter()
+                    .any(|op| matches!(op, Op::AddStore(..)))
+            );
+            assert_eq!(
+                program
+                    .constants
+                    .iter()
+                    .any(|value| value.as_bytes() == Some(b"local variable text")),
+                keep_type_checks,
+            );
+        }
     }
 
     #[test]
