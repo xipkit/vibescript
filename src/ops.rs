@@ -1029,8 +1029,10 @@ pub(crate) fn method(
         Ord | Chr | Bytes | Chars | Lines | Codepoints | StartWith | EndWith => {
             crate::text::method(ctx, method, name, value, args)
         }
+        Fetch => crate::collections::fetch(ctx, &value, args),
+        Dig => crate::collections::dig(ctx, value, args),
         Reverse | Drop | Compact | Uniq | Flatten | Chunk | Window | Zip | Transpose | ToHash
-        | Fetch | ValuesAt | Dig | Key | HasValue | RemapKeys | Except => {
+        | ValuesAt | Key | HasValue | RemapKeys | Except => {
             crate::collections::method(ctx, method, name, value, args)
         }
         Slice if matches!(value.0, Kind::Hash(_)) => {
