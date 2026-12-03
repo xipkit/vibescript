@@ -18,6 +18,7 @@
 
 use std::sync::OnceLock;
 
+pub(crate) mod builtins;
 pub(crate) mod host;
 mod parse;
 mod renames;
@@ -267,7 +268,7 @@ const BUILTINS: &str = include_str!("signatures/builtins.vibe");
 /// prints them.
 #[allow(
     clippy::panic,
-    reason = "the table is compiled in and every compile reads it, so a parse failure is a defect in this build that no caller could handle"
+    reason = "the source is compiled in, so a parse failure is a defect in this build that no caller could handle"
 )]
 pub fn table() -> &'static Table {
     static TABLE: OnceLock<Table> = OnceLock::new();
@@ -283,24 +284,20 @@ pub fn table() -> &'static Table {
     reason = "the aliases come from the compiled-in table, so an unparsable one is a defect in this build that no caller could handle"
 )]
 pub(crate) fn alias_type(name: &str) -> Option<&'static crate::types::Type> {
-    static ALIASES: OnceLock<Vec<(String, crate::types::Type)>> = OnceLock::new();
+    builtins::alias(name)?;
+    static ALIASES: OnceLock<Vec<(&str, crate::types::Type)>> = OnceLock::new();
     ALIASES
         .get_or_init(|| {
-            table()
-                .items
-                .iter()
-                .filter_map(|item| match item {
-                    Item::Alias(alias) => {
-                        let ty = crate::syntax::parse_type(&alias.ty.to_string())
-                            .unwrap_or_else(|error| panic!("alias {}: {error}", alias.name));
-                        Some((alias.name.clone(), ty))
-                    }
-                    _ => None,
+            builtins::alias_sources()
+                .map(|(name, source)| {
+                    let ty = crate::syntax::parse_type(source)
+                        .unwrap_or_else(|error| panic!("alias {name}: {error}"));
+                    (name, ty)
                 })
                 .collect()
         })
         .iter()
-        .find_map(|(alias, ty)| (alias == name).then_some(ty))
+        .find_map(|&(alias, ref ty)| (alias == name).then_some(ty))
 }
 
 /// The builtin prelude: [`table`] printed as Vibescript declarations.

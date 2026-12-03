@@ -1168,8 +1168,8 @@ const WRITTEN: &[(&str, [usize; 3])] = &[
     ("edits.rs", [2, 0, 0]),
     // Includes the fixed internal-error message for invalid source spans.
     ("parse.rs", [12, 22, 0]),
-    ("patterns.rs", [12, 0, 0]),
-    ("rules.rs", [7, 0, 0]),
+    ("patterns.rs", [3, 0, 0]),
+    ("rules.rs", [10, 0, 0]),
     ("walk.rs", [1, 2, 0]),
 ];
 
@@ -1236,8 +1236,6 @@ const STARTED: &[(&str, [usize; 4])] = &[
     // arguments; the syntax tree, and the parser's locals, journal,
     // ternaries and type names.
     ("parse.rs", [3, 26, 0, 0]),
-    // A template's pieces.
-    ("patterns.rs", [0, 0, 2, 0]),
     // A call's missing arguments; the keywords a pattern takes, and the
     // pieces of a rename, a few for each argument; the template's text.
     ("rules.rs", [2, 3, 1, 0]),

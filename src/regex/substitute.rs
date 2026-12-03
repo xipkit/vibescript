@@ -97,14 +97,12 @@ fn arguments(
 
 struct Location {
     whole: [usize; 2],
-    captures: Option<Buffer<usize>>,
+    captures: Option<super::search::Captures>,
 }
 
 impl Location {
     fn indices(&self) -> &[usize] {
-        self.captures
-            .as_ref()
-            .map_or(&self.whole, |v| v.data.as_slice())
+        self.captures.as_ref().map_or(&self.whole, |v| v)
     }
 }
 

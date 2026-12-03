@@ -607,12 +607,7 @@ fn check_metered(input: &Input<'_>, depth: usize, meter: std::sync::Arc<meter::M
     };
     for (name, host) in input.hosts {
         let function = crate::signatures::host::function(name, host);
-        let sig = std::sync::Arc::new(
-            checker
-                .converter
-                .convert_owned(&mut checker.types, &function, None)
-                .host(),
-        );
+        let sig = std::sync::Arc::new(sigs::host_function(&mut checker.types, &function).host());
         // Each signature is counted before it is kept, and its name as the
         // table takes it; a check they stop registers no more.
         let declarations = meter.declarations();

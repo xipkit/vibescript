@@ -22,7 +22,7 @@ pub(crate) fn binding_name_matches(
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Scalar {
     Any,
     Int,
@@ -112,14 +112,14 @@ pub(crate) fn builtin_name(name: &str) -> Option<BuiltinName> {
     })
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Type {
     pub name: String,
     pub kind: TypeKind,
     pub nullable: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum TypeKind {
     Scalar(Scalar),
     Array(Option<Box<Type>>),
@@ -133,7 +133,7 @@ pub(crate) enum TypeKind {
     Named,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Field {
     pub name: Vec<u8>,
     pub ty: Type,

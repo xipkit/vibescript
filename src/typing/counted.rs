@@ -2307,7 +2307,7 @@ mod tests {
     const UNASKED_LOOPS: &[(&str, &str)] = &[
         // A builtin class's members for a receiver, which the builtin
         // signatures bound.
-        ("sigs.rs", "for &class in classes {"),
+        ("sigs.rs", "for class in builtins::classes(base) {"),
     ];
 
     #[test]
@@ -2513,8 +2513,8 @@ mod tests {
         ("modules.rs", [1, 0, 0]),
         // A signature's variables.
         ("program.rs", [1, 0, 0]),
-        // The builtin signatures' index, and a signature's variables.
-        ("sigs.rs", [1, 10, 0]),
+        // A signature's variables and the matches of builtin signatures.
+        ("sigs.rs", [1, 2, 0]),
         // A display's text and parts, which share one room; a union's
         // index, counted before it is built.
         ("ty.rs", [6, 0, 0]),
@@ -2600,12 +2600,14 @@ mod tests {
     /// which it counts as it takes it. Any other text, and a diagnostic's
     /// above all, is written through the meter with `text!` or `copy`.
     const WRITTEN: &[(&str, [usize; 3])] = &[
-        ("calls.rs", [2, 2, 0]),
+        ("calls.rs", [3, 2, 0]),
         ("check.rs", [2, 6, 1]),
         ("construction.rs", [0, 1, 0]),
         ("expr.rs", [1, 0, 0]),
         ("modules.rs", [0, 2, 2]),
         ("program.rs", [0, 2, 5]),
+        // Names copied while converting the engine's builtin and host signatures.
+        ("sigs.rs", [0, 3, 0]),
         ("ty.rs", [3, 0, 0]),
     ];
 
@@ -2669,7 +2671,7 @@ mod tests {
         // enums' and their names, which keep their places.
         ("program.rs", [1, 1, 0]),
         // The builtin signatures' variables, names and bindings.
-        ("sigs.rs", [0, 0, 6]),
+        ("sigs.rs", [0, 0, 3]),
         ("spans.rs", [1, 0, 0]),
     ];
 

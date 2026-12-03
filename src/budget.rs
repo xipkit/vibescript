@@ -352,6 +352,12 @@ pub struct CallContext {
     pub(crate) output_writer: Option<crate::output::Writer>,
     pub(crate) error_writer: Option<crate::output::Writer>,
     pub(crate) random: Option<crate::random::Seeded>,
+    /// Idle buffers left by the invocation's last single regex search.
+    pub(crate) regex_search: Option<crate::regex::Search>,
+    /// A returned capture buffer available to the next search.
+    pub(crate) regex_captures: Buffer<usize>,
+    /// Imported regexes by the VM's program index and literal slot.
+    pub(crate) regex_literals: crate::bytecode::RegexImports,
 }
 
 impl CallContext {
@@ -380,6 +386,9 @@ impl CallContext {
             output_writer: None,
             error_writer: None,
             random: None,
+            regex_search: None,
+            regex_captures: Buffer::empty(),
+            regex_literals: crate::bytecode::RegexImports::empty(),
         }
     }
 
@@ -719,6 +728,19 @@ impl CallContext {
             .memory_bytes
             .filter(|&limit| next > limit)
         {
+            return self.check_memory_after_reclaim(bytes, limit);
+        }
+        Ok(())
+    }
+
+    #[cold]
+    fn check_memory_after_reclaim(&mut self, bytes: usize, limit: usize) -> Result<()> {
+        self.regex_search = None;
+        self.regex_captures = Buffer::empty();
+        if bytes > limit.saturating_sub(self.memory.used()) {
+            self.regex_literals = crate::bytecode::RegexImports::empty();
+        }
+        if bytes > limit.saturating_sub(self.memory.used()) {
             return self.fail(ErrorKind::Memory, memory_quota_message(limit));
         }
         Ok(())
@@ -762,8 +784,8 @@ impl CallContext {
         }
     }
 
-    /// Reserves temporary cleanup storage without latching exhaustion if the
-    /// memory limit would be exceeded.
+    /// Reserves optional storage without latching exhaustion if the memory
+    /// limit would be exceeded.
     pub(crate) fn reserve_cleanup(&self, bytes: usize) -> Option<Charge> {
         if !self.options.accounting {
             return Some(Charge {
@@ -832,6 +854,11 @@ pub(crate) struct Buffer<T> {
 }
 
 impl<T> Buffer<T> {
+    /// The capacity allocated by the first push into an empty buffer.
+    pub const fn initial_capacity() -> usize {
+        if size_of::<T>() > LARGE { 4 } else { 8 }
+    }
+
     pub fn empty() -> Self {
         Self {
             data: Vec::new(),
@@ -896,8 +923,8 @@ impl<T> Buffer<T> {
 
     pub fn push(&mut self, ctx: &mut CallContext, value: T) -> Result<()> {
         if self.data.len() == self.data.capacity() {
-            let capacity = if self.data.capacity() == 0 && size_of::<T>() > LARGE {
-                4
+            let capacity = if self.data.capacity() == 0 {
+                Self::initial_capacity()
             } else {
                 self.data
                     .capacity()
@@ -916,42 +943,54 @@ impl<T> Buffer<T> {
     /// the growth.
     pub fn try_push_cleanup(&mut self, ctx: &CallContext, value: T) -> bool {
         if self.data.len() == self.data.capacity() {
-            let capacity = if self.data.capacity() == 0 && size_of::<T>() > LARGE {
-                4
+            let capacity = if self.data.capacity() == 0 {
+                Self::initial_capacity()
             } else {
                 let Some(next) = self.data.capacity().max(4).checked_mul(2) else {
                     return false;
                 };
                 next
             };
-            let Some(bytes) = capacity.checked_mul(size_of::<T>()) else {
-                return false;
-            };
-            let Some(mut charge) = ctx.reserve_cleanup(bytes) else {
-                return false;
-            };
-            if self
-                .data
-                .try_reserve_exact(capacity - self.data.len())
-                .is_err()
-            {
+            if !self.try_ensure(ctx, capacity) {
                 return false;
             }
-            if self.data.capacity() != capacity {
-                drop(charge);
-                let Some(actual_bytes) = self.data.capacity().checked_mul(size_of::<T>()) else {
-                    *self = Self::empty();
-                    return false;
-                };
-                let Some(actual) = ctx.reserve_cleanup(actual_bytes) else {
-                    *self = Self::empty();
-                    return false;
-                };
-                charge = actual;
-            }
-            self.charge = Some(charge);
         }
         self.data.push(value);
+        true
+    }
+
+    /// Attempts to grow optional storage without latching an allocation error.
+    pub fn try_ensure(&mut self, ctx: &CallContext, capacity: usize) -> bool {
+        if capacity <= self.data.capacity() {
+            return true;
+        }
+        let Some(bytes) = capacity.checked_mul(size_of::<T>()) else {
+            return false;
+        };
+        let Some(mut charge) = ctx.reserve_cleanup(bytes) else {
+            return false;
+        };
+        if self
+            .data
+            .try_reserve_exact(capacity - self.data.len())
+            .is_err()
+        {
+            return false;
+        }
+        if self.data.capacity() != capacity {
+            drop(charge);
+            let actual = self
+                .data
+                .capacity()
+                .checked_mul(size_of::<T>())
+                .and_then(|bytes| ctx.reserve_cleanup(bytes));
+            let Some(actual) = actual else {
+                *self = Self::empty();
+                return false;
+            };
+            charge = actual;
+        }
+        self.charge = Some(charge);
         true
     }
 

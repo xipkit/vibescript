@@ -275,6 +275,9 @@ impl Execution {
     }
 
     fn release_execution(&mut self) {
+        self.context.regex_search = None;
+        self.context.regex_captures = Buffer::empty();
+        self.context.regex_literals = crate::bytecode::RegexImports::empty();
         self.context.enum_rebind = crate::enums::Rebind::default();
         self.run = None;
         self.context.random = None;
@@ -311,4 +314,48 @@ pub(super) fn capture_root_locals(
     }
     storage.root_locals = Some(captured);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Engine, Limits};
+
+    #[test]
+    fn regex_literals_share_an_import_and_yield_its_space_under_pressure() {
+        let script = Engine::new().compile(r"/\A[a-z]{8}\z/i").unwrap();
+        let mut execution =
+            Execution::new(&script, "__main__", &[], &[], CallOptions::default()).unwrap();
+        let program = &execution.run.as_ref().unwrap().root;
+        let ctx = &mut execution.context;
+        let before = ctx.stats().retained_memory_bytes;
+        let uncached = program.regexes[0].value(ctx).unwrap();
+        let imported_bytes = ctx.stats().retained_memory_bytes - before;
+        drop(uncached);
+
+        let first = regex_literal(ctx, program, 0).unwrap();
+        let second = regex_literal(ctx, program, 0).unwrap();
+        let (Kind::Regex(first), Kind::Regex(second)) = (first.0, second.0) else {
+            panic!("expected imported regex values")
+        };
+        assert!(Arc::ptr_eq(&first, &second));
+        drop((first, second));
+
+        ctx.options.limits = Limits {
+            memory_bytes: Some(before + imported_bytes),
+            ..Limits::default()
+        };
+        let pressure = ctx.reserve(imported_bytes).unwrap();
+        assert!(ctx.regex_literals.get(0, 0).is_none());
+        drop(pressure);
+
+        let retry = regex_literal(ctx, program, 0).unwrap();
+        assert!(ctx.regex_literals.get(0, 0).is_some());
+        assert_eq!(ctx.stats().retained_memory_bytes, before + imported_bytes);
+        drop(retry);
+        let pressure = ctx.reserve(imported_bytes).unwrap();
+        assert!(ctx.regex_literals.get(0, 0).is_none());
+        drop(pressure);
+        assert_eq!(ctx.stats().retained_memory_bytes, before);
+    }
 }

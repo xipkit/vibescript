@@ -13,6 +13,7 @@ use super::{
 use crate::{
     checked::{Checked as _, violation},
     diagnostic::{Code, Diagnostic, Fix, Span},
+    signatures::builtins,
     syntax::{Argument, ArgumentKind, Block, Expr, Node, Target, modules::Visibility},
 };
 use std::sync::Arc;
@@ -226,10 +227,10 @@ impl<'a> Checker<'a> {
         if let Some(sig) = self.modules.published.get(name).cloned() {
             return self.call_sigs(&call, &[(sig, Vec::new())]);
         }
-        if let Some(functions) = sigs::index().globals.get(name) {
+        if let Some(functions) = builtins::functions(name) {
             let candidates: Vec<Candidate> = functions
                 .iter()
-                .map(|&function| {
+                .map(|function| {
                     (
                         self.converter.convert(&mut self.types, function, None),
                         Vec::new(),
@@ -243,13 +244,13 @@ impl<'a> Checker<'a> {
             }
             return self.call_sigs(&call, &candidates);
         }
-        if let Some(rename) = sigs::index().renames.get(&("global", name)) {
+        if let Some(rename) = builtins::rename("global", name) {
             // A removed spelling: the surface diagnostics report it.
             if let Some((None, canonical)) = rename.canonical() {
-                if let Some(functions) = sigs::index().globals.get(canonical) {
+                if let Some(functions) = builtins::functions(canonical) {
                     let candidates: Vec<Candidate> = functions
                         .iter()
-                        .map(|&function| {
+                        .map(|function| {
                             (
                                 self.converter.convert(&mut self.types, function, None),
                                 Vec::new(),
@@ -262,12 +263,7 @@ impl<'a> Checker<'a> {
             self.loose_args(&call);
             return Ty::ERROR;
         }
-        if bare
-            && sigs::index()
-                .renames
-                .keys()
-                .any(|(scope, _)| *scope == name)
-        {
+        if bare && builtins::has_renames(name) {
             // A removed namespace, such as `Regexp`: the surface
             // diagnostics report its spellings.
             return Ty::ANY;
@@ -385,7 +381,7 @@ impl<'a> Checker<'a> {
                 || self.program.hosts.contains_key(alias)
                 || self.program.declared.contains_key(alias)
                 || self.constant(alias, self.frame.owner).is_some()
-                || sigs::index().globals.contains_key(alias)
+                || builtins::functions(alias).is_some()
                 || self
                     .modules
                     .aliases
@@ -1011,10 +1007,7 @@ impl<'a> Checker<'a> {
         {
             match member {
                 crate::signatures::Member::Function(function) => {
-                    let sig = self
-                        .converter
-                        .convert_owned(&mut self.types, function, None)
-                        .host();
+                    let sig = sigs::host_function(&mut self.types, function).host();
                     candidates.push((Arc::new(sig), Vec::new()));
                 }
                 crate::signatures::Member::Module(module) => {
@@ -1161,8 +1154,8 @@ impl<'a> Checker<'a> {
 
     /// A member of a builtin namespace, such as `Math.sqrt` or `Math::PI`.
     fn builtin_member(&mut self, call: &Call<'a, '_>, index: u32, ty: Ty) -> Ty {
-        let module = sigs::index().modules.at(index as usize);
-        let Some(&(_, module)) = self.meter.found(module) else {
+        let module = builtins::MODULES.at(index as usize);
+        let Some(module) = self.meter.found(module) else {
             return Ty::ERROR;
         };
         let mut candidates = Vec::new();
@@ -1172,24 +1165,21 @@ impl<'a> Checker<'a> {
             .filter(|member| member.name() == call.name)
         {
             match member {
-                crate::signatures::Member::Function(function) => {
+                builtins::Member::Function(function) => {
                     candidates.push((
                         self.converter.convert(&mut self.types, function, None),
                         Vec::new(),
                     ));
                 }
-                crate::signatures::Member::Module(_) => continue,
-                crate::signatures::Member::Constant(constant) => {
+                builtins::Member::Module(_) => continue,
+                builtins::Member::Constant(_, ty) => {
                     self.loose_args(call);
-                    return sigs::table_type(&mut self.types, &constant.ty, &[]);
+                    return sigs::table_type(&mut self.types, ty, &[]);
                 }
             }
         }
         if candidates.is_empty() {
-            if let Some(rename) = sigs::index()
-                .renames
-                .get(&(module.name.as_str(), call.name))
-            {
+            if let Some(rename) = builtins::rename(module.name, call.name) {
                 if let Some((None, canonical)) = rename.canonical() {
                     let renamed = Call {
                         name: canonical,
@@ -1213,7 +1203,7 @@ impl<'a> Checker<'a> {
     fn table_member(&mut self, call: &Call<'a, '_>, ty: Ty) -> Ty {
         if call.empty() {
             for base in sigs::bases(&self.types, ty) {
-                if let Some(rename) = sigs::index().renames.get(&(*base, call.name)) {
+                if let Some(rename) = builtins::rename(base, call.name) {
                     if !rename.pattern.contains('(') {
                         if let Some((None, canonical)) = rename.canonical() {
                             if canonical != call.name {
@@ -1252,7 +1242,7 @@ impl<'a> Checker<'a> {
         // A removed spelling is the surface diagnostics' to report; type
         // the call as its replacement when that is a plain rename.
         for base in sigs::bases(&self.types, ty) {
-            if let Some(rename) = sigs::index().renames.get(&(*base, call.name)) {
+            if let Some(rename) = builtins::rename(base, call.name) {
                 if let Some((None, canonical)) = rename.canonical() {
                     if canonical != call.name {
                         let renamed = Call {
@@ -1317,7 +1307,7 @@ impl<'a> Checker<'a> {
         self.report(diagnostic);
     }
 
-    fn removed_scoped_call(&mut self, call: &Call<'a, '_>, rename: &crate::signatures::Rename) {
+    fn removed_scoped_call(&mut self, call: &Call<'a, '_>, rename: &builtins::Rename) {
         let code = match call.name {
             "nil?" => Code::NIL_PREDICATE,
             "eql?" | "equal?" => Code::IDENTITY_EQUALITY,
@@ -1327,8 +1317,8 @@ impl<'a> Checker<'a> {
             _ => Code::REMOVED_NAME,
         };
         let advice = match &rename.replacement {
-            crate::signatures::Replacement::Manual(hint) => hint.clone(),
-            crate::signatures::Replacement::Rewrite(template) => text!(self, "use `{template}`"),
+            builtins::Replacement::Manual(hint) => (*hint).to_owned(),
+            builtins::Replacement::Rewrite(template) => text!(self, "use `{template}`"),
         };
         self.report(Diagnostic::error(
             code,
@@ -1500,7 +1490,7 @@ impl<'a> Checker<'a> {
                 // Report a removed member if dispatch otherwise failed silently.
                 if result == Ty::ERROR && self.diagnostics.len() == before {
                     for base in sigs::bases(&self.types, ty) {
-                        if let Some(rename) = sigs::index().renames.get(&(*base, name)) {
+                        if let Some(rename) = builtins::rename(base, name) {
                             self.removed_scoped_call(&call, rename);
                             break;
                         }

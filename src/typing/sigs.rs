@@ -3,11 +3,11 @@
 
 use super::ty::{Field, Kind, Ty, Types};
 use crate::checked::{Checked as _, convert};
-use crate::signatures::{self, Class, Function, Item, Member};
-use std::{
-    collections::HashMap,
-    sync::{Arc, OnceLock},
+use crate::signatures::{
+    self,
+    builtins::{self, Class, Function, Member},
 };
+use std::{collections::HashMap, sync::Arc};
 
 /// How a parameter receives its argument.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -197,64 +197,6 @@ impl Sig {
     }
 }
 
-/// The signature table indexed for lookup.
-pub(crate) struct Index {
-    pub globals: HashMap<&'static str, Vec<&'static Function>>,
-    /// Namespaces in table order; a `Kind::Builtin` names one by position.
-    pub modules: Vec<(&'static str, &'static signatures::Module)>,
-    /// Classes by the base their receiver pattern is built on: a type name,
-    /// or `T` for every type.
-    pub classes: HashMap<&'static str, Vec<&'static Class>>,
-    pub aliases: HashMap<&'static str, &'static signatures::Type>,
-    /// Removed spellings by receiver and name.
-    pub renames: HashMap<(&'static str, &'static str), &'static signatures::Rename>,
-}
-
-pub(crate) fn index() -> &'static Index {
-    static INDEX: OnceLock<Index> = OnceLock::new();
-    INDEX.get_or_init(|| {
-        let table = signatures::table();
-        let mut index = Index {
-            globals: HashMap::new(),
-            modules: Vec::new(),
-            classes: HashMap::new(),
-            aliases: HashMap::new(),
-            renames: HashMap::new(),
-        };
-        for item in &table.items {
-            match item {
-                Item::Function(function) => index
-                    .globals
-                    .entry(function.name.as_str())
-                    .or_default()
-                    .push(function),
-                Item::Module(module) => index.modules.push((module.name.as_str(), module)),
-                Item::Class(class) => index.classes.entry(class.base()).or_default().push(class),
-                Item::Alias(alias) => {
-                    index.aliases.insert(alias.name.as_str(), &alias.ty);
-                }
-                _ => (),
-            }
-        }
-        for rename in signatures::renames() {
-            index
-                .renames
-                .entry((rename.receiver.as_str(), rename.name.as_str()))
-                .or_insert(rename);
-        }
-        index
-    })
-}
-
-impl Index {
-    pub fn module(&self, name: &str) -> Option<u32> {
-        self.modules
-            .iter()
-            .position(|(module, _)| *module == name)
-            .and_then(|index| u32::try_from(index).ok())
-    }
-}
-
 /// Converts table signatures into checker signatures, once per function.
 #[derive(Default)]
 pub(crate) struct Converter {
@@ -284,154 +226,235 @@ impl Converter {
         if let Some(sig) = self.cache.get(&key) {
             return sig.clone();
         }
-        let sig = Arc::new(self.convert_owned(types, function, class));
+        let vars = class
+            .into_iter()
+            .flat_map(|class| class.vars)
+            .chain(function.vars)
+            .map(|var| (var.name, var.bound.as_ref()));
+        let params = function
+            .params
+            .iter()
+            .map(|p| (p.name, p.kind, &p.ty, p.optional));
+        let block = function.block.as_ref().map(|b| BlockView {
+            params: b.params,
+            rest: b.rest.as_ref(),
+            result: b.result.as_ref(),
+            optional: b.optional,
+        });
+        let sig = Arc::new(convert_function(
+            types,
+            function.name,
+            vars,
+            params,
+            block,
+            function.result.as_ref(),
+        ));
         self.cached += super::meter::Heap::heap(&sig);
         self.cache.insert(key, sig.clone());
         sig
     }
+}
 
-    /// Converts a signature without caching it, such as a host function's.
-    pub fn convert_owned(
-        &mut self,
-        types: &mut Types,
-        function: &Function,
-        class: Option<&Class>,
-    ) -> Sig {
-        let mut vars: Vec<Var> = Vec::new();
-        let mut names: Vec<String> = Vec::new();
-        if let Some(class) = class {
-            for param in &class.vars {
-                names.push(param.name.clone());
-                vars.push(Var {
-                    name: param.name.clone(),
-                    bound: None,
-                });
-            }
-        }
-        for param in &function.type_params {
-            names.push(param.name.clone());
-            vars.push(Var {
-                name: param.name.clone(),
-                bound: None,
-            });
-        }
-        let bounds: Vec<(usize, Option<&signatures::Type>)> = class
-            .map(|class| {
-                class
-                    .vars
-                    .iter()
-                    .map(|v| v.bound.as_ref())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default()
-            .into_iter()
-            .chain(function.type_params.iter().map(|v| v.bound.as_ref()))
-            .enumerate()
-            .collect();
-        for (index, bound) in bounds {
-            let bound = bound.map(|bound| table_type(types, bound, &names));
-            if let Some(var) = vars.get_mut(index) {
-                var.bound = bound;
-            }
-        }
-        let params = function
+struct BlockView<'a, T> {
+    params: &'a [T],
+    rest: Option<&'a T>,
+    result: Option<&'a T>,
+    optional: bool,
+}
+
+/// Converts a host function or method signature.
+pub(crate) fn host_function(types: &mut Types, function: &signatures::Function) -> Sig {
+    let vars = function
+        .type_params
+        .iter()
+        .map(|v| (v.name.as_str(), v.bound.as_ref()));
+    let params = function
+        .params
+        .iter()
+        .map(|p| (p.name.as_str(), p.kind, &p.ty, p.optional));
+    let block = function.block.as_ref().map(|b| BlockView {
+        params: &b.params,
+        rest: b.rest.as_ref(),
+        result: b.result.as_ref(),
+        optional: b.optional,
+    });
+    convert_function(
+        types,
+        &function.name,
+        vars,
+        params,
+        block,
+        function.result.as_ref(),
+    )
+}
+
+fn convert_function<'a, T: TableType + 'a>(
+    types: &mut Types,
+    name: &str,
+    variables: impl Iterator<Item = (&'a str, Option<&'a T>)> + Clone,
+    parameters: impl Iterator<Item = (&'a str, signatures::ParamKind, &'a T, bool)>,
+    block: Option<BlockView<'a, T>>,
+    result: Option<&T>,
+) -> Sig {
+    let names: Vec<_> = variables.clone().map(|(name, _)| name).collect();
+    let mut vars = Vec::new();
+    for (name, bound) in variables {
+        vars.push(Var {
+            name: name.to_owned(),
+            bound: bound.map(|ty| table_type(types, ty, &names)),
+        });
+    }
+    let params = parameters
+        .map(|(name, kind, ty, optional)| Param {
+            name: name.to_owned(),
+            kind: match kind {
+                signatures::ParamKind::Positional => ParamKind::Positional,
+                signatures::ParamKind::Rest => ParamKind::Rest,
+                signatures::ParamKind::Keyword => ParamKind::Keyword,
+                signatures::ParamKind::KeywordRest => ParamKind::KeywordRest,
+            },
+            ty: table_type(types, ty, &names),
+            optional,
+        })
+        .collect();
+    let block = block.map(|block| BlockSig {
+        params: block
             .params
             .iter()
-            .map(|param| Param {
-                name: param.name.clone(),
-                kind: match param.kind {
-                    signatures::ParamKind::Positional => ParamKind::Positional,
-                    signatures::ParamKind::Rest => ParamKind::Rest,
-                    signatures::ParamKind::Keyword => ParamKind::Keyword,
-                    _ => ParamKind::KeywordRest,
-                },
-                ty: table_type(types, &param.ty, &names),
-                optional: param.optional,
-            })
-            .collect();
-        let block = function.block.as_ref().map(|block| BlockSig {
-            params: block
-                .params
-                .iter()
-                .map(|ty| table_type(types, ty, &names))
-                .collect(),
-            rest: block.rest.as_ref().map(|ty| table_type(types, ty, &names)),
-            result: block
-                .result
-                .as_ref()
-                .map(|ty| table_type(types, ty, &names)),
-            optional: block.optional,
-        });
-        Sig {
-            name: function.name.clone(),
-            params,
-            result: function
-                .result
-                .as_ref()
-                .map(|ty| table_type(types, ty, &names)),
-            block,
-            vars,
-            breaks: Breaks::Call,
-            converts: false,
-            id: None,
+            .map(|ty| table_type(types, ty, &names))
+            .collect(),
+        rest: block.rest.map(|ty| table_type(types, ty, &names)),
+        result: block.result.map(|ty| table_type(types, ty, &names)),
+        optional: block.optional,
+    });
+    Sig {
+        name: name.to_owned(),
+        params,
+        result: result.map(|ty| table_type(types, ty, &names)),
+        block,
+        vars,
+        breaks: Breaks::Call,
+        converts: false,
+        id: None,
+    }
+}
+
+/// A borrowed view so the checker lowers owned host types and static builtin
+/// types through the same interning and inference code.
+pub(super) enum TypeView<'a, T: TableType> {
+    Name(&'a str, &'a [T]),
+    Var(&'a str),
+    Optional(&'a T),
+    Union(&'a [T]),
+    Shape(&'a [T::Field], bool),
+    Symbol(&'a str),
+    Tuple(&'a [T]),
+}
+
+pub(super) trait TableType: Sized {
+    type Field;
+
+    fn view(&self) -> TypeView<'_, Self>;
+    fn field(field: &Self::Field) -> (&str, &Self, bool);
+}
+
+impl TableType for signatures::Type {
+    type Field = signatures::Field;
+
+    fn view(&self) -> TypeView<'_, Self> {
+        match self {
+            Self::Name(name, args) => TypeView::Name(name, args),
+            Self::Var(name) => TypeView::Var(name),
+            Self::Optional(inner) => TypeView::Optional(inner),
+            Self::Union(arms) => TypeView::Union(arms),
+            Self::Shape(fields, open) => TypeView::Shape(fields, *open),
+            Self::Symbol(name) => TypeView::Symbol(name),
+            Self::Tuple(items) => TypeView::Tuple(items),
         }
+    }
+
+    fn field(field: &Self::Field) -> (&str, &Self, bool) {
+        (&field.name, &field.ty, field.optional)
+    }
+}
+
+impl TableType for builtins::Type {
+    type Field = builtins::Field;
+
+    fn view(&self) -> TypeView<'_, Self> {
+        match *self {
+            Self::Name(name, args) => TypeView::Name(name, args),
+            Self::Var(name) => TypeView::Var(name),
+            Self::Optional(inner) => TypeView::Optional(inner),
+            Self::Union(arms) => TypeView::Union(arms),
+            Self::Shape(fields, open) => TypeView::Shape(fields, open),
+            Self::Symbol(name) => TypeView::Symbol(name),
+            Self::Tuple(items) => TypeView::Tuple(items),
+        }
+    }
+
+    fn field(field: &Self::Field) -> (&str, &Self, bool) {
+        (field.name, &field.ty, field.optional)
     }
 }
 
 /// A class's receiver pattern, with its variables numbered as
 /// [`Converter::convert`] numbers them.
 pub(crate) fn receiver_pattern(types: &mut Types, class: &Class) -> Ty {
-    let names: Vec<String> = class.vars.iter().map(|v| v.name.clone()).collect();
+    let names: Vec<_> = class.vars.iter().map(|v| v.name).collect();
     table_type(types, &class.receiver, &names)
 }
 
 /// Converts a signature-table type. `vars` names the type variables in scope.
-pub(crate) fn table_type(types: &mut Types, ty: &signatures::Type, vars: &[String]) -> Ty {
-    use signatures::Type as T;
-    match ty {
-        T::Var(name) => match vars.iter().position(|v| v == name) {
+pub(super) fn table_type<T: TableType>(types: &mut Types, ty: &T, vars: &[&str]) -> Ty {
+    use TypeView as V;
+    match ty.view() {
+        V::Var(name) => match vars.iter().position(|v| *v == name) {
             Some(index) => match types.found(convert(index)) {
                 Some(index) => types.intern(Kind::Var(index)),
                 None => Ty::ERROR,
             },
             None => Ty::ANY,
         },
-        T::Optional(inner) => {
+        V::Optional(inner) => {
             let inner = table_type(types, inner, vars);
             types.optional(inner)
         }
-        T::Union(arms) => {
+        V::Union(arms) => {
             let arms: Vec<Ty> = arms
                 .iter()
                 .map(|arm| table_type(types, arm, vars))
                 .collect();
             types.union(&arms)
         }
-        T::Shape(fields, open) => {
+        V::Shape(fields, open) => {
             let fields = fields
                 .iter()
-                .map(|field| Field {
-                    name: field.name.as_str().into(),
-                    ty: table_type(types, &field.ty, vars),
-                    optional: field.optional,
+                .map(|field| {
+                    let (name, ty, optional) = T::field(field);
+                    Field {
+                        name: name.into(),
+                        ty: table_type(types, ty, vars),
+                        optional,
+                    }
                 })
                 .collect();
-            types.shape(fields, *open)
+            types.shape(fields, open)
         }
-        T::Symbol(name) => types.intern(Kind::SymbolLit(name.as_str().into())),
-        T::Tuple(items) => {
+        V::Symbol(name) => types.intern(Kind::SymbolLit(name.into())),
+        V::Tuple(items) => {
             let items = items
                 .iter()
                 .map(|item| table_type(types, item, vars))
                 .collect();
             types.tuple(items)
         }
-        T::Name(name, args) => {
+        V::Name(name, args) => {
             let arg = |types: &mut Types, index: usize| {
                 args.get(index)
                     .map_or(Ty::ANY, |arg| table_type(types, arg, vars))
             };
-            match name.as_str() {
+            match name {
                 "array" => {
                     let element = arg(types, 0);
                     types.array(element)
@@ -450,7 +473,7 @@ pub(crate) fn table_type(types: &mut Types, ty: &signatures::Type, vars: &[Strin
                 }
                 other => match scalar(other) {
                     Some(ty) => ty,
-                    None => match index().aliases.get(other) {
+                    None => match builtins::alias(other) {
                         Some(alias) => table_type(types, alias, vars),
                         None => Ty::ANY,
                     },
@@ -518,13 +541,9 @@ pub(crate) fn members(
     receiver: Ty,
     name: &str,
 ) -> Vec<(&'static Function, &'static Class, Vec<Option<Ty>>)> {
-    let index = index();
     for base in bases(types, receiver) {
-        let Some(classes) = index.classes.get(base) else {
-            continue;
-        };
         let mut found = Vec::new();
-        for &class in classes {
+        for class in builtins::classes(base) {
             let functions: Vec<&'static Function> = class
                 .members
                 .iter()
@@ -556,14 +575,9 @@ pub(crate) fn members(
 /// Whether any table class that `receiver` could match declares `name`,
 /// whatever its bounds.
 pub(crate) fn declares(types: &Types, receiver: Ty, name: &str) -> bool {
-    let index = index();
-    bases(types, receiver).iter().any(|base| {
-        index.classes.get(base).is_some_and(|classes| {
-            classes
-                .iter()
-                .any(|class| class.named(name).next().is_some())
-        })
-    })
+    bases(types, receiver)
+        .iter()
+        .any(|base| builtins::declares(base, name))
 }
 
 /// Matches a receiver pattern such as `array<T?>` against a receiver type,

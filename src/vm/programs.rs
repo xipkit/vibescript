@@ -169,6 +169,7 @@ pub(super) fn load(
         if let Some((base, len)) = shared {
             storage.shared.span_mut(base, base + len)?.fill(None);
         }
+        ctx.regex_literals.clear_program(index);
         ctx.charge(global_len as u64)?;
         storage
             .globals

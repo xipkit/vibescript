@@ -220,18 +220,10 @@ pub fn uppercase(c: char) -> bool {
 /// assert!(!string.contains(&"size"));
 /// ```
 pub fn member_names() -> Vec<(&'static str, Vec<&'static str>)> {
-    let table = crate::signatures::table();
     let members = |base: &'static str| {
-        table
-            .items
+        crate::signatures::builtins::classes(base)
             .iter()
-            .filter_map(move |item| match item {
-                crate::signatures::Item::Class(class) if class.base() == base => {
-                    Some(class.members.iter().map(crate::signatures::Member::name))
-                }
-                _ => None,
-            })
-            .flatten()
+            .flat_map(|class| class.members.iter().map(|member| member.name()))
     };
     [
         "string", "symbol", "array", "hash", "int", "float", "money", "duration", "time", "range",
