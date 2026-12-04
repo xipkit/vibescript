@@ -7,6 +7,7 @@ python3 scripts/compare.py --validate-only           # validation only
 python3 scripts/compare.py --rounds 8                # validation and timing
 python3 scripts/compare.py --suite site --rounds 8   # every site program
 python3 scripts/compare.py --suite json --rounds 8   # API JSON and record transformations
+python3 scripts/compare.py --validate-only --save-baseline DIR   # preserve this build as a baseline
 python3 scripts/compare.py --baseline DIR --rounds 12
 python3 scripts/compare.py --cases '^json_transform/' --cases '^glue_orders/' --rounds 8   # chosen core cases
 ```
@@ -21,7 +22,11 @@ Every build is an offline release build with thin LTO and one codegen unit. Each
 
 The JSON suite in `scripts/json_fixtures.py` covers roughly 1 KB, 16 KB, 256 KB and 1 MB API responses, typed packets and arrays of records, filtering/projecting records into JSON requests, and medium/large nested output. Its independently computed expectations participate in validation without adding cases to the recorded golden corpora. Summaries include time, allocation count and volume, logical steps, peak and retained tracked bytes, and per-case process RSS.
 
-`--baseline DIR` adds the `rust-portable` and `rust-simd` timing and allocation binaries of an earlier revision, preserved in `DIR` with a `revision` file holding its full commit hash, for before-and-after comparisons. A run writes its environment, raw samples, allocations and `summary.json` to `benchmarks/results/<timestamp>`, or to `--out`.
+Every build writes `benchmarks/bin/build.json` beside its binaries. It records the commit the build started from and any uncommitted changes to tracked files, the compiler's `rustc -vV`, the build settings in the environment (`RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `CARGO_BUILD_RUSTFLAGS`, `CARGO_TARGET_<triple>_RUSTFLAGS` and `CARGO_PROFILE_*`), and each binary's SHA-256. Settings in Cargo configuration files outside the repository are not recorded. `--skip-build` reuses the binaries only when the record is there and every binary still has its recorded hash.
+
+`--save-baseline DIR` preserves a build for later comparisons. After validation, it copies the `rust-portable` and `rust-simd` timing and allocation binaries into `DIR`, which must not exist yet, with a `build.json` that describes them. A baseline's revision must describe it, so the option refuses a build with uncommitted changes to tracked files. To preserve an earlier revision, check it out in its own worktree and run `scripts/compare.py --validate-only --save-baseline DIR` there.
+
+`--baseline DIR` adds a saved baseline's binaries to validation and timing, for before-and-after comparisons. Before anything is built, it checks each baseline binary against its recorded hash, and checks that the baseline was built by the current build's compiler, with identical `rustc -vV` output, distribution included, and with the same build settings. A directory without a record, a replaced binary, or any compiler or setting difference stops the run, since a different toolchain or flag can move timings and accounting as much as the change being measured. With `--skip-build`, the current build's own record is the one compared. A run writes its environment, including both build records, raw samples, allocations and `summary.json` to `benchmarks/results/<timestamp>`, or to `--out`.
 
 With a baseline, validation, including a `--validate-only` run, also pairs each fixture's record from a baseline build with the current build of the same flavor and compares the logical steps and the tracked peak and retained bytes each charged. Every difference is saved to `accounting-changes.jsonl`, one line per fixture and flavor with its `before` and `after` counters, and the file is empty when nothing changed. The run prints, for each flavor, how many records differ and how many rose or fell in each counter, then the first ten changed fixtures with their old and new values, giving the values once when both flavors changed alike. A difference does not fail the run, because accounting changes can be intended; the saved list is what makes them reviewable.
 
