@@ -45,6 +45,8 @@ python3 "$TOOLS/relink.py" "$BUILD/link/link.json" "$BUILD/compare" "$BUILD/plac
 The linker wrapper copies all input object/archive files before Rust removes
 its temporary files. The saved JSON argument vector is replayed directly,
 without shell parsing. These tools require the macOS linker, `cc`, and `nm`.
+Each placement's directory keeps everything its link printed in `link.log`,
+and a link that fails stops the sweep with the end of that log.
 
 Each variant gets **32 isolated placements**, in four-byte increments across
 128 bytes, and **32 front-pad placements**, in sixteen-byte increments across

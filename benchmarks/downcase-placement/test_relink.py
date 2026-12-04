@@ -140,6 +140,9 @@ class Toolchain:
         self.commands = []
         # A test replaces this to change what a link produced, by layout.
         self.after_link = lambda layout, binary: binary
+        # And this to change what the linker printed and its exit status. A
+        # link that fails leaves no binary.
+        self.linker = lambda layout: (b'', 0)
 
     def check_output(self, command, text):
         self.commands.append(command)
@@ -150,8 +153,16 @@ class Toolchain:
             return binary.symbols()
         raise AssertionError(f'unexpected command {command}')
 
-    def run(self, command, check, **_):
+    def run(self, command, check, stdout=None, stderr=None):
         self.commands.append(command)
+        if command[0] == 'cc':
+            # The linker and the compiler driver print to stderr.
+            if stderr != subprocess.STDOUT:
+                raise AssertionError("the linker's messages must go to the link's log")
+            linked = subprocess.CompletedProcess(command, self.link(command[1:], stdout))
+            if check:
+                linked.check_returncode()
+            return linked
         if not check:
             raise AssertionError(f'{command[0]} must be checked')
         if command[0] == 'as':
@@ -161,14 +172,17 @@ class Toolchain:
             pathlib.Path(output).write_bytes(b'')
         elif command[0] == 'objcopy' and command[1:4] == ['-O', 'binary', '--only-section=.text']:
             pathlib.Path(command[5]).write_bytes(self.binaries[command[4]].text)
-        elif command[0] == 'cc':
-            self.link(command[1:])
         else:
             raise AssertionError(f'unexpected command {command}')
         return subprocess.CompletedProcess(command, 0, '', '')
 
-    def link(self, arguments):
+    def link(self, arguments, log):
+        """Links as lld would, printing to the file `log` as a child process does, and returns the exit status."""
         output = pathlib.Path(arguments[arguments.index('-o') + 1])
+        printed, status = self.linker(output.parent.name)
+        os.write(log.fileno(), printed)
+        if status:
+            return status
         binary = REFERENCE
         pads = [self.pads[argument] for argument in arguments if argument in self.pads]
         orders = [argument.split('=', 1)[1] for argument in arguments
@@ -191,6 +205,7 @@ class Toolchain:
                             tuple((offset, kind, name) for offset, (_, kind, name) in zip(offsets, pieces)))
         self.binaries[str(output)] = self.after_link(output.parent.name, binary)
         output.write_bytes(b'')
+        return 0
 
 
 class RelinkTestCase(unittest.TestCase):
@@ -355,6 +370,43 @@ class ManifestTests(RelinkTestCase):
         self.assertEqual(sorted(self.manifest()), ['pad-00000', 'pad-00016', 'seed-00005'])
 
 
+class LinkLogTests(RelinkTestCase):
+    def test_each_layout_keeps_what_its_link_printed(self):
+        printed = {'pad-00016': b'ld.lld: warning: unknown -z value: pad-00016\n',
+                   'seed-00003': b'ld.lld: warning: unknown -z value: seed-00003\n'}
+        self.tools.linker = lambda layout: (printed.get(layout, b''), 0)
+        self.relink('--front', 0, 16)
+        self.relink('--shuffle', 3)
+        for layout in ('pad-00000', 'pad-00016', 'seed-00003'):
+            self.assertEqual((self.output / layout / 'link.log').read_bytes(), printed.get(layout, b''))
+
+    def test_a_failed_link_stops_with_the_end_of_its_log(self):
+        printed = [line for symbol in range(10) for line in (f'ld.lld: error: undefined symbol: missing_{symbol}',
+                                                             '>>> referenced by main.o:(main)')]
+        printed += ['ld.lld: error: too many errors emitted, stopping now (use --error-limit=0 to see all errors)',
+                    'collect2: error: ld returned 1 exit status']
+        failure = ''.join(line + '\n' for line in printed).encode()
+        self.tools.linker = lambda layout: (failure, 1) if layout == 'pad-00032' else (b'', 0)
+        log = self.output / 'pad-00032' / 'link.log'
+        # The first error's two lines are only in the log.
+        self.assertEqual(self.rejection('--front', 0, 32, 64),
+                         '\n'.join([f'pad-00032: the link exited with status 1; the end of {log}:', *printed[2:]]))
+        self.assertEqual(log.read_text().splitlines(), printed)
+        self.assertFalse((self.output / 'pad-00064').exists())
+
+    def test_a_log_that_is_not_utf8_still_shows(self):
+        self.tools.linker = lambda layout: (b'ld.lld: error: cannot open caf\xe9.o: No such file or directory\n', 1)
+        log = self.output / 'pad-00000' / 'link.log'
+        self.assertEqual(self.rejection('--front', 0),
+                         f'pad-00000: the link exited with status 1; the end of {log}:\n'
+                         'ld.lld: error: cannot open caf\ufffd.o: No such file or directory')
+
+    def test_a_link_killed_by_a_signal_says_so(self):
+        self.tools.linker = lambda layout: (b'', -9)
+        log = self.output / 'seed-00005' / 'link.log'
+        self.assertEqual(self.rejection('--shuffle', 5), f'seed-00005: the link was killed by signal 9; {log} is empty')
+
+
 REAL_LINK_TOOLS = ('cc', 'as', 'ld.lld', 'nm', 'objcopy', 'readelf')
 # Ubuntu's compilers mark objects as ready for IBT and shadow stacks by
 # default, and a pad that dropped those properties moved .text; mark them
@@ -419,6 +471,28 @@ class RealLinkTests(unittest.TestCase):
         self.assertEqual(manifest['pad-00000']['text_sha256'], hashlib.sha256(reference_text.read_bytes()).hexdigest())
         listing = subprocess.check_output(['nm', '--defined-only', manifest['pad-00064']['path']], text=True)
         self.assertEqual(len(re.findall(r' t helper$', listing, re.MULTILINE)), 2)
+
+    def with_captured(self, argument):
+        """Adds `argument` to the captured link, as if the program had been linked with it."""
+        capture = self.root / 'capture' / 'link.json'
+        capture.write_text(json.dumps([*json.loads(capture.read_text()), argument]))
+
+    def test_each_layout_keeps_the_linkers_warnings(self):
+        self.with_captured('-Wl,-z,vibe234-unknown')
+        run = self.relink('--front', 0, 64)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        for layout in ('pad-00000', 'pad-00064'):
+            self.assertEqual((self.root / 'layouts' / layout / 'link.log').read_text(),
+                             'ld.lld: warning: unknown -z value: vibe234-unknown\n')
+
+    def test_a_link_the_linker_refuses_stops_with_its_error(self):
+        self.with_captured('-Wl,--vibe234-refused')
+        run = self.relink('--front', 0)
+        log = self.root / 'layouts' / 'pad-00000' / 'link.log'
+        printed = log.read_text()
+        self.assertIn("ld.lld: error: unknown argument '--vibe234-refused'\n", printed)
+        self.assertEqual(run.returncode, 1)
+        self.assertEqual(run.stderr, f'pad-00000: the link exited with status 1; the end of {log}:\n{printed}')
 
     def test_a_pad_finer_than_a_functions_alignment_is_rejected(self):
         run = self.relink('--front', 16)
