@@ -465,17 +465,22 @@ class CommandLineTests(unittest.TestCase):
                 measure.assert_not_called()
 
 
+def checkout(directory):
+    """Commits a file named `tracked` in a new repository in the directory; returns the repository and its revision."""
+    root = directory / "repo"
+    git = ["git", "-C", str(root), "-c", "user.name=Test", "-c", "user.email=test@example.com",
+           "-c", "commit.gpgsign=false"]
+    subprocess.run(["git", "-c", "init.defaultBranch=main", "init", "-q", str(root)], check=True)
+    (root / "tracked").write_text("1\n")
+    subprocess.run([*git, "add", "tracked"], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "initial"], check=True)
+    return root, subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+
+
 class BuildRecordTests(unittest.TestCase):
     def test_identity_describes_the_checkout_the_compiler_and_the_build_settings(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory) / "repo"
-            git = ["git", "-C", str(root), "-c", "user.name=Test", "-c", "user.email=test@example.com",
-                   "-c", "commit.gpgsign=false"]
-            subprocess.run(["git", "-c", "init.defaultBranch=main", "init", "-q", str(root)], check=True)
-            (root / "tracked").write_text("1\n")
-            subprocess.run([*git, "add", "tracked"], check=True)
-            subprocess.run([*git, "commit", "-q", "-m", "initial"], check=True)
-            revision = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+            root, revision = checkout(Path(directory))
             rustc = Path(directory) / "rustc"
             rustc.write_text("#!/bin/sh\nprintf 'rustc 9.9.9 (stand-in)\\nrun in: %s\\nargs: %s\\n' \"$PWD\" \"$*\"\n")
             rustc.chmod(0o755)
@@ -499,6 +504,25 @@ class BuildRecordTests(unittest.TestCase):
             "build_settings": settings,
         })
         self.assertEqual(changed["uncommitted_changes"], " M tracked\n")
+
+    def test_identity_asks_the_compiler_cargo_runs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, _ = checkout(Path(directory))
+            path = Path(directory) / "bin"
+            path.mkdir()
+            compilers = {"RUSTC": Path(directory) / "rustc-env", "CARGO_BUILD_RUSTC": Path(directory) / "rustc-config",
+                         "PATH": path / "rustc"}
+            for name, compiler in compilers.items():
+                compiler.write_text(f"#!/bin/sh\nprintf 'rustc 9.9.9 (from {name})\\n'\n")
+                compiler.chmod(0o755)
+            search = f"{path}{os.pathsep}{os.environ['PATH']}"
+            # Cargo prefers RUSTC, then build.rustc, which CARGO_BUILD_RUSTC sets, then rustc on PATH.
+            for names, chosen in [([], "PATH"), (["CARGO_BUILD_RUSTC"], "CARGO_BUILD_RUSTC"), (["RUSTC"], "RUSTC"),
+                                  (["RUSTC", "CARGO_BUILD_RUSTC"], "RUSTC")]:
+                environment = {"PATH": search, **{name: str(compilers[name]) for name in names}}
+                with self.subTest(names=names), patch.object(compare, "ROOT", root), \
+                     patch.dict(os.environ, environment, clear=True):
+                    self.assertEqual(compare.build_identity()["rustc"], f"rustc 9.9.9 (from {chosen})\n")
 
     def test_a_build_records_every_binary_and_an_interrupted_one_leaves_no_record(self):
         identity = {**IDENTITY, "build_settings": {"RUSTFLAGS": "-g"}}

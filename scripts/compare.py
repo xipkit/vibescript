@@ -81,10 +81,12 @@ def build_identity() -> dict:
     to tracked files, the `rustc -vV` of the compiler Cargo runs, and the build settings in the environment."""
     def output(cmd):
         return run(cmd,cwd=ROOT,capture_output=True).stdout
+    # Cargo runs the compiler RUSTC names, then the one CARGO_BUILD_RUSTC (build.rustc) names, then rustc.
+    rustc = next((os.environ[name] for name in ["RUSTC","CARGO_BUILD_RUSTC"] if name in os.environ), "rustc")
     return {
         "revision": output(["git","rev-parse","HEAD"]).strip(),
         "uncommitted_changes": output(["git","status","--porcelain","--untracked-files=no"]),
-        "rustc": output([os.environ.get("RUSTC","rustc"),"-vV"]),
+        "rustc": output([rustc,"-vV"]),
         "build_settings": {name: value for name, value in sorted(os.environ.items()) if BUILD_SETTINGS.fullmatch(name)},
     }
 
