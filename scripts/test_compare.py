@@ -1,10 +1,13 @@
 """Check case selection, timing reliability against saved samples, and measurement output."""
 
 import contextlib
+import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import statistics
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -100,6 +103,37 @@ def record(name, timing=100):
 
 
 REVISION = "0123456789abcdef0123456789abcdef01234567"
+RUSTUP_RUSTC = """rustc 1.100.0 (0ef1bc386 2026-11-09)
+binary: rustc
+commit-hash: 0ef1bc386059596dada8fb65b50425aab2ea637a
+commit-date: 2026-11-09
+host: x86_64-unknown-linux-gnu
+release: 1.100.0
+LLVM version: 23.1.5
+"""
+# The same release and LLVM from another distribution: only the version line tells them apart.
+ARCH_RUSTC = """rustc 1.100.0 (0ef1bc386 2026-11-09) (Arch Linux rust 1:1.100.0-1)
+binary: rustc
+commit-hash: 0ef1bc386059596dada8fb65b50425aab2ea637a
+commit-date: 2026-11-09
+host: x86_64-unknown-linux-gnu
+release: 1.100.0
+LLVM version: 23.1.5
+"""
+IDENTITY = {"revision": REVISION, "uncommitted_changes": "", "rustc": RUSTUP_RUSTC, "build_settings": {}}
+BUILT = [name for name, _, _ in compare.BUILDS]
+PRESERVED = ["rust-portable", "rust-portable-alloc", "rust-simd", "rust-simd-alloc"]
+
+
+def save_build(directory, names, identity=IDENTITY, label="current"):
+    """Writes a binary for each name and a build record describing them as built with `identity`; returns the record."""
+    directory.mkdir(parents=True, exist_ok=True)
+    for name in names:
+        (directory / name).write_bytes(f"{label} {name}".encode())
+    record = {**identity, "binary_sha256": {
+        name: hashlib.sha256((directory / name).read_bytes()).hexdigest() for name in names}}
+    (directory / "build.json").write_text(json.dumps(record))
+    return record
 
 
 def rss_run(cmd, **kwargs):
@@ -139,20 +173,31 @@ class SelectionTests(unittest.TestCase):
 
 
 class CommandLineTests(unittest.TestCase):
-    def main(self, out, *arguments, validate=None):
+    def main(self, out, *arguments, validate=None, current=IDENTITY, skip_build=True, build=None, prepare=None):
         """Runs compare.py without building, validating or timing; returns the exit status, output and measure mock.
 
-        `validate` replaces validation, which otherwise does nothing."""
+        The run's binaries carry a build record describing them as built with `current`, or none when it is None;
+        `prepare` may then change them. Without `skip_build`, `current` is what a build would record instead, and
+        `build` replaces building, which otherwise fails the test. `validate` replaces validation, which otherwise
+        does nothing."""
         measure = Mock()
         validate = validate or Mock(return_value={})
         stdout, stderr = io.StringIO(), io.StringIO()
         with tempfile.TemporaryDirectory() as bins:
-            for name in ["rust-portable", "rust-simd", "rust-portable-alloc", "rust-simd-alloc"]:
-                (Path(bins) / name).write_bytes(b"")
-            with suite(NAMES), patch.object(sys, "argv", ["compare.py", "--skip-build", "--out", str(out), *arguments]), \
+            bins = Path(bins)
+            if current is None:
+                for name in BUILT:
+                    (bins / name).write_bytes(f"current {name}".encode())
+            else:
+                save_build(bins, BUILT, current)
+            if prepare:
+                prepare(bins)
+            build_option = ["--skip-build"] if skip_build else []
+            with suite(NAMES), patch.object(sys, "argv", ["compare.py", *build_option, "--out", str(out), *arguments]), \
                  patch.object(compare, "VARIANTS", ["rust-portable", "rust-simd"]), \
-                 patch.object(compare, "BINS", Path(bins)), \
-                 patch.object(compare, "build", side_effect=AssertionError("built")), \
+                 patch.object(compare, "BINS", bins), \
+                 patch.object(compare, "build_identity", return_value=current), \
+                 patch.object(compare, "build", build or Mock(side_effect=AssertionError("built"))), \
                  patch.object(compare, "run", return_value=SimpleNamespace(stdout="")), \
                  patch.object(compare, "validate", validate), \
                  patch.object(compare, "measure", measure), \
@@ -186,33 +231,223 @@ class CommandLineTests(unittest.TestCase):
     def test_a_baseline_joins_validation_under_its_flavors_names_even_when_nothing_is_timed(self):
         with tempfile.TemporaryDirectory() as directory:
             baseline = Path(directory) / "baseline"
-            baseline.mkdir()
-            (baseline / "revision").write_text(REVISION + "\n")
-            for name in ["rust-portable", "rust-simd", "rust-portable-alloc", "rust-simd-alloc"]:
-                (baseline / name).write_bytes(f"baseline {name}".encode())
+            baseline_record = save_build(baseline, PRESERVED, label="baseline")
             for arguments in [["--validate-only"], ["--rounds", "4"]]:
                 with self.subTest(arguments=arguments):
+                    out = Path(directory) / arguments[0].strip("-")
                     seen = {}
 
                     def validate(out, revision):
                         seen.update(revision=revision, variants=list(compare.VARIANTS),
-                                    bins={path.name: path.read_bytes() for path in compare.BINS.iterdir()})
+                                    bins={path.name: path.read_bytes() for path in compare.BINS.iterdir()},
+                                    record=json.loads((compare.BINS / "build.json").read_text()))
                         return {}
 
-                    status, _, _, measure = self.main(Path(directory) / arguments[0].strip("-"),
-                                                      "--baseline", str(baseline), *arguments, validate=validate)
+                    status, _, _, measure = self.main(out, "--baseline", str(baseline), *arguments, validate=validate)
                     self.assertEqual(status, 0)
                     self.assertEqual(seen["revision"], REVISION)
                     self.assertEqual(seen["variants"], ["rust-portable", "rust-simd", "rust-before-portable", "rust-before-simd"])
                     for flavor in ["portable", "simd"]:
                         for suffix in ["", "-alloc"]:
                             self.assertEqual(seen["bins"][f"rust-before-{flavor}{suffix}"], f"baseline rust-{flavor}{suffix}".encode())
+                    environment = json.loads((out / "environment.json").read_text())
+                    self.assertEqual(environment["build"], seen["record"])
+                    self.assertEqual(environment["baseline_build"], baseline_record)
                     self.assertEqual(measure.called, arguments != ["--validate-only"])
                     if measure.called:
                         self.assertEqual(measure.call_args.kwargs["baseline_revision"], REVISION)
             validate = Mock(return_value={})
             self.assertEqual(self.main(Path(directory) / "alone", "--validate-only", validate=validate)[0], 0)
             validate.assert_called_once_with((Path(directory) / "alone").resolve(), None)
+            self.assertIsNone(json.loads((Path(directory) / "alone/environment.json").read_text())["baseline_build"])
+
+    def test_a_saved_baseline_preserves_the_validated_build_for_later_comparisons(self):
+        with tempfile.TemporaryDirectory() as directory:
+            saved = Path(directory) / "saved"
+
+            def validate(out, revision):
+                self.assertFalse(saved.exists(), "saved before validation")
+                return {}
+
+            status, stdout, _, _ = self.main(Path(directory) / "save", "--validate-only", "--save-baseline", str(saved),
+                                             validate=validate)
+            self.assertEqual(status, 0)
+            self.assertEqual(stdout, f"Saved the build of {REVISION} as a baseline in {saved.resolve()}\n")
+            self.assertEqual(sorted(path.name for path in saved.iterdir()), sorted(PRESERVED + ["build.json"]))
+            self.assertEqual(json.loads((saved / "build.json").read_text()), {**IDENTITY, "binary_sha256": {
+                name: hashlib.sha256(f"current {name}".encode()).hexdigest() for name in PRESERVED}})
+
+            seen = {}
+
+            def validate(out, revision):
+                seen.update({path.name: path.read_bytes() for path in compare.BINS.glob("rust-before-*")})
+                return {}
+
+            status, _, _, _ = self.main(Path(directory) / "compare", "--validate-only", "--baseline", str(saved),
+                                        validate=validate)
+            self.assertEqual(status, 0)
+            self.assertEqual(seen, {f"rust-before-{name.removeprefix('rust-')}": f"current {name}".encode()
+                                    for name in PRESERVED})
+
+    def test_a_baseline_is_saved_only_from_a_committed_build_into_a_new_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            saved = Path(directory) / "saved"
+            uncommitted = {**IDENTITY, "uncommitted_changes": " M src/lib.rs\n"}
+            for skip_build in [True, False]:
+                with self.subTest(skip_build=skip_build):
+                    out = Path(directory) / f"uncommitted-{skip_build}"
+                    validate = Mock()
+                    status, _, stderr, _ = self.main(out, "--validate-only", "--save-baseline", str(saved),
+                                                     current=uncommitted, skip_build=skip_build, validate=validate)
+                    self.assertEqual(status, 2)
+                    self.assertIn(": error: --save-baseline: the build has uncommitted changes to tracked files, so its "
+                                  "revision would not describe the baseline; commit them first:\n M src/lib.rs\n", stderr)
+                    self.assertFalse(out.exists())
+                    self.assertFalse(saved.exists())
+                    validate.assert_not_called()
+            saved.mkdir()
+            (saved / "kept").write_text("")
+            out = Path(directory) / "existing"
+            validate = Mock()
+            status, _, stderr, _ = self.main(out, "--validate-only", "--save-baseline", str(saved), validate=validate)
+            self.assertEqual(status, 2)
+            self.assertIn(f": error: --save-baseline: {saved} already exists", stderr)
+            self.assertFalse(out.exists())
+            self.assertEqual([path.name for path in saved.iterdir()], ["kept"])
+            validate.assert_not_called()
+
+    def test_a_build_that_fails_validation_or_changes_after_it_leaves_no_usable_baseline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            saved = Path(directory) / "failed"
+            with self.assertRaisesRegex(AssertionError, "differs from the goldens"):
+                self.main(Path(directory) / "failed-out", "--validate-only", "--save-baseline", str(saved),
+                          validate=Mock(side_effect=AssertionError("golden-simd differs from the goldens")))
+            self.assertFalse(saved.exists())
+
+            saved = Path(directory) / "replaced"
+
+            def replace_after_validation(out, revision):
+                (compare.BINS / "rust-simd-alloc").write_bytes(b"rebuilt")
+                return {}
+
+            with self.assertRaisesRegex(ValueError, "rust-simd-alloc is not the rust-simd-alloc that .*build.json "
+                                        "records; it was replaced after that build"):
+                self.main(Path(directory) / "replaced-out", "--validate-only", "--save-baseline", str(saved),
+                          validate=replace_after_validation)
+            self.assertFalse((saved / "build.json").exists())
+            status, _, stderr, _ = self.main(Path(directory) / "later", "--validate-only", "--baseline", str(saved))
+            self.assertEqual(status, 2)
+            self.assertIn(f": error: --baseline: {saved.resolve()} has no build.json recording what built its binaries", stderr)
+
+    def test_a_baseline_without_a_matching_build_record_stops_before_anything_runs(self):
+        def rewrite(change):
+            def apply(baseline):
+                record = json.loads((baseline / "build.json").read_text())
+                change(record)
+                (baseline / "build.json").write_text(json.dumps(record))
+            return apply
+
+        def without(name):
+            return lambda baseline: (baseline / name).unlink()
+
+        def revision_file_only(baseline):
+            (baseline / "build.json").unlink()
+            (baseline / "revision").write_text(REVISION + "\n")
+
+        def replace(name):
+            return lambda baseline: (baseline / name).write_bytes(b"rebuilt")
+
+        cases = [
+            ("revision file only", revision_file_only, {}, "{baseline} has no build.json recording what built its binaries"),
+            ("not JSON", lambda baseline: (baseline / "build.json").write_text("revision"), {}, "{baseline}/build.json is not JSON: "),
+            ("missing field", rewrite(lambda record: record.pop("rustc")), {},
+             "{baseline}/build.json is not a build record with the fields revision, uncommitted_changes, rustc, "
+             "build_settings, binary_sha256"),
+            ("short revision", rewrite(lambda record: record.update(revision=REVISION[:8])), {},
+             "{baseline}/build.json does not give a full commit hash"),
+            ("binary missing", without("rust-portable"), {}, "{baseline}/rust-portable is missing"),
+            ("binary unrecorded", rewrite(lambda record: record["binary_sha256"].pop("rust-simd")), {},
+             "{baseline}/build.json records no rust-simd"),
+            ("binary replaced", replace("rust-simd-alloc"), {},
+             "{baseline}/rust-simd-alloc is not the rust-simd-alloc that {baseline}/build.json records; "
+             "it was replaced after that build"),
+            ("uncommitted changes", rewrite(lambda record: record.update(uncommitted_changes=" M src/lib.rs\n")), {},
+             "the baseline was built with uncommitted changes, so its revision does not describe it"),
+            ("another distribution", rewrite(lambda record: record.update(rustc=ARCH_RUSTC)), {},
+             "the baseline was built by a different compiler; rustc -vV gave\n"
+             "  baseline: rustc 1.100.0 (0ef1bc386 2026-11-09) (Arch Linux rust 1:1.100.0-1)\n"
+             "  current:  rustc 1.100.0 (0ef1bc386 2026-11-09)\n"),
+            ("flags only in the baseline", rewrite(lambda record: record.update(build_settings={"RUSTFLAGS": "-C target-cpu=native"})), {},
+             "RUSTFLAGS was '-C target-cpu=native' for the baseline and is unset for the current build\n"),
+            ("profile only in the current build", lambda baseline: None, {"CARGO_PROFILE_RELEASE_LTO": "false"},
+             "CARGO_PROFILE_RELEASE_LTO was unset for the baseline and is 'false' for the current build\n"),
+            ("every difference", rewrite(lambda record: record.update(
+                rustc=ARCH_RUSTC, build_settings={"RUSTFLAGS": "-C target-cpu=native", "CARGO_BUILD_RUSTFLAGS": "-g"})),
+             {"RUSTFLAGS": "-C target-cpu=x86-64-v3", "CARGO_BUILD_RUSTFLAGS": "-g"},
+             "the baseline was built by a different compiler; rustc -vV gave\n"
+             "  baseline: rustc 1.100.0 (0ef1bc386 2026-11-09) (Arch Linux rust 1:1.100.0-1)\n"
+             "  current:  rustc 1.100.0 (0ef1bc386 2026-11-09)\n"
+             "RUSTFLAGS was '-C target-cpu=native' for the baseline and is '-C target-cpu=x86-64-v3' for the current build\n"),
+        ]
+        for label, change, settings, message in cases:
+            for skip_build in [True, False]:
+                with self.subTest(label=label, skip_build=skip_build), tempfile.TemporaryDirectory() as directory:
+                    baseline = Path(directory) / "baseline"
+                    save_build(baseline, PRESERVED, label="baseline")
+                    change(baseline)
+                    out = Path(directory) / "out"
+                    validate = Mock()
+                    # Without --skip-build, the mismatch must stop the run before the build that would fail the test.
+                    status, _, stderr, measure = self.main(
+                        out, "--baseline", str(baseline), current={**IDENTITY, "build_settings": settings},
+                        skip_build=skip_build, validate=validate)
+                    self.assertEqual(status, 2)
+                    self.assertIn(f": error: --baseline: {message.format(baseline=baseline.resolve())}", stderr)
+                    self.assertFalse(out.exists())
+                    validate.assert_not_called()
+                    measure.assert_not_called()
+
+    def test_a_build_paired_with_a_baseline_records_what_was_checked(self):
+        with tempfile.TemporaryDirectory() as directory:
+            baseline = Path(directory) / "baseline"
+            settings = {"RUSTFLAGS": "-C target-cpu=native"}
+            baseline_record = save_build(baseline, PRESERVED, {**IDENTITY, "build_settings": settings}, label="baseline")
+            built = {}
+
+            def build(out, identity):
+                built.update(identity=identity, record=save_build(compare.BINS, BUILT, identity, label="rebuilt"))
+                return built["record"]
+
+            out = Path(directory) / "out"
+            status, _, stderr, _ = self.main(out, "--validate-only", "--baseline", str(baseline),
+                                             current={**IDENTITY, "build_settings": settings}, skip_build=False, build=build)
+            self.assertEqual(status, 0, stderr)
+            self.assertEqual(built["identity"], {**IDENTITY, "build_settings": settings})
+            environment = json.loads((out / "environment.json").read_text())
+            self.assertEqual(environment["build"], built["record"])
+            self.assertEqual(environment["baseline_build"], baseline_record)
+
+    def test_skip_build_reuses_only_binaries_their_build_record_describes(self):
+        for label, current, prepare, message in [
+            ("no record", None, None, "{bins} has no build.json recording what built its binaries"),
+            ("golden binary replaced", IDENTITY, lambda bins: (bins / "golden-simd").write_bytes(b"other"),
+             "{bins}/golden-simd is not the golden-simd that {bins}/build.json records; it was replaced after that build"),
+        ]:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
+                out = Path(directory) / "out"
+                seen = {}
+
+                def remember(bins):
+                    seen["bins"] = bins
+                    if prepare:
+                        prepare(bins)
+
+                validate = Mock()
+                status, _, stderr, _ = self.main(out, "--validate-only", current=current, prepare=remember, validate=validate)
+                self.assertEqual(status, 2)
+                self.assertIn(f": error: --skip-build: {message.format(bins=seen['bins'])}; build without --skip-build", stderr)
+                self.assertFalse(out.exists())
+                validate.assert_not_called()
 
     def test_bad_cases_stop_before_anything_runs(self):
         for arguments, message in [
@@ -228,6 +463,104 @@ class CommandLineTests(unittest.TestCase):
                 self.assertIn(f": error: {message}", stderr)
                 self.assertFalse(out.exists())
                 measure.assert_not_called()
+
+
+def checkout(directory):
+    """Commits a file named `tracked` in a new repository in the directory; returns the repository and its revision."""
+    root = directory / "repo"
+    git = ["git", "-C", str(root), "-c", "user.name=Test", "-c", "user.email=test@example.com",
+           "-c", "commit.gpgsign=false"]
+    subprocess.run(["git", "-c", "init.defaultBranch=main", "init", "-q", str(root)], check=True)
+    (root / "tracked").write_text("1\n")
+    subprocess.run([*git, "add", "tracked"], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "initial"], check=True)
+    return root, subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+
+
+class BuildRecordTests(unittest.TestCase):
+    def test_identity_describes_the_checkout_the_compiler_and_the_build_settings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, revision = checkout(Path(directory))
+            rustc = Path(directory) / "rustc"
+            rustc.write_text("#!/bin/sh\nprintf 'rustc 9.9.9 (stand-in)\\nrun in: %s\\nargs: %s\\n' \"$PWD\" \"$*\"\n")
+            rustc.chmod(0o755)
+            settings = {
+                "RUSTFLAGS": "-C target-cpu=native", "CARGO_ENCODED_RUSTFLAGS": "-Ctarget-cpu=native\x1f-g",
+                "CARGO_BUILD_RUSTFLAGS": "-g", "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS": "-C opt-level=2",
+                "CARGO_PROFILE_RELEASE_LTO": "false", "CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "16",
+            }
+            unrelated = {"CARGO_HOME": "/cargo", "CARGO_TARGET_DIR": "/target", "RUSTC_WRAPPER": "sccache",
+                         "RUST_LOG": "debug", "RUSTDOCFLAGS": "-D warnings", "MY_RUSTFLAGS": "-g"}
+            environment = {"PATH": os.environ["PATH"], "RUSTC": str(rustc), **settings, **unrelated}
+            with patch.object(compare, "ROOT", root), patch.dict(os.environ, environment, clear=True):
+                # Untracked files are not part of the build's source.
+                (root / "untracked").write_text("")
+                identity = compare.build_identity()
+                (root / "tracked").write_text("2\n")
+                changed = compare.build_identity()
+        self.assertEqual(identity, {
+            "revision": revision, "uncommitted_changes": "",
+            "rustc": f"rustc 9.9.9 (stand-in)\nrun in: {root.resolve()}\nargs: -vV\n",
+            "build_settings": settings,
+        })
+        self.assertEqual(changed["uncommitted_changes"], " M tracked\n")
+
+    def test_identity_asks_the_compiler_cargo_runs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, _ = checkout(Path(directory))
+            path = Path(directory) / "bin"
+            path.mkdir()
+            compilers = {"RUSTC": Path(directory) / "rustc-env", "CARGO_BUILD_RUSTC": Path(directory) / "rustc-config",
+                         "PATH": path / "rustc"}
+            for name, compiler in compilers.items():
+                compiler.write_text(f"#!/bin/sh\nprintf 'rustc 9.9.9 (from {name})\\n'\n")
+                compiler.chmod(0o755)
+            search = f"{path}{os.pathsep}{os.environ['PATH']}"
+            # Cargo prefers RUSTC, then build.rustc, which CARGO_BUILD_RUSTC sets, then rustc on PATH.
+            for names, chosen in [([], "PATH"), (["CARGO_BUILD_RUSTC"], "CARGO_BUILD_RUSTC"), (["RUSTC"], "RUSTC"),
+                                  (["RUSTC", "CARGO_BUILD_RUSTC"], "RUSTC")]:
+                environment = {"PATH": search, **{name: str(compilers[name]) for name in names}}
+                with self.subTest(names=names), patch.object(compare, "ROOT", root), \
+                     patch.dict(os.environ, environment, clear=True):
+                    self.assertEqual(compare.build_identity()["rustc"], f"rustc 9.9.9 (from {chosen})\n")
+
+    def test_a_build_records_every_binary_and_an_interrupted_one_leaves_no_record(self):
+        identity = {**IDENTITY, "build_settings": {"RUSTFLAGS": "-g"}}
+        for failing in [None, 3]:
+            with self.subTest(failing=failing), tempfile.TemporaryDirectory() as directory:
+                root, bins, out = Path(directory) / "repo", Path(directory) / "bins", Path(directory) / "out"
+                out.mkdir()
+                save_build(bins, BUILT, label="earlier")
+                builds = []
+
+                def cargo(cmd, **kwargs):
+                    if len(builds) == failing:
+                        raise subprocess.CalledProcessError(101, cmd)
+                    example = cmd[cmd.index("--example") + 1]
+                    features = cmd[cmd.index("--features") + 1] if "--features" in cmd else ""
+                    builds.append((example, features))
+                    binary = root / "target/release/examples" / example
+                    binary.parent.mkdir(parents=True, exist_ok=True)
+                    binary.write_bytes(f"{example} {features}".encode())
+
+                stdout = io.StringIO()
+                with patch.object(compare, "ROOT", root), patch.object(compare, "BINS", bins), \
+                     patch.object(compare, "run", side_effect=cargo), contextlib.redirect_stdout(stdout):
+                    if failing:
+                        with self.assertRaises(subprocess.CalledProcessError):
+                            compare.build(out, identity)
+                    else:
+                        record = compare.build(out, identity)
+                if failing:
+                    self.assertFalse((bins / "build.json").exists())
+                    continue
+                self.assertEqual(builds, [("compare", ""), ("compare", "simd"), ("compare", "allocation-stats"),
+                                          ("compare", "simd,allocation-stats"), ("golden", ""), ("golden", "simd")])
+                self.assertEqual(record, {**identity, "binary_sha256": {
+                    name: hashlib.sha256((bins / name).read_bytes()).hexdigest() for name in BUILT}})
+                self.assertEqual((bins / "rust-simd-alloc").read_bytes(), b"compare simd,allocation-stats")
+                self.assertEqual(json.loads((bins / "build.json").read_text()), record)
+                self.assertEqual(compare.load_build(bins, BUILT), record)
 
 
 class ValidationTests(unittest.TestCase):
