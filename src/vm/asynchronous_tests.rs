@@ -348,7 +348,18 @@ async fn a_host_that_stops_waiting_on_its_block_is_interrupted() {
                 })
             }),
         );
-        let script = engine.compile("def run -> any; visit { 7 }; end").unwrap();
+        // The block can end only once cancelled, so it is still pending at
+        // the host's first poll however fast its worker runs.
+        engine.register_method(
+            "wait",
+            HostMethod::new_async(
+                "wait",
+                |_, _, _| Box::pin(pending::<crate::Result<Value>>()),
+            ),
+        );
+        let script = engine
+            .compile("def run -> any; visit { wait() }; end")
+            .unwrap();
         let runner = Runner::new(1).unwrap();
         let cancellation = crate::CancellationToken::new();
         let options = CallOptions {
