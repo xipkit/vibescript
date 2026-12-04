@@ -76,8 +76,19 @@ print(json.dumps({
     "tracked_peak_bytes": 20,
     "tracked_retained_bytes_sum": 30,
     "source_bytes": 40,
+    "programs_digest": "0123456789abcdef",
 }))
 """.lstrip()
+
+
+def workload_body(programs_digest: str | None) -> str:
+    """A fake footprint binary whose workload reports the given programs digest."""
+    workload = {"calls": 1000, "steps": 10, "tracked_peak_bytes": 20, "tracked_retained_bytes_sum": 30, "source_bytes": 40}
+    if programs_digest is not None:
+        workload["programs_digest"] = programs_digest
+    stage = {"stage": "compiled_1", "allocations": 100, "allocated_bytes": 1000, "live_bytes": 500,
+             "peak_live_bytes": 800, "rss_bytes": 4096, "elapsed_ns": 400_000}
+    return f"import json\nprint(json.dumps({stage!r}))\nprint(json.dumps({workload!r}))\n"
 
 
 class FootprintDriverTests(unittest.TestCase):
@@ -221,6 +232,37 @@ class FootprintDriverTests(unittest.TestCase):
             self.assertEqual(resum.returncode, 0, resum.stdout + resum.stderr)
             self.assertEqual(json.loads((root / "paired/summary.json").read_text()), cand_summary)
             self.assertEqual(json.loads((root / "paired/baseline/summary.json").read_text()), base_summary)
+
+    def test_paired_run_rejects_a_baseline_with_different_programs(self):
+        # An edited fixture of the same length keeps the call count and source
+        # bytes, so only the programs digest tells the revisions apart. A
+        # baseline from before the digest was recorded can't show it matches.
+        for baseline_digest in ["fedcba9876543210", None]:
+            with self.subTest(baseline_digest=baseline_digest), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                env = setup_fake_repo(root, workload_body(baseline_digest))
+                base_run = subprocess.run(
+                    [sys.executable, "scripts/footprint.py", "--out", "base", "--rounds", "2"],
+                    cwd=root,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(base_run.returncode, 0, base_run.stdout + base_run.stderr)
+                write_script(root / "target/release/examples/footprint", workload_body("0123456789abcdef"))
+
+                paired_run = subprocess.run(
+                    [sys.executable, "scripts/footprint.py", "--out", "paired", "--baseline", "base", "--rounds", "2"],
+                    cwd=root,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(paired_run.returncode, 0, paired_run.stdout + paired_run.stderr)
+                self.assertIn(
+                    f"baseline workload programs_digest {baseline_digest!r} differs from '0123456789abcdef'",
+                    paired_run.stderr,
+                )
 
 
 if __name__ == "__main__":

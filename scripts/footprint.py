@@ -153,8 +153,9 @@ def main():
     if baseline:
         baseline_summary = json.loads((baseline / "summary.json").read_text())
         previous = summarize(baseline_samples, baseline_summary["stripped_vibes_bytes"], paired=True)
-        for key in ["calls", "source_bytes"]:
-            assert previous["workload"][key] == summary["workload"][key], "baseline workload differs"
+        for key in ["calls", "source_bytes", "programs_digest"]:
+            baseline_value = previous["workload"].get(key)
+            assert baseline_value == summary["workload"][key], f"baseline workload {key} {baseline_value!r} differs from {summary['workload'][key]!r}"
         baseline_environment["measurement_command"] = sys.argv
         if "cpu_affinity" in environment:
             baseline_environment["measurement_cpu_affinity"] = environment["cpu_affinity"]
