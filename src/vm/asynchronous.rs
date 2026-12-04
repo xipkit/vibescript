@@ -40,6 +40,10 @@ use tokio::{runtime::Handle, sync::Semaphore};
 /// ```
 pub struct AsyncHostCall<'a> {
     backend: &'a mut dyn Backend,
+    /// Whether the host's latest poll left it waiting on its block. A block
+    /// call sets it when its poll leaves the block pending and clears it when
+    /// it ends; the invocation clears it before each poll of the host.
+    waiting: &'a AtomicBool,
 }
 
 trait Backend: Send {
@@ -101,13 +105,23 @@ impl AsyncHostCall<'_> {
     /// Arguments are isolated and accounted before script execution. `break`
     /// and nonlocal `return` remain pending even if the host ignores the returned
     /// control-flow error. Cancellation, exhausted limits and internal errors
-    /// cannot be swallowed. A nested panic is rethrown after retiring the block
-    /// and restoring the context. Catching it leaves the invocation terminal;
-    /// an earlier quota or cancellation failure keeps priority.
+    /// cannot be swallowed. While the host waits on the block, an interruption
+    /// reaches it through the block's result rather than by dropping the host's
+    /// future. A nested panic is rethrown after retiring the block and
+    /// restoring the context. Catching it leaves the invocation terminal; an
+    /// earlier quota or cancellation failure keeps priority.
     pub async fn call_block(&mut self, args: Vec<Value>) -> Result<Value> {
         let cancellation = self.backend.start_block(args)?;
         let mut guard = RetireOnDrop(Some(cancellation));
-        let result = std::future::poll_fn(|cx| self.backend.poll_block(cx)).await;
+        let waiting = Waiting(self.waiting);
+        let result = std::future::poll_fn(|cx| {
+            let poll = self.backend.poll_block(cx);
+            if poll.is_pending() {
+                waiting.0.store(true, Ordering::Relaxed);
+            }
+            poll
+        })
+        .await;
         guard.0 = None;
         result
     }
@@ -250,6 +264,15 @@ impl Drop for RetireOnDrop {
         if let Some(token) = &self.0 {
             token.cancel();
         }
+    }
+}
+
+/// Clears a host's waiting flag when its block call ends, including when the
+/// host drops the call or the block's panic unwinds through it.
+struct Waiting<'a>(&'a AtomicBool);
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
     }
 }
 
@@ -665,8 +688,16 @@ async fn invoke<'a, E: Holder + 'a, L: Lane<E>>(
         }
         Err(error) => return Ok(HostResult::Returned(Err(error))),
     };
+    // A host waiting on its block is left to receive the interruption from
+    // that block, which runs under the same limits: dropping the host instead
+    // would lose the block's result, and a panic the host would have caught
+    // would escape the invocation.
+    let waiting = AtomicBool::new(false);
     let result = {
-        let mut handle = AsyncHostCall { backend: call };
+        let mut handle = AsyncHostCall {
+            backend: call,
+            waiting: &waiting,
+        };
         // Catch construction and polling before unwinding can poison the driver.
         // The block caller receives the panic only after its execution is restored.
         let future = async {
@@ -682,8 +713,9 @@ async fn invoke<'a, E: Holder + 'a, L: Lane<E>>(
         tokio::pin!(future);
         tokio::select! {
             biased;
-            _ = watch.wait() => HostResult::Returned(Err(retiring())),
+            _ = watch.wait(&waiting) => HostResult::Returned(Err(retiring())),
             result = std::future::poll_fn(|cx| {
+                waiting.store(false, Ordering::Relaxed);
                 match catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx))) {
                     Ok(Poll::Ready(result)) => Poll::Ready(HostResult::Returned(result)),
                     Ok(Poll::Pending) => Poll::Pending,
@@ -824,6 +856,9 @@ impl Driver<Worker> {
     }
 }
 
+/// How often a [`Watch`] looks for an interruption.
+pub(super) const WATCH_INTERVAL: Duration = Duration::from_millis(5);
+
 struct Watch {
     cancellation: CancellationToken,
     deadline: Option<Instant>,
@@ -839,17 +874,20 @@ impl Watch {
         }
     }
 
-    async fn wait(&self) {
+    /// Returns once the invocation is interrupted while its host is not
+    /// `waiting` on its block.
+    async fn wait(&self, waiting: &AtomicBool) {
         loop {
-            if self.cancellation.is_cancelled()
-                || self
-                    .deadline
-                    .is_some_and(|deadline| Instant::now() >= deadline)
-                || self.memory.interrupted.load(Ordering::Acquire)
+            if !waiting.load(Ordering::Relaxed)
+                && (self.cancellation.is_cancelled()
+                    || self
+                        .deadline
+                        .is_some_and(|deadline| Instant::now() >= deadline)
+                    || self.memory.interrupted.load(Ordering::Acquire))
             {
                 return;
             }
-            crate::asynchronous::pause(Duration::from_millis(5)).await;
+            crate::asynchronous::pause(WATCH_INTERVAL).await;
         }
     }
 }
@@ -1513,7 +1551,11 @@ mod tests {
             cancellation,
         };
         {
-            let mut handle = AsyncHostCall { backend: &mut call };
+            let waiting = AtomicBool::new(false);
+            let mut handle = AsyncHostCall {
+                backend: &mut call,
+                waiting: &waiting,
+            };
             let future = handle.call_block(vec![]);
             tokio::pin!(future);
             std::future::poll_fn(|cx| {
@@ -1923,8 +1965,10 @@ mod tests {
                             failure: None,
                             cancellation,
                         };
+                        let waiting = AtomicBool::new(false);
                         let mut call = AsyncHostCall {
                             backend: &mut invocation,
+                            waiting: &waiting,
                         };
                         match access {
                             "receiver" => call.receiver().map(|_| ()),
@@ -1948,8 +1992,10 @@ mod tests {
                             failure: None,
                             cancellation,
                         };
+                        let waiting = AtomicBool::new(false);
                         let mut call = AsyncHostCall {
                             backend: &mut invocation,
+                            waiting: &waiting,
                         };
                         let result = match access {
                             "receiver" => call.receiver().map(|_| ()),

@@ -211,3 +211,173 @@ fn a_wake_during_a_blocking_poll_still_resumes_the_synchronous_bridge() {
     runtime.shutdown_timeout(Duration::from_secs(1));
     assert_eq!(finished.expect("the call finished").unwrap(), Some(7));
 }
+
+/// An interruption that a block raises reaches the host waiting on that
+/// block through the block's own result. The invocation's watch must not drop
+/// the host first: a panic the host would have caught then escapes the call
+/// as a host error instead.
+#[tokio::test]
+#[cfg_attr(not(panic = "unwind"), ignore = "catching a panic requires unwinding")]
+async fn a_host_waiting_on_its_block_receives_the_blocks_interruption() {
+    use std::{
+        future::poll_fn,
+        panic::{AssertUnwindSafe, catch_unwind},
+        sync::atomic::{AtomicUsize, Ordering},
+        task::Poll,
+    };
+
+    for nested in [false, true] {
+        for kind in [ErrorKind::Internal, ErrorKind::Memory, ErrorKind::Cancelled] {
+            let label = format!("nested={nested}/kind={kind:?}");
+            let entered = Arc::new(Notify::new());
+            // One message, so the send never waits for its receive.
+            let (release, released) = std::sync::mpsc::sync_channel::<()>(1);
+            let released = Actor::new(released);
+            let caught = Arc::new(AtomicUsize::new(0));
+            let mut engine = crate::Engine::new();
+            let ready = entered.clone();
+            engine.register("leaf", move |ctx, _| {
+                match kind {
+                    // As a panic's own abandonment of the block latches.
+                    ErrorKind::Internal => {
+                        let _latched =
+                            ctx.latch_internal::<()>(Err(super::host_blocks::abandoned().into()));
+                    }
+                    ErrorKind::Memory => {
+                        let _ignored = ctx.bytes(&[0; 65_536]);
+                    }
+                    _ => ctx.cancellation().cancel(),
+                }
+                ready.notify_one();
+                released
+                    .with(|released| released.recv_timeout(Duration::from_secs(3)))
+                    .unwrap();
+                panic!("nested host panic");
+            });
+            let observed = caught.clone();
+            engine.register_method(
+                "inspect",
+                HostMethod::new_async("inspect", move |call, _, _| {
+                    let observed = observed.clone();
+                    Box::pin(async move {
+                        let caught = {
+                            let future = call.call_block(vec![]);
+                            tokio::pin!(future);
+                            poll_fn(|cx| {
+                                match catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx))) {
+                                    Ok(Poll::Pending) => Poll::Pending,
+                                    result => Poll::Ready(result),
+                                }
+                            })
+                            .await
+                        };
+                        let panic = caught.expect_err("the block must propagate its panic");
+                        assert_eq!(panic.downcast_ref::<&str>(), Some(&"nested host panic"));
+                        observed.fetch_add(1, Ordering::SeqCst);
+                        Ok(Value::int(7))
+                    })
+                }),
+            );
+            engine.register_method(
+                "relay",
+                HostMethod::new_async("relay", |call, _, _| {
+                    Box::pin(async move { call.call_block(vec![]).await })
+                }),
+            );
+            let leaf = if nested { "relay { leaf() }" } else { "leaf()" };
+            let script = engine
+                .compile(&format!("def run -> any; inspect {{ {leaf} }}; end"))
+                .unwrap();
+            let runner = Runner::new(1).unwrap();
+            let options = CallOptions {
+                limits: crate::Limits {
+                    memory_bytes: Some(32_768),
+                    ..crate::Limits::default()
+                },
+                ..CallOptions::default()
+            };
+            let (outcome, ()) = tokio::join!(
+                within(
+                    Duration::from_secs(3),
+                    &label,
+                    runner.call(script, "run".into(), vec![], options),
+                ),
+                async {
+                    within(Duration::from_secs(3), &label, entered.notified()).await;
+                    // The block holds its worker past the watch's next look,
+                    // which comes before this pause ends.
+                    pause(4 * super::asynchronous::WATCH_INTERVAL).await;
+                    release.send(()).unwrap();
+                },
+            );
+            let error = outcome.unwrap_err();
+            assert_eq!(error.kind, kind, "{label}: {}", error.message);
+            assert_eq!(caught.load(Ordering::SeqCst), 1, "{label}");
+            assert_eq!(runner.available_slots(), 1, "{label}");
+        }
+    }
+}
+
+/// A host that stops waiting on its block is interrupted again, whether it
+/// dropped the block call it polled or still holds it unpolled.
+#[tokio::test]
+async fn a_host_that_stops_waiting_on_its_block_is_interrupted() {
+    use std::{future::poll_fn, task::Poll};
+
+    for hold in [false, true] {
+        let label = format!("hold={hold}");
+        let entered = Arc::new(Notify::new());
+        let ready = entered.clone();
+        let mut engine = crate::Engine::new();
+        engine.register_method(
+            "visit",
+            HostMethod::new_async("visit", move |call, _, _| {
+                let ready = ready.clone();
+                Box::pin(async move {
+                    let mut block = Box::pin(call.call_block(vec![]));
+                    poll_fn(|cx| {
+                        assert!(block.as_mut().poll(cx).is_pending());
+                        Poll::Ready(())
+                    })
+                    .await;
+                    if !hold {
+                        drop(block);
+                    }
+                    ready.notify_one();
+                    pending::<crate::Result<Value>>().await
+                })
+            }),
+        );
+        // The block can end only once cancelled, so it is still pending at
+        // the host's first poll however fast its worker runs.
+        engine.register_method(
+            "wait",
+            HostMethod::new_async(
+                "wait",
+                |_, _, _| Box::pin(pending::<crate::Result<Value>>()),
+            ),
+        );
+        let script = engine
+            .compile("def run -> any; visit { wait() }; end")
+            .unwrap();
+        let runner = Runner::new(1).unwrap();
+        let cancellation = crate::CancellationToken::new();
+        let options = CallOptions {
+            cancellation: cancellation.clone(),
+            ..CallOptions::default()
+        };
+        let (outcome, ()) = tokio::join!(
+            within(
+                Duration::from_secs(3),
+                &label,
+                runner.call(script, "run".into(), vec![], options),
+            ),
+            async {
+                within(Duration::from_secs(3), &label, entered.notified()).await;
+                cancellation.cancel();
+            },
+        );
+        assert_eq!(outcome.unwrap_err().kind, ErrorKind::Cancelled, "{label}");
+        assert_eq!(runner.available_slots(), 1, "{label}");
+    }
+}

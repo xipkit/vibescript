@@ -150,19 +150,11 @@ struct Observed {
 
 impl Observed {
     fn check(&self, result: Result<()>, reaction: Reaction) {
-        self.check_terminal(result, reaction);
-        self.check_callback(reaction);
-    }
-
-    fn check_terminal(&self, result: Result<()>, reaction: Reaction) {
         let error = result.expect_err("the corrupted block target must fail the call");
         assert!(is_internal(&error), "{reaction:?}: {error}");
-        assert_eq!(self.handlers.load(Ordering::Relaxed), 0, "{reaction:?}");
-    }
-
-    fn check_callback(&self, reaction: Reaction) {
         assert!(self.block.load(Ordering::Relaxed), "{reaction:?}");
         assert!(self.later.load(Ordering::Relaxed), "{reaction:?}");
+        assert_eq!(self.handlers.load(Ordering::Relaxed), 0, "{reaction:?}");
     }
 }
 
@@ -636,13 +628,10 @@ mod asynchronous {
             let observed = Arc::new(Observed::default());
             let mut engine = marking(&observed);
             let seen = observed.clone();
-            let finished = Arc::new(AtomicBool::new(false));
-            let returned = finished.clone();
             engine.register_method(
                 "visit",
                 HostMethod::new_async("visit", move |call, _, _| {
                     let seen = seen.clone();
-                    let returned = returned.clone();
                     Box::pin(async move {
                         let block = call.call_block(vec![]).await;
                         seen.block
@@ -650,7 +639,6 @@ mod asynchronous {
                         let later = call.context().and_then(|ctx| ctx.checkpoint());
                         seen.later
                             .store(later.is_err_and(|e| is_internal(&e)), Ordering::Relaxed);
-                        returned.store(true, Ordering::Relaxed);
                         reaction.result()
                     })
                 }),
@@ -664,13 +652,9 @@ mod asynchronous {
             let result = runner
                 .call(script, "run".into(), vec![], CallOptions::default())
                 .await;
-            // The watchdog can retire the callback at its await as soon as
-            // the block latches Internal. Both outcomes must be terminal;
-            // only a callback that finished can have consumed the error.
-            observed.check_terminal(result.map(drop), reaction);
-            if finished.load(Ordering::Relaxed) {
-                observed.check_callback(reaction);
-            }
+            // The block's latched error reaches the callback waiting on it;
+            // the callback is not retired before it can see the error.
+            observed.check(result.map(drop), reaction);
         }
     }
 
