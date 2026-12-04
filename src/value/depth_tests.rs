@@ -1,5 +1,5 @@
 use super::*;
-use crate::{CallOptions, ErrorClass, hash::Tag};
+use crate::{CallOptions, ErrorClass, budget::CHUNK, hash::Tag};
 use std::time::Instant;
 
 /// Native stack for the deep cases: far below what depth-proportional glue would need.
@@ -332,18 +332,28 @@ fn same_budget_containers_are_shared_unless_rooted() {
     );
     assert_eq!(ctx.stats().steps, stats.steps + 1);
 
-    let wrapper = Value::array(vec![owned.clone(), Value::int(7)]);
+    let Kind::Array(heap) = &owned.0 else {
+        panic!("expected an array");
+    };
+    let wrapper = Value::array(vec![Value::int(-7), owned.clone(), Value::int(7)]);
+    let owners = Arc::strong_count(heap);
     let imported = ctx.import(&wrapper).unwrap();
-    let inner = &imported.as_array().unwrap()[0];
+    let [before, inner, after] = imported.as_array().unwrap() else {
+        panic!("expected three elements");
+    };
+    assert_eq!(before.as_int(), Some(-7));
     assert_eq!(array_ptr(inner), array_ptr(&owned));
-    assert_eq!(imported.as_array().unwrap()[1].as_int(), Some(7));
+    assert_eq!(Arc::strong_count(heap), owners + 1);
+    assert_eq!(after.as_int(), Some(7));
+    drop(imported);
+    assert_eq!(Arc::strong_count(heap), owners);
 
     let retained = ctx.stats().retained_memory_bytes;
     let copied = ctx.import_rooted(&owned).unwrap();
     assert_ne!(array_ptr(&copied), array_ptr(&owned));
     assert_eq!(copied.to_string(), owned.to_string());
     assert!(ctx.stats().retained_memory_bytes > retained);
-    drop((alias, imported, copied, owned, wrapper));
+    drop((alias, copied, owned, wrapper));
     assert_eq!(ctx.stats().retained_memory_bytes, 0);
 }
 
@@ -409,14 +419,18 @@ fn imports_observe_cancellation_deadlines_and_latched_exhaustion() {
 
 #[test]
 fn scalar_runs_import_at_one_step_per_element_under_every_quota() {
-    let mut items = Vec::new();
-    for i in 0..5000 {
+    let first_owned = CHUNK + 1;
+    let mut items = vec![Value::int(-1); first_owned];
+    for i in 0..900 {
         items.push(match i % 97 {
-            0 => Value::bytes(format!("s{i}")),
+            0 => Value::bytes(format!("heap-backed bytes {i}")),
             1 => Value::array(vec![Value::int(i), Value::nil()]),
             2 => Value::float(i as f64 / 2.0),
             3 => Value::nil(),
             4 => Value::boolean(i % 2 == 0),
+            5 => Value::duration(i),
+            6 => Value::money(i, "USD").unwrap(),
+            7 => Value::time(i, 123).unwrap(),
             _ => Value::int(i),
         });
     }
@@ -425,11 +439,17 @@ fn scalar_runs_import_at_one_step_per_element_under_every_quota() {
     let imported = ctx.import(&host).unwrap();
     let stats = ctx.stats();
     assert!(crate::ops::equal(&mut ctx, &imported, &host, 0).unwrap());
+    let (Kind::Bytes(host_bytes), Kind::Bytes(imported_bytes)) = (
+        &host.as_array().unwrap()[first_owned].0,
+        &imported.as_array().unwrap()[first_owned].0,
+    ) else {
+        panic!("expected heap-backed bytes between scalar runs");
+    };
+    assert!(host_bytes.charge().is_none());
+    assert!(ctx.owns(imported_bytes.charge()));
     drop(imported);
-    for limit in (0..=stats.steps)
-        .step_by(97)
-        .chain([stats.steps - 1, stats.steps])
-    {
+    let boundaries = [CHUNK as u64, CHUNK as u64 + 1, stats.steps - 1, stats.steps];
+    for limit in (0..=stats.steps).step_by(97).chain(boundaries) {
         let mut ctx = context();
         ctx.options.limits.steps = Some(limit);
         match ctx.import(&host) {
@@ -506,9 +526,9 @@ mod at_max_tests {
                     panic!("unexpected test fixture")
                 };
                 let expected = true_depth(&slots);
-                assert_eq!(heap.depth, expected, "trial {trial} depth");
+                assert_eq!(usize::from(heap.depth), expected, "trial {trial} depth");
                 let expected_at = true_at_max(&slots, expected);
-                assert_eq!(heap.at_max, expected_at, "trial {trial} at_max");
+                assert_eq!(heap.at_max as usize, expected_at, "trial {trial} at_max");
             }
         }
     }
@@ -555,9 +575,9 @@ mod at_max_tests {
                 };
                 let depths: Vec<usize> = slots.iter().map(|(_, d)| *d).collect();
                 let expected = true_depth(&depths);
-                assert_eq!(hash.depth, expected, "trial {trial} depth");
+                assert_eq!(usize::from(hash.depth), expected, "trial {trial} depth");
                 let expected_at = true_at_max(&depths, expected);
-                assert_eq!(hash.at_max, expected_at, "trial {trial} at_max");
+                assert_eq!(hash.at_max as usize, expected_at, "trial {trial} at_max");
             }
         }
     }

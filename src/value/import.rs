@@ -6,7 +6,7 @@
 //! routines recurse through environments, which are bounded separately by
 //! `MAX_ENVIRONMENT_DEPTH`.
 
-use super::{Bytes, Heap, Kind, Value};
+use super::{Bytes, Heap, Kind, Value, plain::Plain};
 use crate::checked::Checked;
 use crate::{
     CallContext, ErrorKind, Result,
@@ -14,27 +14,26 @@ use crate::{
     hash::Hash,
     range::Range,
 };
-use std::sync::Arc;
 
-enum Frame {
+enum Frame<'a> {
     Array {
-        source: Arc<Heap<Value>>,
+        source: &'a Heap<Value>,
         out: Buffer<Value>,
     },
     Hash {
-        source: Arc<Hash>,
+        source: &'a Hash,
         out: Buffer<(Value, Value)>,
         key: Option<Value>,
     },
 }
 
-impl Frame {
-    fn next_child(&self) -> Option<Value> {
+impl<'a> Frame<'a> {
+    fn next_child(&self) -> Option<&'a Value> {
         match self {
-            Self::Array { source, out } => source.buffer.data.get(out.data.len()).cloned(),
+            Self::Array { source, out } => source.buffer.data.get(out.data.len()),
             Self::Hash { source, out, key } => {
                 let (k, v) = source.buffer.data.get(out.data.len())?;
-                Some(if key.is_none() { k } else { v }.clone())
+                Some(if key.is_none() { k } else { v })
             }
         }
     }
@@ -160,33 +159,12 @@ impl CallContext {
                 frame.accept(value);
             }
             if let Frame::Array { source, out } = frame {
-                // Plain scalars import as copies, so a run of them is charged
-                // its per-element steps at once and copied into the capacity
-                // reserved when the frame opened.
                 let rest = source.buffer.tail(out.data.len())?;
-                let run = rest
-                    .iter()
-                    .take(CHUNK)
-                    .take_while(|value| {
-                        matches!(
-                            value.0,
-                            Kind::Nil
-                                | Kind::Bool(_)
-                                | Kind::Int(_)
-                                | Kind::Float(_)
-                                | Kind::Money(_)
-                                | Kind::Duration(_)
-                                | Kind::Time(_)
-                        )
-                    })
-                    .count();
-                if run > 0 {
-                    self.charge_each(run as u64)?;
-                    out.data
-                        .extend(rest.span(0, run)?.iter().map(|value| match value.0 {
-                            Kind::Int(n) => Value::int(n),
-                            _ => value.clone(),
-                        }));
+                let scalars = Plain::prefix(rest, CHUNK)?;
+                let count = scalars.len();
+                if count > 0 {
+                    self.charge_each(count as u64)?;
+                    scalars.append(&mut out.data)?;
                     continue;
                 }
             }
@@ -200,9 +178,9 @@ impl CallContext {
                 Some(child) => {
                     self.charge(1)?;
                     if key {
-                        produced = Some(keys.import(self, &child)?);
+                        produced = Some(keys.import(self, child)?);
                     } else {
-                        produced = self.open(&child, rooted, &mut frames)?;
+                        produced = self.open(child, rooted, &mut frames)?;
                     }
                 }
                 None => {
@@ -223,36 +201,30 @@ impl CallContext {
     }
 
     /// Imports a leaf, shares a container already charged to this call, or opens a frame.
-    fn open(
+    fn open<'a>(
         &mut self,
-        value: &Value,
+        value: &'a Value,
         rooted: bool,
-        frames: &mut Buffer<Frame>,
+        frames: &mut Buffer<Frame<'a>>,
     ) -> Result<Option<Value>> {
         match &value.0 {
             Kind::Array(heap) => {
-                if !rooted && self.owns(&heap.header) {
+                if !rooted && heap.buffer.owned_by(self) {
                     return Ok(Some(value.clone()));
                 }
                 let out = Buffer::with_capacity(self, heap.buffer.data.len())?;
-                frames.push(
-                    self,
-                    Frame::Array {
-                        source: heap.clone(),
-                        out,
-                    },
-                )?;
+                frames.push(self, Frame::Array { source: heap, out })?;
                 Ok(None)
             }
             Kind::Hash(hash) => {
-                if !rooted && self.owns(&hash.header) {
+                if !rooted && hash.buffer.owned_by(self) {
                     return Ok(Some(value.clone()));
                 }
                 let out = Buffer::with_capacity(self, hash.buffer.data.len())?;
                 frames.push(
                     self,
                     Frame::Hash {
-                        source: hash.clone(),
+                        source: hash,
                         out,
                         key: None,
                     },
@@ -318,6 +290,7 @@ impl CallContext {
 mod tests {
     use super::*;
     use crate::{CallOptions, Capability, Engine, HostMethod};
+    use std::sync::Arc;
 
     fn object_data_keys() -> Value {
         let mut value = Value::object(vec![

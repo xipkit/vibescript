@@ -174,6 +174,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .get("accounting")
             .and_then(Json::as_bool)
             .unwrap_or(true);
+        let counters = case.get("counters").and_then(Json::as_bool).unwrap_or(true);
         let mut capabilities = Vec::new();
         if case
             .get("capability_probe")
@@ -199,6 +200,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .get("allow_require")
                 .and_then(Json::as_bool)
                 .unwrap_or(false),
+            accounting: counters,
             limits: Limits {
                 steps: if metered { Some(5_000_000) } else { None },
                 memory_bytes: if metered { Some(64 << 20) } else { None },

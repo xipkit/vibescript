@@ -53,6 +53,8 @@ Options:
   --memory N         Memory quota in bytes; 0 disables it (default 16777216).
   --recursion N      Maximum call depth (default 256).
   --timeout-ms N     Deadline in milliseconds, measured from option parsing.
+  --no-accounting    Disable step and memory accounting counters (requires
+                     --steps 0 --memory 0).
   --stats            Print execution counters on stderr.
   --                 Treat the remaining argument as FILE.
   -h, --help         Print this help.
@@ -226,6 +228,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, Failur
                         .ok_or_else(|| usage("timeout outside supported range"))?,
                 );
             }
+            "--no-accounting" => options.accounting = false,
             "--stats" => stats = true,
             _ => return Err(usage(format!("unknown option {text}"))),
         }
@@ -235,6 +238,13 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, Failur
             "expected source file or -e SOURCE; use vibes help flat",
         ));
     };
+    if !options.accounting
+        && (options.limits.steps.is_some() || options.limits.memory_bytes.is_some())
+    {
+        return Err(usage(
+            "--no-accounting requires unlimited step and memory quotas (--steps 0 --memory 0)",
+        ));
+    }
     if function.is_none() {
         if !arguments.is_empty() {
             return Err(usage("--arg requires --function"));

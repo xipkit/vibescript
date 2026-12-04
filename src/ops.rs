@@ -261,15 +261,45 @@ pub(crate) fn binary(ctx: &mut CallContext, op: &str, a: Value, b: Value) -> Res
         } else {
             to_string(ctx, &b)?
         };
-        let a_bytes = a.require_bytes()?;
         let b_bytes = b.require_bytes()?;
-        let Some(length) = a_bytes.len().checked_add(b_bytes.len()) else {
+        let a_len = a.require_bytes()?.len();
+        let Some(length) = a_len.checked_add(b_bytes.len()) else {
             return ctx.fail(ErrorKind::Memory, "concatenation size overflow");
+        };
+        if length <= crate::value::Bytes::INLINE_CAPACITY {
+            let a_bytes = a.require_bytes()?;
+            let mut inline = [0u8; crate::value::Bytes::INLINE_CAPACITY];
+            for (slot, &byte) in inline.iter_mut().zip(a_bytes.iter().chain(b_bytes)) {
+                *slot = byte;
+            }
+            if !a_bytes.is_empty() {
+                ctx.work_bytes(a_bytes.len())?;
+            }
+            if !b_bytes.is_empty() {
+                ctx.work_bytes(b_bytes.len())?;
+            }
+            ctx.checkpoint()?;
+            let bytes = inline
+                .get(..length)
+                .and_then(crate::value::Bytes::inline)
+                .ok_or(crate::checked::violation(
+                    "inline concatenation must fit inline capacity",
+                ))?;
+            return Ok(Value(Kind::Bytes(bytes)));
+        }
+        let Kind::Bytes(a_storage) = a.0 else {
+            return Err(Error::from(crate::checked::violation(
+                "expected string operand",
+            )));
+        };
+        let a_storage = match a_storage.try_append_in_place(ctx, b_bytes)? {
+            Ok(appended) => return Ok(Value(Kind::Bytes(appended))),
+            Err(unmodified) => unmodified,
         };
         // Reserve the full length up front, so one allocation holds the
         // result instead of growing through a second that copies `a` again.
         let mut out = Buffer::with_capacity(ctx, length)?;
-        out.extend(ctx, a_bytes)?;
+        out.extend(ctx, a_storage.data())?;
         out.extend(ctx, b_bytes)?;
         return Value::from_bytes(ctx, out);
     }
@@ -600,7 +630,7 @@ pub(crate) fn equal<'a>(
                 } else {
                     let (key, value) = a.buffer.at(*index)?;
                     *index += 1;
-                    let Some(i) = b.find(ctx, key.require_bytes()?)? else {
+                    let Some(i) = b.find_key_bytes(ctx, key.require_byte_storage()?)? else {
                         return Ok(false);
                     };
                     Some((value, &b.buffer.at(i)?.1))
@@ -782,8 +812,8 @@ pub(crate) fn index(ctx: &mut CallContext, value: &Value, index: &Value) -> Resu
             if let Some(value) = crate::regex::matches::index(ctx, h, index)? {
                 return Ok(value);
             }
-            let key = index.hash_key()?;
-            let Some(i) = h.find(ctx, key)? else {
+            let key = index.hash_key_storage(None::<&str>)?;
+            let Some(i) = h.find_key_bytes(ctx, key)? else {
                 return Ok(Value::nil());
             };
             Ok(h.buffer.at(i)?.1.clone())
@@ -999,8 +1029,10 @@ pub(crate) fn method(
         Ord | Chr | Bytes | Chars | Lines | Codepoints | StartWith | EndWith => {
             crate::text::method(ctx, method, name, value, args)
         }
+        Fetch => crate::collections::fetch(ctx, &value, args),
+        Dig => crate::collections::dig(ctx, value, args),
         Reverse | Drop | Compact | Uniq | Flatten | Chunk | Window | Zip | Transpose | ToHash
-        | Fetch | ValuesAt | Dig | Key | HasValue | RemapKeys | Except => {
+        | ValuesAt | Key | HasValue | RemapKeys | Except => {
             crate::collections::method(ctx, method, name, value, args)
         }
         Slice if matches!(value.0, Kind::Hash(_)) => {

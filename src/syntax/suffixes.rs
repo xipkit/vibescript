@@ -1178,25 +1178,16 @@ fn declarable(
         .rsplit(|c: char| !super::unicode::letter_or_digit(c) && c != '_')
         .next()
         .unwrap_or_default();
-    let prelude = |types: bool| {
-        crate::signatures::table()
-            .items
-            .iter()
-            .any(|item| match item {
-                crate::signatures::Item::Alias(alias) => types && alias.name == name,
-                crate::signatures::Item::Function(function) => !types && function.name == name,
-                crate::signatures::Item::Constant(constant) => !types && constant.name == name,
-                crate::signatures::Item::Module(module) => !types && module.name == name,
-                _ => false,
-            })
-    };
     if matches!(keyword, "type" | "enum") {
-        return Ok(crate::types::builtin_name(name).is_none() && !prelude(true));
+        return Ok(crate::types::builtin_name(name).is_none()
+            && crate::signatures::builtins::alias(name).is_none());
     }
     let at = u32::try_from(edit.span.start).unwrap_or(u32::MAX);
     if !uses.recorded.contains(work, &at_key(work, "m", at)?)? {
         let constant = name.starts_with(super::unicode::upper);
-        return Ok(matches!(keyword, "class" | "module") || !constant || !prelude(false));
+        return Ok(matches!(keyword, "class" | "module")
+            || !constant
+            || !crate::signatures::builtins::declares_value(name));
     }
     if symbols.is_none() {
         let mut normalized = Table::new();

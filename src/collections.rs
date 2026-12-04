@@ -76,13 +76,13 @@ pub(crate) enum Lookup {
 /// Reads one array element or hash entry, reading an array index as `mode`
 /// says. `site` names the member input that supplied a hash key, for an
 /// unsupported key's message.
-pub(crate) fn lookup(
+pub(crate) fn lookup<'a>(
     ctx: &mut CallContext,
-    value: &Value,
+    value: &'a Value,
     key: &Value,
     mode: Lookup,
     site: Option<&str>,
-) -> Result<Option<Value>> {
+) -> Result<Option<&'a Value>> {
     ctx.charge(1)?;
     match &value.0 {
         Kind::Array(h) => {
@@ -101,17 +101,87 @@ pub(crate) fn lookup(
             } else {
                 i128::from(n)
             };
-            Ok(usize::try_from(n)
-                .ok()
-                .and_then(|n| h.buffer.data.get(n))
-                .cloned())
+            Ok(usize::try_from(n).ok().and_then(|n| h.buffer.data.get(n)))
         }
         Kind::Hash(h) => h
             .find_bytes(ctx, key.hash_key_storage(site)?)?
-            .map(|i| Ok(h.buffer.at(i)?.1.clone()))
+            .map(|i| Ok(&h.buffer.at(i)?.1))
             .transpose(),
         _ => Err(wrong_type()),
     }
+}
+
+/// Fetches a single element or applies the optional default. Keep its stack frame
+/// independent of methods that construct containers.
+#[inline(never)]
+pub(crate) fn fetch(ctx: &mut CallContext, value: &Value, args: &[Value]) -> Result<Value> {
+    let Some((key, defaults)) = args.split_first().filter(|(_, rest)| rest.len() <= 1) else {
+        return Err(argument(match value.0 {
+            Kind::Array(_) => "array.fetch expects index and optional default",
+            Kind::Hash(_) => "hash.fetch expects key and optional default",
+            _ => "fetch expects a key and optional default",
+        }));
+    };
+    if let Some(found) = lookup(ctx, value, key, Lookup::Fetch, Some("hash.fetch key is an"))? {
+        return Ok(found.clone());
+    }
+    if let Some(default) = defaults.first() {
+        return Ok(default.clone());
+    }
+    if let Kind::Array(array) = &value.0 {
+        // The lookup accepted the index, so it converts.
+        let index = integer(key)?;
+        let length = array.buffer.data.len() as i128;
+        return Err(argument(&format!(
+            "array.fetch index {index} outside of array bounds: {}...{length}",
+            -length
+        )));
+    }
+    Err(missing_key(ctx, "hash.fetch", key)?)
+}
+
+/// Follows successive selectors through arrays and hashes.
+pub(crate) fn dig(ctx: &mut CallContext, value: Value, args: &[Value]) -> Result<Value> {
+    if args.is_empty() {
+        return Err(argument(match value.0 {
+            Kind::Array(_) => "array.dig expects at least one index",
+            Kind::Hash(_) => "hash.dig expects at least one key",
+            _ => "dig expects at least one key",
+        }));
+    }
+    let receiver = match value.0 {
+        Kind::Array(_) => "array",
+        Kind::Hash(_) => "hash",
+        _ => return Err(wrong_type()),
+    };
+    let mut current = value;
+    for key in args {
+        ctx.charge(1)?;
+        if !matches!(current.0, Kind::Array(_) | Kind::Hash(_)) {
+            return Ok(Value::nil());
+        }
+        if matches!(current.0, Kind::Array(_)) {
+            // Whole floats select an element; fractional indexes are rejected.
+            let whole = !matches!(key.0, Kind::Float(f) if f.trunc() != f);
+            match integer(key) {
+                Ok(index) if whole => {
+                    if index < 0 {
+                        return Ok(Value::nil());
+                    }
+                }
+                _ => {
+                    return Err(Error::new(
+                        ErrorKind::Type,
+                        format!("{receiver}.dig array index must be integer"),
+                    ));
+                }
+            }
+        }
+        current = lookup(ctx, &current, key, Lookup::ValuesAt, None)?
+            .cloned()
+            .unwrap_or_default();
+    }
+    Ok(current)
 }
 
 pub(crate) fn method(
@@ -140,83 +210,12 @@ pub(crate) fn method(
                         Lookup::ValuesAt,
                         Some("hash.values_at key is an"),
                     )?
+                    .cloned()
                     .unwrap_or_default();
                     out.push(ctx, selected)?;
                 }
             }
             Value::from_array(ctx, out)
-        }
-        Fetch => {
-            let Some((key, defaults)) = args.split_first().filter(|(_, rest)| rest.len() <= 1)
-            else {
-                return Err(argument(match value.0 {
-                    Kind::Array(_) => "array.fetch expects index and optional default",
-                    Kind::Hash(_) => "hash.fetch expects key and optional default",
-                    _ => "fetch expects a key and optional default",
-                }));
-            };
-            if let Some(found) = lookup(
-                ctx,
-                &value,
-                key,
-                Lookup::Fetch,
-                Some("hash.fetch key is an"),
-            )? {
-                return Ok(found);
-            }
-            if let Some(default) = defaults.first() {
-                return Ok(default.clone());
-            }
-            if let Kind::Array(array) = &value.0 {
-                // The lookup accepted the index, so it converts.
-                let index = integer(key)?;
-                let length = array.buffer.data.len() as i128;
-                return Err(argument(&format!(
-                    "array.fetch index {index} outside of array bounds: {}...{length}",
-                    -length
-                )));
-            }
-            Err(missing_key(ctx, "hash.fetch", key)?)
-        }
-        Dig => {
-            if args.is_empty() {
-                return Err(argument(match value.0 {
-                    Kind::Array(_) => "array.dig expects at least one index",
-                    Kind::Hash(_) => "hash.dig expects at least one key",
-                    _ => "dig expects at least one key",
-                }));
-            }
-            let receiver = match value.0 {
-                Kind::Array(_) => "array",
-                Kind::Hash(_) => "hash",
-                _ => return Err(wrong_type()),
-            };
-            let mut current = value;
-            for key in args {
-                ctx.charge(1)?;
-                if !matches!(current.0, Kind::Array(_) | Kind::Hash(_)) {
-                    return Ok(Value::nil());
-                }
-                if matches!(current.0, Kind::Array(_)) {
-                    // Whole floats select an element; fractional indexes are rejected.
-                    let whole = !matches!(key.0, Kind::Float(f) if f.trunc() != f);
-                    match integer(key) {
-                        Ok(index) if whole => {
-                            if index < 0 {
-                                return Ok(Value::nil());
-                            }
-                        }
-                        _ => {
-                            return Err(Error::new(
-                                ErrorKind::Type,
-                                format!("{receiver}.dig array index must be integer"),
-                            ));
-                        }
-                    }
-                }
-                current = lookup(ctx, &current, key, Lookup::ValuesAt, None)?.unwrap_or_default();
-            }
-            Ok(current)
         }
         Key => {
             let [selector] = args else {
@@ -345,7 +344,7 @@ pub(crate) fn method(
                     Some("hash.slice key is an"),
                 )? {
                     let key = ctx.bytes(key.hash_key()?)?;
-                    out.insert(ctx, key, v)?;
+                    out.insert(ctx, key, v.clone())?;
                 }
             }
             Value::from_hash(ctx, out)

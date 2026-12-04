@@ -72,16 +72,24 @@ impl Utility {
             text_limit(ctx, args.at(2)?.require_bytes()?, name, "replacement")?;
         }
         let program = Program::compile(ctx, pattern.clone(), self.name())?;
-        let mut search = Search::new(ctx, program.view()?, self != Self::Match)?;
+        let program = program.view()?;
         if self == Self::Match {
-            return match search.find(ctx, program.view()?, text.require_bytes()?, 0)? {
-                Some(indices) => window(ctx, text, *indices.at(0)?, *indices.at(1)?),
-                None => Ok(Value::nil()),
-            };
+            return Search::one(
+                ctx,
+                program,
+                false,
+                text.require_bytes()?,
+                0,
+                |ctx, found| match found {
+                    Some(indices) => window(ctx, text, *indices.at(0)?, *indices.at(1)?),
+                    None => Ok(Value::nil()),
+                },
+            );
         }
+        let mut search = Search::new(ctx, program, true)?;
         replace(
             ctx,
-            program.view()?,
+            program,
             &mut search,
             text,
             args.at(2)?.require_bytes()?,
@@ -215,7 +223,7 @@ fn replacements(
         let end = *indices.at(1)?;
         if start != end || previous_end != Some(end) {
             emit(ctx, text.span(copied, start)?)?;
-            expand(ctx, program, replacement, text, &indices.data, &mut emit)?;
+            expand(ctx, program, replacement, text, &indices, &mut emit)?;
             copied = end;
             matched = true;
             if !all {

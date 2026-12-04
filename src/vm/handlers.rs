@@ -196,7 +196,14 @@ impl SavedError {
                 let charge = saved
                     ._charge
                     .as_ref()
-                    .map(|charge| ctx.reserve(charge.bytes() - header))
+                    .map(|charge| {
+                        let bytes = if charge.is_tracked() {
+                            charge.bytes() - header
+                        } else {
+                            0
+                        };
+                        ctx.reserve(bytes)
+                    })
                     .transpose()?
                     .flatten();
                 let mut error = saved.error.clone();
@@ -335,7 +342,7 @@ fn declare(
             let name = program
                 .functions
                 .at(owner.required_function()?)?
-                .local_names
+                .local_names(program)?
                 .at(slot)?;
             file_bindings::declare(program, ctx, storage, name)?;
         } else if !requires::local(ctx, frames, storage, frame, slot, resolved)? {
@@ -360,9 +367,9 @@ fn restore(
         unwind(frames, storage, stack, owner + 1)?;
     }
     stack.data.truncate(state.stack);
-    storage.addresses.data.truncate(state.addresses);
+    storage.addresses.truncate(state.addresses);
     storage.bypasses.data.truncate(state.bypasses);
-    storage.texts.data.truncate(state.texts);
+    storage.texts.truncate(state.texts);
     storage.iterations.data.truncate(state.iterations);
     storage.arguments.data.truncate(state.arguments);
     storage.loops.data.truncate(state.loops);
@@ -387,9 +394,9 @@ pub(super) fn begin(
     let owner = frames.data.len() - 1;
     let snapshot = Snapshot {
         stack: stack.data.len(),
-        addresses: storage.addresses.data.len(),
+        addresses: storage.addresses.len(),
         bypasses: storage.bypasses.data.len(),
-        texts: storage.texts.data.len(),
+        texts: storage.texts.len(),
         arguments: storage.arguments.data.len(),
         loops: storage.loops.data.len(),
         iterations: storage.iterations.data.len(),
@@ -690,7 +697,7 @@ pub(super) fn class_constant_bound(
     let frame = frames.at(current)?;
     let program = &frame.program;
     let module = match frame.function() {
-        Some(f) => program.functions.at(f)?.namespace,
+        Some(f) => program.functions.at(f)?.namespace(),
         None => None,
     };
     if let Some(module) = module {
@@ -752,7 +759,7 @@ pub(super) fn guard_loop(
     for (index, frame) in frames.data.iter().enumerate().rev() {
         ctx.charge(1)?;
         let block = match frame.function() {
-            Some(i) => frame.program.functions.at(i)?.name == "<block>",
+            Some(i) => frame.program.functions.at(i)?.name() == "<block>",
             None => true,
         };
         if has_loops(frames, storage, index) || block {
@@ -779,7 +786,7 @@ fn invalid_loop_control(
     let mut crosses_block = false;
     for (index, f) in frames.span(0, frame)?.iter().enumerate() {
         let block = match f.function() {
-            Some(i) => f.program.functions.at(i)?.name == "<block>",
+            Some(i) => f.program.functions.at(i)?.name() == "<block>",
             None => true,
         };
         if has_loops(frames, storage, index) || block {
@@ -897,9 +904,9 @@ pub(super) fn apply_control(
             state.broken = true;
             state.break_value = value;
             stack.data.truncate(state.base);
-            storage.addresses.data.truncate(state.address_base);
+            storage.addresses.truncate(state.address_base);
             storage.bypasses.data.truncate(state.bypass_base);
-            storage.texts.data.truncate(state.text_base);
+            storage.texts.truncate(state.text_base);
             storage.arguments.data.truncate(state.argument_base);
             frame.ip = state.end;
         }
@@ -911,9 +918,9 @@ pub(super) fn apply_control(
             storage.loops.data.truncate(loop_index + 1);
             let state = storage.loops.at(loop_index)?;
             stack.data.truncate(state.base);
-            storage.addresses.data.truncate(state.address_base);
+            storage.addresses.truncate(state.address_base);
             storage.bypasses.data.truncate(state.bypass_base);
-            storage.texts.data.truncate(state.text_base);
+            storage.texts.truncate(state.text_base);
             storage.arguments.data.truncate(state.argument_base);
             frame.ip = state.next;
         }
@@ -934,7 +941,7 @@ pub(super) fn apply_control(
                     if function.initializer {
                         Some(
                             function
-                                .namespace
+                                .namespace()
                                 .ok_or(violation("initializer must have a namespace"))?,
                         )
                     } else {
@@ -980,7 +987,7 @@ pub(super) fn apply_control(
                 ReturnTo::Assigned(value) => stack.push(ctx, value)?,
                 ReturnTo::Negate => stack.push(ctx, Value::boolean(!value.truthy()))?,
                 ReturnTo::Local(slot) => {
-                    address::refresh(ctx, slot, &value, &mut storage.addresses.data, &[])?;
+                    storage.addresses.refresh(ctx, slot, &value, &[])?;
                     *storage.locals.at_mut(slot)? = Some(value.clone());
                     stack.push(ctx, value)?;
                 }

@@ -11,7 +11,7 @@ use crate::{
     types::{Type, TypeKind},
     value::Kind,
 };
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fmt};
 
 /// Every declared name, in name order.
 pub(crate) type Declarations = BTreeMap<String, Declaration>;
@@ -25,6 +25,10 @@ pub(crate) struct Declaration {
     pub capability: bool,
     /// What each call's value for the name must be.
     shape: Shape,
+    /// If declared from a pure, export-safe `Capability::from_value` template,
+    /// its unique template id so matching grants can skip redundant entry
+    /// validation and defer import until first access.
+    pure_template_id: Option<u64>,
 }
 
 /// What a declared value must be at call entry.
@@ -56,6 +60,7 @@ impl Declaration {
                 item: constant(name, signatures::Type::name("any")),
                 capability: false,
                 shape: Shape::Value(None),
+                pure_template_id: None,
             });
         }
         let parsed = crate::syntax::parse_type(ty).map_err(|error| {
@@ -76,6 +81,7 @@ impl Declaration {
             item: constant(name, signatures::host::annotation(&parsed)),
             capability: false,
             shape: Shape::Value(Some(parsed)),
+            pure_template_id: None,
         })
     }
 
@@ -87,19 +93,22 @@ impl Declaration {
     /// a callable binding.
     pub fn capability(capability: &Capability) -> Result<Self> {
         let name = capability.name.as_str();
-        let Some(template) = capability.template() else {
+        let Some((id, template)) = capability.template_with_id() else {
             return Ok(Self {
                 item: signatures::host::factory(name)?,
                 capability: true,
                 shape: Shape::Value(None),
+                pure_template_id: None,
             });
         };
         crate::capability::binding_name(&(), HostName::CAPABILITY, name, template)?;
         crate::capability::template_names(&(), HostName::CAPABILITY.member_of(name), template)?;
+        let pure_template_id = is_pure_template_value(template).then_some(id);
         Ok(Self {
             item: signatures::host::binding(name, template),
             capability: true,
             shape: shape(template, &signatures::host::Methods::of(template), 0)?,
+            pure_template_id,
         })
     }
 
@@ -127,6 +136,7 @@ impl Declaration {
             item: constant(name, signatures::Type::name("any")),
             capability: true,
             shape: Shape::Retained(value.clone(), source),
+            pure_template_id: None,
         })
     }
 
@@ -140,8 +150,93 @@ impl Declaration {
 
     /// Checks the value a call supplies for the declared name `name`, as
     /// `subject` names it in errors, such as `global tenant`.
-    fn check(&self, ctx: &mut CallContext, subject: &str, value: &Value) -> Result<()> {
+    fn check(&self, ctx: &mut CallContext, subject: &Subject<'_>, value: &Value) -> Result<()> {
         check(ctx, &self.shape, subject, value)
+    }
+}
+
+/// Checks whether a declared `Capability::from_value` template is pure,
+/// export-safe, and independent of per-call script/enum/instance state so
+/// matching grants can skip redundant entry validation and defer import until
+/// first access.
+fn is_pure_template_value(root: &Value) -> bool {
+    if root.depth() > crate::budget::MAX_VALUE_DEPTH {
+        return false;
+    }
+    let root_in_object =
+        matches!(&root.0, Kind::Host(_)) || matches!(&root.0, Kind::Hash(hash) if hash.object);
+    let mut pending = vec![(root, root_in_object)];
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some((value, in_object)) = pending.pop() {
+        match &value.0 {
+            Kind::Host(_) => {
+                if !in_object {
+                    return false;
+                }
+            }
+            Kind::Hash(hash) => {
+                if hash.tag != crate::hash::Tag::None {
+                    return false;
+                }
+                let child_in_object = in_object || hash.object;
+                if !seen.insert((std::sync::Arc::as_ptr(hash) as usize, child_in_object)) {
+                    continue;
+                }
+                for (key, field) in &hash.buffer.data {
+                    if !key
+                        .as_bytes()
+                        .is_some_and(|bytes| std::str::from_utf8(bytes).is_ok())
+                    {
+                        return false;
+                    }
+                    pending.push((field, child_in_object));
+                }
+            }
+            Kind::Array(array) => {
+                if !seen.insert((std::sync::Arc::as_ptr(array) as usize, in_object)) {
+                    continue;
+                }
+                for item in &array.buffer.data {
+                    pending.push((item, in_object));
+                }
+            }
+            Kind::Nil
+            | Kind::Bool(_)
+            | Kind::Int(_)
+            | Kind::Big(_)
+            | Kind::Float(_)
+            | Kind::Money(_)
+            | Kind::Duration(_)
+            | Kind::Time(_)
+            | Kind::Zoned(_)
+            | Kind::Bytes(_)
+            | Kind::Symbol(_)
+            | Kind::Range(_)
+            | Kind::Regex(_) => (),
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Stack-linked error subject chain so successful checks allocate nothing.
+enum Subject<'a> {
+    Root {
+        kind: &'static str,
+        name: &'a str,
+    },
+    Member {
+        parent: &'a Subject<'a>,
+        name: &'a str,
+    },
+}
+
+impl fmt::Display for Subject<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Root { kind, name } => write!(f, "{kind} {name}"),
+            Self::Member { parent, name } => write!(f, "{parent} member {name}"),
+        }
     }
 }
 
@@ -381,7 +476,7 @@ impl crate::shapes::TypeWriter for AliasWriter<'_> {
     }
 }
 
-fn check(ctx: &mut CallContext, shape: &Shape, subject: &str, value: &Value) -> Result<()> {
+fn check(ctx: &mut CallContext, shape: &Shape, subject: &Subject<'_>, value: &Value) -> Result<()> {
     ctx.charge(1)?;
     match shape {
         Shape::Retained(template, _) => {
@@ -405,12 +500,7 @@ fn check(ctx: &mut CallContext, shape: &Shape, subject: &str, value: &Value) -> 
             let prepared = crate::types::prepare(ctx, ty, |_, _| {
                 Err(Error::new(ErrorKind::Type, "unknown named type"))
             })?;
-            prepared.normalize_with(
-                ctx,
-                value.clone(),
-                crate::types::Context::Subject(subject.as_bytes()),
-            )?;
-            Ok(())
+            prepared.check_with_subject(ctx, value.clone(), || subject.to_string())
         }
         Shape::Method(declared) => {
             let Kind::Host(method) = &value.0 else {
@@ -450,7 +540,11 @@ fn check(ctx: &mut CallContext, shape: &Shape, subject: &str, value: &Value) -> 
                     ));
                 };
                 let field = hash.buffer.at(index)?.1.clone();
-                check(ctx, member, &format!("{subject} member {name}"), &field)?;
+                let nested = Subject::Member {
+                    parent: subject,
+                    name,
+                };
+                check(ctx, member, &nested, &field)?;
             }
             Ok(())
         }
@@ -493,7 +587,11 @@ pub(crate) fn check_globals(ctx: &mut CallContext, declared: &Declarations) -> R
         for (name, declaration) in declared {
             ctx.work_bytes(name.len())?;
             if let Some(value) = globals.get(name) {
-                declaration.check(ctx, &format!("global {name}"), value)?;
+                let subject = Subject::Root {
+                    kind: "global",
+                    name,
+                };
+                declaration.check(ctx, &subject, value)?;
                 continue;
             }
             ctx.charge(capabilities.len() as u64)?;
@@ -519,6 +617,14 @@ pub(crate) fn check_globals(ctx: &mut CallContext, declared: &Declarations) -> R
     result
 }
 
+/// Whether `name` was declared from the exact pure, export-safe
+/// `Capability::from_value` template identified by `id`.
+pub(crate) fn is_pure_template(declared: &Declarations, name: &str, id: u64) -> bool {
+    declared
+        .get(name)
+        .is_some_and(|declaration| declaration.pure_template_id == Some(id))
+}
+
 /// Checks a bound capability against its declaration, unless no
 /// declaration names it.
 pub(crate) fn check_capability(
@@ -529,7 +635,13 @@ pub(crate) fn check_capability(
 ) -> Result<()> {
     ctx.work_bytes(name.len())?;
     match declared.get(name) {
-        Some(declaration) => declaration.check(ctx, &format!("capability {name}"), value),
+        Some(declaration) => {
+            let subject = Subject::Root {
+                kind: "capability",
+                name,
+            };
+            declaration.check(ctx, &subject, value)
+        }
         None => Ok(()),
     }
 }

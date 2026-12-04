@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Relink captured Mach-O objects, auditing isolated and whole-code movement."""
 import argparse
+from collections import Counter
 import json
 import pathlib
 import re
 import subprocess
 
+AUDIT_DISPLACEMENT_LIMIT = 8
+AUDIT_SAMPLE_LIMIT = 5
 # The lines of a failed link's output to show; its link.log keeps them all.
 LOG_TAIL = 20
 
@@ -64,14 +67,33 @@ def audit_step(mode, current, prior, selected, front_step):
     """Verify exact symbol displacement against the preceding placement."""
     differences = {s: current[s][0] - prior[s][0] for s in current}
     if mode == 'local':
-        unexpected = {s: d for s, d in differences.items() if d != (4 if s == selected else 0)}
+        audited = differences
+        unexpected = {s: d for s, d in audited.items() if d != (4 if s == selected else 0)}
     else:
         # Check the actual increment; reject linker alignment rounding.
-        unexpected = {s: d for s, d in differences.items()
-                      if (current[s][1].lower() == 't' or prior[s][1].lower() == 't')
-                      and s != '__mh_execute_header' and d != front_step}
-    if unexpected:
-        raise ValueError(f'{mode} placement audit failed: {unexpected}')
+        audited = {s: d for s, d in differences.items()
+                   if (current[s][1].lower() == 't' or prior[s][1].lower() == 't')
+                   and s != '__mh_execute_header'}
+        unexpected = {s: d for s, d in audited.items() if d != front_step}
+    if not unexpected:
+        return
+    if mode == 'local':
+        expectation = f'expected 4 bytes for {selected}, 0 otherwise'
+        ordered = sorted(unexpected, key=lambda s: (s != selected, current[s][0], s))
+    else:
+        expectation = f'expected {front_step} bytes'
+        ordered = sorted(unexpected, key=lambda s: (current[s][0], s))
+    counts = sorted(Counter(audited.values()).items(), key=lambda item: (-item[1], item[0]))
+    shown_counts = ', '.join(f'{shift}: {count}' for shift, count in counts[:AUDIT_DISPLACEMENT_LIMIT])
+    if len(counts) > AUDIT_DISPLACEMENT_LIMIT:
+        shown_counts += f' (+{len(counts) - AUDIT_DISPLACEMENT_LIMIT} more)'
+    shown_samples = ', '.join(f'{s} ({unexpected[s]})' for s in ordered[:AUDIT_SAMPLE_LIMIT])
+    if len(ordered) > AUDIT_SAMPLE_LIMIT:
+        shown_samples += f' (+{len(ordered) - AUDIT_SAMPLE_LIMIT} more)'
+    raise ValueError(
+        f'{mode} placement audit failed: {len(unexpected)}/{len(audited)} unexpected ({expectation}); '
+        f'observed displacements (bytes): {shown_counts}; sample: {shown_samples}'
+    )
 
 
 def run(link, reference, output, count=32, front_step=16, front_only=False):

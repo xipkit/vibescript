@@ -19,6 +19,15 @@ def run(command, **kwargs):
     return subprocess.run([str(part) for part in command], cwd=ROOT, check=True, text=True, **kwargs)
 
 
+def run_binary(executable, *extra_args):
+    try:
+        return run([executable, *extra_args], capture_output=True)
+    except subprocess.CalledProcessError as error:
+        sys.stderr.write(error.stdout or "")
+        sys.stderr.write(error.stderr or "")
+        raise
+
+
 def summarize(samples, stripped_size, paired=False):
     summary = {"rounds": len(samples["timing"]), "stripped_vibes_bytes": stripped_size,
                "timing_aggregation": "median of two-round means" if paired else "median", "stages": {}}
@@ -104,18 +113,20 @@ def main():
             shutil.copy2(ROOT / "target/release/examples/footprint", binary)
             samples[variant] = []
             baseline_samples[variant] = []
+            # Give every executable one unmeasured launch before the measured
+            # rounds so a freshly copied binary does not pay first-launch OS
+            # overhead in round 0. Ending paired preparation on the candidate
+            # also gives block 0 the same preceding-binary transition as later
+            # blocks.
+            for prior in ([True, False] if baseline else [False]):
+                run_binary(baseline / variant if prior else binary)
             for index in range(args.rounds):
                 order = [False, True] if baseline else [False]
                 if index % 2:
                     order.reverse()
                 for prior in order:
                     check_flags = ["--check"] if args.check and variant == "allocations" and not prior else []
-                    try:
-                        result = run([baseline / variant if prior else binary, *check_flags], capture_output=True)
-                    except subprocess.CalledProcessError as error:
-                        sys.stderr.write(error.stdout or "")
-                        sys.stderr.write(error.stderr or "")
-                        raise
+                    result = run_binary(baseline / variant if prior else binary, *check_flags)
                     destination = out / "baseline" if prior else out
                     (destination / f"{variant}-{index:02}.jsonl").write_text(result.stdout)
                     (baseline_samples if prior else samples)[variant].append([json.loads(line) for line in result.stdout.splitlines()])
@@ -134,15 +145,20 @@ def main():
         "command": sys.argv,
         "binary_sha256": {name: hashlib.sha256((out / name).read_bytes()).hexdigest() for name in ["timing", "allocations", "vibes-stripped"]},
     }
+    if sys.platform.startswith("linux"):
+        environment["cpu_affinity"] = sorted(os.sched_getaffinity(0))
     (out / "environment.json").write_text(json.dumps(environment, indent=2) + "\n")
     summary = summarize(samples, stripped.stat().st_size, paired=baseline is not None)
     (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     if baseline:
         baseline_summary = json.loads((baseline / "summary.json").read_text())
         previous = summarize(baseline_samples, baseline_summary["stripped_vibes_bytes"], paired=True)
-        for key in ["calls", "source_bytes"]:
-            assert previous["workload"][key] == summary["workload"][key], "baseline workload differs"
+        for key in ["calls", "source_bytes", "programs_digest"]:
+            baseline_value = previous["workload"].get(key)
+            assert baseline_value == summary["workload"][key], f"baseline workload {key} {baseline_value!r} differs from {summary['workload'][key]!r}"
         baseline_environment["measurement_command"] = sys.argv
+        if "cpu_affinity" in environment:
+            baseline_environment["measurement_cpu_affinity"] = environment["cpu_affinity"]
         (out / "baseline/environment.json").write_text(json.dumps(baseline_environment, indent=2) + "\n")
         (out / "baseline/summary.json").write_text(json.dumps(previous, indent=2) + "\n")
     print(json.dumps(summary, indent=2))

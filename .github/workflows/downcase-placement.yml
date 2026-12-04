@@ -5,7 +5,8 @@ on:
     paths:
       - '.github/workflows/downcase-placement.yml'
       - 'benchmarks/downcase-placement/**'
-      - 'benchmarks/mixed-text-placement/capture_link.py'
+      - 'benchmarks/escape-layout/**'
+      - 'benchmarks/mixed-text-placement/**'
 
 permissions:
   contents: read
@@ -51,3 +52,9 @@ jobs:
           readelf --version | head -n 1
       - name: Test the relinker, sweep, summary and counter tools
         run: python3 -m unittest discover -v -s benchmarks/downcase-placement -p 'test_*.py'
+      # They need only Python, so they run here rather than wait for
+      # json-placement.yml's macOS runner.
+      - name: Test the placement validators and measurement runner
+        run: |
+          python3 -m unittest discover -v -s benchmarks/escape-layout -p 'test_*.py'
+          python3 -m unittest discover -v -s benchmarks/mixed-text-placement -p 'test_*.py'

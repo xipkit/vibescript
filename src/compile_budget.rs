@@ -27,6 +27,7 @@ impl CompileBudget {
                 cancellation: options.cancellation.clone(),
                 deadline: options.deadline,
                 allow_require: options.allow_require,
+                accounting: options.accounting,
                 #[cfg(test)]
                 faults: options.faults.clone(),
             }),
@@ -40,6 +41,7 @@ impl CompileBudget {
 
     /// Compiles a script, spending this budget even when compilation fails.
     pub fn compile(&mut self, engine: &Engine, source: &str) -> Result<Script> {
+        self.context.options.validate()?;
         let code = crate::code::Code::compile_metered(
             source,
             &engine.hosts,
@@ -61,6 +63,7 @@ impl CompileBudget {
         name: &str,
         value: &crate::Value,
     ) -> Result<()> {
+        self.context.options.validate()?;
         let declaration = crate::declared::Declaration::retained_value(
             name,
             value,
@@ -75,6 +78,7 @@ impl CompileBudget {
     /// Parses the names of top-level functions, aliases, classes, modules and
     /// enums without checking their types. Names are grouped by declaration kind.
     pub fn declaration_names(&mut self, source: &str) -> Result<Vec<String>> {
+        self.context.options.validate()?;
         let work = Meter::new(&mut self.context);
         work.checkpoint()?;
         let parsed = crate::syntax::parse(source, &work).map_err(|error| {
@@ -104,6 +108,7 @@ impl CompileBudget {
     /// Type checks source and returns its diagnostics and session annotations.
     /// A quota failure or interruption returns an error, never partial findings.
     pub fn type_check(&mut self, engine: &Engine, source: &str) -> Result<crate::typing::Checked> {
+        self.context.options.validate()?;
         let work = Meter::new(&mut self.context);
         work.checkpoint()?;
         for name in engine.hosts.keys() {

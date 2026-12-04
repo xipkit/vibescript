@@ -89,6 +89,7 @@ impl Execution {
         args: &[Value],
         keywords: &[(String, Value)],
     ) -> Result<()> {
+        self.context.options.validate()?;
         self.context.checkpoint()?;
         self.function = *script.inner.code.program.names.get(name).ok_or_else(|| {
             crate::members::suggest::missing_function(
@@ -136,7 +137,7 @@ impl Execution {
             let locals = run.storage.root_locals.take().unwrap_or_else(Buffer::empty);
             Ok((value, globals, declared, locals))
         });
-        let (result, globals, declared, locals) = match captured {
+        let (result, mut globals, mut declared, mut locals) = match captured {
             Ok((value, globals, declared, locals)) => (Ok(value), globals, declared, locals),
             Err(error) => (
                 Err(error),
@@ -148,7 +149,17 @@ impl Execution {
         let code = self.code.clone();
         let entry = self.function;
         let mut bindings = std::mem::take(&mut self.context.options.globals);
-        let outcome = self.finish(result)?;
+        let outcome = self.complete_with(result, |ctx| {
+            for (_, value) in &mut globals.data {
+                value.shrink_grown_strings(ctx);
+            }
+            for (_, value) in &mut declared.data {
+                value.shrink_grown_strings(ctx);
+            }
+            for (_, value) in &mut locals.data {
+                value.shrink_grown_strings(ctx);
+            }
+        })?;
         let mut updates = globals.data.into_iter().peekable();
         for (index, value) in bindings.values_mut().enumerate() {
             if let Some((_, updated)) = updates.next_if(|(position, _)| *position == index) {
@@ -162,7 +173,11 @@ impl Execution {
                     .or_insert_with(|| value.clone());
             }
         }
-        let names = &code.program.functions.at(entry)?.local_names;
+        let names = code
+            .program
+            .functions
+            .at(entry)?
+            .local_names(&code.program)?;
         for (slot, value) in locals.data {
             bindings.insert(names.at(slot)?.clone(), value);
         }
@@ -194,22 +209,24 @@ impl Execution {
     /// keyed by its position in name order. Unread globals keep the host's value.
     fn final_globals(&mut self) -> Result<Buffer<(usize, Value)>> {
         let mut values = Buffer::empty();
-        let Some(bindings) = self
+        let run = self
             .run
             .as_ref()
-            .ok_or(violation("execution must have a run"))?
-            .storage
-            .bindings
-            .clone()
-        else {
+            .ok_or(violation("execution must have a run"))?;
+        if run.storage.bindings.buffer.data.is_empty() {
             return Ok(values);
-        };
+        }
         let names = std::mem::take(&mut self.context.options.globals);
         let result = (|| {
             for (index, name) in names.keys().enumerate() {
-                let Some(value) = crate::objects::field(&mut self.context, &bindings, name)? else {
+                let Some(slot) = run
+                    .storage
+                    .bindings
+                    .find(&mut self.context, name.as_bytes())?
+                else {
                     continue;
                 };
+                let value = run.storage.bindings.buffer.at(slot)?.1.clone();
                 if !matches!(value.0, Kind::Host(_)) {
                     crate::exports::check(&mut self.context, &value)?;
                 }
@@ -221,17 +238,30 @@ impl Execution {
         result.map(|()| values)
     }
 
+    #[cfg(any(test, feature = "tokio"))]
     pub(super) fn finish(mut self, result: Result<Value>) -> Result<Outcome> {
         self.complete(result)
     }
 
     fn complete(&mut self, result: Result<Value>) -> Result<Outcome> {
+        self.complete_with(result, |_| {})
+    }
+
+    fn complete_with(
+        &mut self,
+        result: Result<Value>,
+        shrink_extra: impl FnOnce(&CallContext),
+    ) -> Result<Outcome> {
         let result = result.map_err(|error| self.diagnose(error));
         self.release_execution();
-        let value = result?;
+        let mut value = result?;
         crate::objects::finish(&mut self.context)?;
         self.context.code_roots = None;
         self.context.host_roots = None;
+        if self.context.has_grown_strings() {
+            value.shrink_grown_strings(&self.context);
+            shrink_extra(&self.context);
+        }
         self.context.checkpoint()?;
         Ok(Outcome {
             value,
@@ -249,8 +279,10 @@ impl Execution {
     }
 
     fn release_execution(&mut self) {
+        self.context.regex_search = None;
+        self.context.regex_captures = Buffer::empty();
+        self.context.regex_literals = crate::bytecode::RegexImports::empty();
         self.context.enum_rebind = crate::enums::Rebind::default();
-        self.context.capability_names = Buffer::empty();
         self.run = None;
         self.context.random = None;
     }
@@ -274,7 +306,7 @@ pub(super) fn capture_root_locals(
 ) -> Result<()> {
     let function = frame.program.functions.at(frame.required_function()?)?;
     let mut captured = Buffer::empty();
-    for (slot, name) in function.local_names.iter().enumerate() {
+    for (slot, name) in function.local_names(&frame.program)?.iter().enumerate() {
         ctx.charge(1)?;
         if name.is_empty() || name.starts_with('\0') {
             continue;
@@ -286,4 +318,48 @@ pub(super) fn capture_root_locals(
     }
     storage.root_locals = Some(captured);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Engine, Limits};
+
+    #[test]
+    fn regex_literals_share_an_import_and_yield_its_space_under_pressure() {
+        let script = Engine::new().compile(r"/\A[a-z]{8}\z/i").unwrap();
+        let mut execution =
+            Execution::new(&script, "__main__", &[], &[], CallOptions::default()).unwrap();
+        let program = &execution.run.as_ref().unwrap().root;
+        let ctx = &mut execution.context;
+        let before = ctx.stats().retained_memory_bytes;
+        let uncached = program.regexes[0].value(ctx).unwrap();
+        let imported_bytes = ctx.stats().retained_memory_bytes - before;
+        drop(uncached);
+
+        let first = regex_literal(ctx, program, 0).unwrap();
+        let second = regex_literal(ctx, program, 0).unwrap();
+        let (Kind::Regex(first), Kind::Regex(second)) = (first.0, second.0) else {
+            panic!("expected imported regex values")
+        };
+        assert!(Arc::ptr_eq(&first, &second));
+        drop((first, second));
+
+        ctx.options.limits = Limits {
+            memory_bytes: Some(before + imported_bytes),
+            ..Limits::default()
+        };
+        let pressure = ctx.reserve(imported_bytes).unwrap();
+        assert!(ctx.regex_literals.get(0, 0).is_none());
+        drop(pressure);
+
+        let retry = regex_literal(ctx, program, 0).unwrap();
+        assert!(ctx.regex_literals.get(0, 0).is_some());
+        assert_eq!(ctx.stats().retained_memory_bytes, before + imported_bytes);
+        drop(retry);
+        let pressure = ctx.reserve(imported_bytes).unwrap();
+        assert!(ctx.regex_literals.get(0, 0).is_none());
+        drop(pressure);
+        assert_eq!(ctx.stats().retained_memory_bytes, before);
+    }
 }

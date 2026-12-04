@@ -412,7 +412,7 @@ pub(crate) fn start_method(
             collections::Lookup::Fetch,
             Some("hash.fetch key is an"),
         )? {
-            state.accumulator = Some(value);
+            state.accumulator = Some(value.clone());
             state.length = 0;
         } else {
             state.inputs.push(ctx, key)?;
@@ -520,7 +520,7 @@ impl Loop {
                     collections::Lookup::Fetch,
                     Some("hash.fetch_values key is an"),
                 )? {
-                    self.output.push(ctx, value)?;
+                    self.output.push(ctx, value.clone())?;
                     continue;
                 }
                 if !self.block {

@@ -9,7 +9,11 @@ use crate::{
         Target,
     },
 };
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    num::NonZeroUsize,
+    sync::{Arc, OnceLock},
+};
 
 mod aliases;
 mod calls;
@@ -17,7 +21,9 @@ mod errors;
 mod loops;
 mod namespaces;
 mod numeric;
+mod pools;
 mod regex;
+pub(crate) use regex::Imports as RegexImports;
 mod typing;
 
 /// An instruction. Sources are at most [`crate::syntax::MAX_SOURCE`] bytes,
@@ -104,7 +110,10 @@ pub(crate) enum Op {
     TextStart,
     TextPart,
     TextEnd(bool),
-    Hash(u32),
+    /// Builds a hash literal from `.0` key-value pairs on the stack; `.1` is
+    /// set when all keys are statically distinct strings below the index
+    /// threshold, letting the VM skip duplicate-key scans.
+    Hash(u32, bool),
     RangeStart,
     Range(bool, bool, bool),
     Index(u32),
@@ -128,6 +137,7 @@ pub(crate) enum Op {
     LoopStart {
         iterable: bool,
         expression: bool,
+        unused: bool,
         next: u32,
         end: u32,
     },
@@ -187,6 +197,10 @@ pub(crate) enum Extended {
     Shovel(CallSite, bool),
     AddressTarget(u32, bool),
     AddressStore,
+    TextStart,
+    TextPart,
+    TextEnd(bool),
+    Hash(u32, bool),
 }
 
 impl Extended {
@@ -198,8 +212,29 @@ impl Extended {
             Self::Shovel(site, last) => Op::Shovel(site, last),
             Self::AddressTarget(count, read) => Op::AddressTarget(count, read),
             Self::AddressStore => Op::AddressStore,
+            Self::TextStart => Op::TextStart,
+            Self::TextPart => Op::TextPart,
+            Self::TextEnd(symbol) => Op::TextEnd(symbol),
+            Self::Hash(count, distinct) => Op::Hash(count, distinct),
         }
     }
+}
+
+/// Returns whether a hash literal's compile-time keys are all distinct and
+/// stay below [`crate::hash::INDEX_THRESHOLD`], so the VM can build the hash
+/// directly without duplicate-key scans or extra compiler working storage.
+fn distinct_hash_keys(values: &[(crate::compilation::Bytes, Expr)]) -> bool {
+    if values.len() >= crate::hash::INDEX_THRESHOLD {
+        return false;
+    }
+    for (i, (key, _)) in values.iter().enumerate() {
+        for (other, _) in values.iter().take(i) {
+            if **key == **other {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Narrows an index to the 32 bits instructions and frames keep: a
@@ -539,8 +574,8 @@ impl Method {
 }
 
 /// A set of a function's instruction indices.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Bits(Vec<u64>);
+#[derive(Default)]
+struct Bits(Vec<u64>);
 
 impl Bits {
     fn insert(&mut self, index: usize) {
@@ -552,13 +587,27 @@ impl Bits {
             *bits |= 1 << (index % 64);
         }
     }
+}
 
-    /// Whether the set holds instruction `index`.
-    #[inline]
-    pub(crate) fn contains(&self, index: usize) -> bool {
-        self.0
-            .get(index / 64)
-            .is_some_and(|word| word & (1 << (index % 64)) != 0)
+/// Reused generation buffers for one active function or nested block.
+#[derive(Default)]
+struct Instructions {
+    code: Vec<Op>,
+    locations: Vec<u32>,
+    plain_values: Bits,
+    plain_inputs: Bits,
+}
+
+impl Instructions {
+    /// Appends a completed body. Jumps and proof bits stay relative to it.
+    fn finish(&mut self, program: &mut Program, function: &mut Function) -> Result<()> {
+        debug_assert_eq!(self.code.len(), self.locations.len());
+        debug_assert_eq!(program.instructions.len(), program.locations.len());
+        function.instructions = Span::append(&mut program.instructions, &mut self.code)?;
+        program.locations.append(&mut self.locations);
+        function.plain_values = Span::append(&mut program.bits, &mut self.plain_values.0)?;
+        function.plain_inputs = Span::append(&mut program.bits, &mut self.plain_inputs.0)?;
+        Ok(())
     }
 }
 
@@ -566,55 +615,245 @@ impl Bits {
 pub(crate) struct Function {
     pub offset: u32,
     pub private: bool,
-    pub locations: Vec<u32>,
-    pub trace_name: std::sync::Arc<str>,
     pub instance: bool,
-    pub accessor: Option<(String, bool)>,
-    pub namespace: Option<usize>,
+    pub accessor: Option<(Box<str>, bool)>,
+    namespace: Option<u32>,
     pub initializer: bool,
-    pub name: String,
-    pub params: Vec<Parameter>,
+    name: FunctionName,
+    params: Span,
     pub binds_parameters: bool,
     pub plain: bool,
     /// Where a call from checked code starts, past the prologue's parameter
     /// checks, when every parameter is a required positional one that such
-    /// a call binds directly: untyped, or typed with a type whose check the
-    /// checker proves (see [`crate::types::Type::unproven`]). Host entry
-    /// calls still run the prologue.
-    pub proven: Option<usize>,
-    pub locals: usize,
-    pub code: Vec<Op>,
+    /// a call binds directly in the first local slots: untyped, or typed with
+    /// a type whose check the checker proves (see [`crate::types::Type::unproven`]).
+    /// Host entry calls still check their arguments.
+    pub proven: Option<u32>,
+    pub locals: u32,
+    instructions: Span,
     /// Instructions whose value the checker proves plain (see
     /// [`crate::typing::Facts`]), so the scan for host methods and exported
     /// functions that would follow them is skipped: indexes, member and
     /// function calls, arguments, block parameters, `for` elements and
     /// returns.
-    pub plain_values: Bits,
+    plain_values: Span,
     /// Iterating member calls whose receiver and arguments are plain, so
     /// the values they give their block need no scan either.
-    pub plain_inputs: Bits,
+    plain_inputs: Span,
     /// Writes of an instance variable whose type the checker proves, so the
     /// runtime does not check the value against it (see
     /// [`Program::prove_instance_variables`]).
-    pub proven_ivars: Bits,
-    pub captures: Vec<Option<Capture>>,
-    pub block_arity: usize,
-    pub local_names: Vec<String>,
-    pub return_type: Option<usize>,
+    proven_ivars: Span,
+    captures: Span,
+    pub block_arity: u32,
+    local_names: Span,
+    /// The result type when needed for a return check or a property's type.
+    pub return_type: Option<u32>,
     /// The declared result type when the runtime still checks the returned
     /// value against it: an unproven type, or any result of an instance
     /// method. The checker proves the rest.
-    pub return_check: Option<usize>,
+    pub return_check: Option<u32>,
     /// Whether the function returns `nil` when its body finishes, having
     /// evaluated the last expression for effect: a function the static
     /// language compiles without `-> T` (ADR-007).
     pub returns_nil: bool,
 }
 
+#[derive(Debug, Default)]
+enum FunctionName {
+    #[default]
+    Block,
+    Unqualified(Arc<str>),
+    Qualified(Box<QualifiedName>),
+}
+
+#[derive(Debug)]
+struct QualifiedName {
+    full: Box<str>,
+    // Recursive trace frames share their diagnostic name and its memory charge.
+    trace: OnceLock<Arc<str>>,
+}
+
+impl FunctionName {
+    fn new(name: &str) -> Self {
+        if name.contains(['.', '#']) {
+            Self::Qualified(Box::new(QualifiedName {
+                full: name.into(),
+                trace: OnceLock::new(),
+            }))
+        } else {
+            Self::Unqualified(name.into())
+        }
+    }
+}
+
+/// A function's contiguous region in a program buffer.
+#[derive(Clone, Copy, Debug, Default)]
+struct Span {
+    start: u32,
+    len: u32,
+}
+
+impl Span {
+    fn new(start: usize, len: usize) -> crate::checked::Access<Self> {
+        // Keep the end representable even on a 32-bit target.
+        narrow(
+            start
+                .checked_add(len)
+                .ok_or(violation("function span overflow"))?,
+        )?;
+        Ok(Self {
+            start: narrow(start)?,
+            len: narrow(len)?,
+        })
+    }
+
+    fn append<T>(buffer: &mut Vec<T>, values: &mut Vec<T>) -> crate::checked::Access<Self> {
+        if values.is_empty() {
+            return Ok(Self::default());
+        }
+        let span = Self::new(buffer.len(), values.len())?;
+        buffer.append(values);
+        Ok(span)
+    }
+
+    fn slice<T>(self, buffer: &[T]) -> crate::checked::Access<&[T]> {
+        buffer.span(self.start as usize, self.start as usize + self.len as usize)
+    }
+
+    fn slice_mut<T>(self, buffer: &mut [T]) -> crate::checked::Access<&mut [T]> {
+        buffer.span_mut(self.start as usize, self.start as usize + self.len as usize)
+    }
+
+    #[inline]
+    fn contains_bit(self, buffer: &[u64], index: usize) -> bool {
+        let word = index / 64;
+        word < self.len as usize
+            && buffer
+                .get(self.start as usize + word)
+                .is_some_and(|bits| bits & (1 << (index % 64)) != 0)
+    }
+}
+
+impl Function {
+    /// The full declaration name, or the marker for an anonymous block.
+    pub(crate) fn name(&self) -> &str {
+        match &self.name {
+            FunctionName::Block => "<block>",
+            FunctionName::Unqualified(name) => name,
+            FunctionName::Qualified(name) => &name.full,
+        }
+    }
+
+    /// The shared unqualified name shown in stack traces.
+    pub(crate) fn trace_name(&self) -> Option<&Arc<str>> {
+        match &self.name {
+            FunctionName::Block => None,
+            FunctionName::Unqualified(name) => Some(name),
+            FunctionName::Qualified(name) => {
+                Some(name.trace.get_or_init(|| self.trace_label().into()))
+            }
+        }
+    }
+
+    /// The unqualified name used in return type errors.
+    pub(crate) fn trace_label(&self) -> &str {
+        let name = self.name();
+        name.rsplit(['.', '#']).next().unwrap_or(name)
+    }
+
+    /// The declaring namespace's index, when this function belongs to one.
+    pub(crate) fn namespace(&self) -> Option<usize> {
+        self.namespace.map(|index| index as usize)
+    }
+
+    /// The function's instructions, addressed from zero.
+    #[inline]
+    pub(crate) fn instructions<'a>(
+        &self,
+        program: &'a Program,
+    ) -> crate::checked::Access<&'a [Op]> {
+        self.instructions.slice(&program.instructions)
+    }
+
+    /// The source offset at an instruction, if it exists.
+    pub(crate) fn location(&self, program: &Program, ip: usize) -> Option<u32> {
+        self.instructions
+            .slice(&program.locations)
+            .ok()?
+            .get(ip)
+            .copied()
+    }
+
+    /// The function's formal parameters in declaration order.
+    pub(crate) fn params<'a>(
+        &self,
+        program: &'a Program,
+    ) -> crate::checked::Access<&'a [Parameter]> {
+        self.params.slice(&program.params)
+    }
+
+    /// The number of formal parameters.
+    pub(crate) fn parameter_count(&self) -> usize {
+        self.params.len as usize
+    }
+
+    /// The function's local names in slot order.
+    pub(crate) fn local_names<'a>(
+        &self,
+        program: &'a Program,
+    ) -> crate::checked::Access<&'a [String]> {
+        self.local_names.slice(&program.local_names)
+    }
+
+    /// The outer binding of a captured local, if any.
+    pub(crate) fn capture(&self, program: &Program, slot: usize) -> Option<Capture> {
+        if slot >= self.captures.len as usize {
+            return None;
+        }
+        program
+            .captures
+            .get(self.captures.start as usize + slot)
+            .copied()
+            .flatten()
+    }
+
+    /// Whether the checker proved the instruction's value plain.
+    #[inline]
+    pub(crate) fn plain_value(&self, program: &Program, ip: usize) -> bool {
+        self.plain_values.contains_bit(&program.bits, ip)
+    }
+
+    /// Whether the checker proved the instruction's block inputs plain.
+    #[inline]
+    pub(crate) fn plain_input(&self, program: &Program, ip: usize) -> bool {
+        self.plain_inputs.contains_bit(&program.bits, ip)
+    }
+
+    /// Whether the checker proved this instance variable write.
+    #[inline]
+    pub(crate) fn proven_ivar(&self, program: &Program, ip: usize) -> bool {
+        self.proven_ivars.contains_bit(&program.bits, ip)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Capture {
-    pub depth: usize,
-    pub slot: usize,
+    // A parent is at least one hop away, leaving zero for an absent capture.
+    hops: std::num::NonZeroU32,
+    slot: u32,
+}
+
+impl Capture {
+    /// The number of parent frames to walk to the binding.
+    pub(crate) fn hops(self) -> u32 {
+        self.hops.get()
+    }
+
+    /// The captured local's slot in its declaring frame.
+    pub(crate) fn slot(self) -> usize {
+        self.slot as usize
+    }
 }
 #[derive(Debug)]
 pub(crate) struct Program {
@@ -623,7 +862,7 @@ pub(crate) struct Program {
     pub source: crate::source::Source,
     pub namespaces: Vec<std::sync::Arc<crate::namespace::Definition>>,
     pub type_guards: Vec<Vec<String>>,
-    pub types: Vec<crate::types::Type>,
+    pub types: Box<[crate::types::Type]>,
     /// The instance variables each class declares, with their types, by
     /// namespace index.
     pub ivars: HashMap<usize, Vec<(String, usize)>>,
@@ -634,6 +873,12 @@ pub(crate) struct Program {
     pub declaration_names: HashMap<String, usize>,
     pub globals: Vec<(Global, Value)>,
     pub functions: Vec<Function>,
+    instructions: Vec<Op>,
+    locations: Vec<u32>,
+    params: Vec<Parameter>,
+    local_names: Vec<String>,
+    captures: Vec<Option<Capture>>,
+    bits: Vec<u64>,
     pub constants: Vec<Value>,
     /// Compiled literal code, or a pattern error deferred until evaluation.
     pub regexes: Vec<regex::Literal>,
@@ -646,7 +891,7 @@ pub(crate) struct Program {
     shared_slots: HashMap<(bool, crate::value::Bytes), usize>,
     pub names: HashMap<String, usize>,
     pub hosts: Vec<String>,
-    pub members: Vec<String>,
+    pub members: pools::MemberNames,
     /// The class each `raise` names ([`Op::RaiseStart`]): its name index,
     /// and the slot of a local that may shadow it.
     pub raises: Vec<(usize, Option<usize>)>,
@@ -764,7 +1009,7 @@ pub(crate) fn compile_parsed(
         source: crate::source::Source::compile(source, work)?,
         namespaces: Vec::new(),
         type_guards: Vec::new(),
-        types: Vec::new(),
+        types: Box::default(),
         ivars: HashMap::new(),
         field_layouts: HashMap::new(),
         declarations,
@@ -772,13 +1017,19 @@ pub(crate) fn compile_parsed(
         declaration_names,
         globals: Vec::new(),
         functions: Vec::new(),
+        instructions: Vec::new(),
+        locations: Vec::new(),
+        params: Vec::new(),
+        local_names: Vec::new(),
+        captures: Vec::new(),
+        bits: Vec::new(),
         constants: Vec::new(),
         regexes: Vec::new(),
         shared: Vec::new(),
         shared_slots: HashMap::new(),
         names,
         hosts,
-        members: Vec::new(),
+        members: pools::MemberNames::default(),
         raises: Vec::new(),
         selections: Vec::new(),
         extended: Vec::new(),
@@ -789,14 +1040,28 @@ pub(crate) fn compile_parsed(
             || parsed.modules.iter().any(|module| module.name == name)
     };
     let mut typing = typing::Typing::new(parsed.additions, &parsed.modules, declared, work)?;
+    let mut members = pools::Members::default();
+    let mut types = pools::Types::default();
     for module in parsed.modules {
-        program.register_module(module, "", &mut defs, &mut contexts, &mut typing, work)?;
+        program.register_module(
+            module,
+            &mut defs,
+            &mut contexts,
+            &mut typing,
+            &mut types,
+            work,
+        )?;
     }
+    // Only named definitions have formal parameters. Their total is known
+    // before any bytecode is emitted, including generated namespace methods.
+    program.params = Vec::with_capacity(defs.iter().map(|def| def.params.len()).sum());
     program.functions = (0..defs.len()).map(|_| Function::default()).collect();
     // The locals each function's `begin`s have their handlers reset, which
     // the program keeps: charged until the whole program is compiled, not
     // only until each function is.
     let mut handler_locals = None;
+    let mut instructions = Instructions::default();
+    let mut scratch = Vec::new();
     for (index, def) in defs.into_iter().enumerate() {
         work.bytes(def.name.len())?;
         let mut binds_parameters = false;
@@ -808,6 +1073,7 @@ pub(crate) fn compile_parsed(
             plain &= param.kind == ParamKind::Positional;
         }
         plain &= !binds_parameters;
+        let params_start = program.params.len();
         let compiling = Compiling::new(Compiler {
             work,
             facts,
@@ -815,21 +1081,22 @@ pub(crate) fn compile_parsed(
             namespace: contexts.at(index)?.0,
             instance: contexts.at(index)?.2,
             program: &mut program,
+            members: &mut members,
+            types: &mut types,
             block: None,
             typed: Table::new(),
             outer_typed: Buffer::new(),
             locals: Table::new(),
             slots: 0,
-            code: Vec::new(),
-            plain_values: Bits::default(),
-            plain_inputs: Bits::default(),
-            locations: Vec::new(),
+            instructions: std::mem::take(&mut instructions),
+            scratch: &mut scratch,
             offset: def.offset,
             parameters: Table::new(),
             loop_bindings: Buffer::new(),
             outer: Buffer::new(),
             reads: Table::new(),
             assigned: Table::new(),
+            handler_depth: 0,
             handler_locals: None,
         });
         let additions = Additions {
@@ -841,12 +1108,12 @@ pub(crate) fn compile_parsed(
             prologue: typing.prologues.get(&index).map_or(&[], Vec::as_slice),
         };
         compiling.run(Call::Function(&def, binds_parameters, additions))?;
-        let params = compiling.params.take();
         let proven = compiling.proven.take();
         let mut c = compiling.compiler.into_inner();
         crate::budget::Charge::merge(&mut handler_locals, c.handler_locals.take());
         let finish = c.emit(Op::Finish);
-        *c.locations.at_mut(finish)? = def.body.last().map_or(def.offset, |stmt| stmt.offset);
+        *c.instructions.locations.at_mut(finish)? =
+            def.body.last().map_or(def.offset, |stmt| stmt.offset);
         // The top level, a namespace body and an accessor keep their
         // value; a getter returns it explicitly anyway.
         let returns_nil = index != 0
@@ -855,75 +1122,87 @@ pub(crate) fn compile_parsed(
             && !contexts.at(index)?.1;
         let plain_finish = returns_nil || c.plain_result(&def.body);
         c.mark_plain(finish, plain_finish);
-        let return_type = def
-            .return_type
-            .as_ref()
-            .map(|ty| c.annotation(ty))
-            .transpose()?;
         // A method may return an instance variable its class never assigned,
         // which reads as nil whatever its declared type, so a method keeps
         // its result check unless the checker proves its class assigns every
         // variable before any method can read it.
         let unassigned = contexts.at(index)?.2 && !facts.proven_result(&def);
-        let return_check = match return_type {
-            Some(ty)
-                if facts.keep_type_checks || unassigned || c.program.types.at(ty)?.unproven() =>
-            {
-                Some(ty)
+        let (return_type, return_check) = match &def.return_type {
+            Some(ty) => {
+                let ty = c.compile_type(ty)?;
+                let check = unassigned || c.needs_check(&ty);
+                let slot = if check || def.accessor.is_some() {
+                    Some(c.types.intern(ty)?)
+                } else {
+                    None
+                };
+                (slot, slot.filter(|_| check))
             }
-            _ => None,
+            None => (None, None),
         };
-        debug_assert_eq!(c.code.len(), c.locations.len());
-        let function = Function {
+        let params = Span::new(params_start, c.program.params.len() - params_start)?;
+        let names = append_local_names(&mut c.program.local_names, &c.locals, c.slots, work)?;
+        let mut function = Function {
             offset: def.offset,
             private: def.private,
-            locations: c.locations,
-            trace_name: def
-                .name
-                .rsplit(['.', '#'])
-                .next()
-                .ok_or(violation("function must have a trace name"))?
-                .into(),
             instance: contexts.at(index)?.2,
             accessor: def
                 .accessor
-                .map(|(name, setter)| (name.into_string(), setter)),
-            namespace: contexts.at(index)?.0,
+                .map(|(name, setter)| (name.into_string().into_boxed_str(), setter)),
+            namespace: contexts.at(index)?.0.map(narrow).transpose()?,
             initializer: contexts.at(index)?.1,
-            name: def.name.into_string(),
+            name: FunctionName::new(&def.name),
             params,
             binds_parameters,
             plain,
-            proven,
-            locals: c.slots,
-            local_names: local_names(&c.locals, c.slots, work)?,
-            code: c.code,
-            plain_values: c.plain_values,
-            plain_inputs: c.plain_inputs,
-            proven_ivars: Bits::default(),
-            captures: Vec::new(),
-            block_arity: 0,
+            proven: proven.map(narrow).transpose()?,
+            locals: narrow(c.slots)?,
+            local_names: names,
             returns_nil,
-            return_type,
-            return_check,
+            return_type: return_type.map(narrow).transpose()?,
+            return_check: return_check.map(narrow).transpose()?,
+            ..Function::default()
         };
+        c.instructions.finish(c.program, &mut function)?;
+        instructions = c.instructions;
         *program.functions.at_mut(index)? = function;
     }
     program.shared_slots = HashMap::new();
-    loops::discarded(&mut program.functions, &mut program.extended);
+    program.members = members.finish();
+    program.types = types.finish();
+    loops::discarded(&mut program)?;
+    let plain_bits_end = program.bits.len();
     program.prove_instance_variables(work)?;
     if facts.keep_type_checks {
         for function in &mut program.functions {
             work.checkpoint()?;
             work.charge(1)?;
-            function.proven_ivars = Bits::default();
+            function.proven_ivars = Span::default();
         }
+        program.bits.truncate(plain_bits_end);
     }
+    program.instructions.shrink_to_fit();
+    program.locations.shrink_to_fit();
+    program.local_names.shrink_to_fit();
+    program.captures.shrink_to_fit();
+    program.bits.shrink_to_fit();
     work.checkpoint()?;
     Ok(program)
 }
 
 impl Program {
+    /// Borrows a function's instructions for a test that rewrites bytecode.
+    #[cfg(test)]
+    pub(crate) fn instructions_mut(
+        &mut self,
+        function: usize,
+    ) -> crate::checked::Access<&mut [Op]> {
+        self.functions
+            .at(function)?
+            .instructions
+            .slice_mut(&mut self.instructions)
+    }
+
     /// Marks the writes of instance variables in each class's methods whose
     /// check the checker proves: an instance variable whose declared or
     /// accessor type is absent, or is a type the checker proves (see
@@ -935,11 +1214,11 @@ impl Program {
             work.checkpoint()?;
             work.charge(1)?;
             let function = self.functions.at(index)?;
-            let (true, Some(class)) = (function.instance, function.namespace) else {
+            let (true, Some(class)) = (function.instance, function.namespace()) else {
                 continue;
             };
             let mut proven = Bits::default();
-            for (ip, op) in function.code.iter().enumerate() {
+            for (ip, op) in function.instructions(self)?.iter().enumerate() {
                 work.charge(1)?;
                 let (Op::NamespaceStore(name)
                 | Op::NamespaceAddress(name, _)
@@ -960,15 +1239,17 @@ impl Program {
                     proven.insert(ip);
                 }
             }
-            self.functions.at_mut(index)?.proven_ivars = proven;
+            let instructions = function.instructions;
+            self.functions.at_mut(index)?.proven_ivars =
+                Span::append(&mut self.bits, &mut proven.0)?;
             let layout = self.field_layouts.get(&class).ok_or(violation(
                 "a class with instance variables has no field layout",
             ))?;
-            for op in &mut self.functions.at_mut(index)?.code {
+            for op in instructions.slice_mut(&mut self.instructions)? {
                 work.checkpoint()?;
                 work.charge(1)?;
                 let name = match *op {
-                    Op::BindIvar(name, _) => self.members.at(name as usize)?.as_str(),
+                    Op::BindIvar(name, _) => self.members.at(name as usize)?,
                     Op::NamespaceVariable(name, _)
                     | Op::NamespaceStore(name)
                     | Op::NamespaceAddress(name, _) => {
@@ -1038,19 +1319,20 @@ impl Program {
         }
         if let Some(setter) = setter {
             let function = self.functions.at(setter)?;
+            let params = function.params(self)?;
             return Ok(function
                 .accessor
                 .as_ref()
-                .filter(|(field, setter)| field == name && *setter)
-                .and_then(|_| function.params.first().and_then(|param| param.ty)));
+                .filter(|(field, setter)| field.as_ref() == name && *setter)
+                .and_then(|_| params.first().and_then(|param| param.ty)));
         }
         Ok(getter.and_then(|getter| {
             let function = self.functions.get(getter)?;
             function
                 .accessor
                 .as_ref()
-                .filter(|(field, setter)| field == name && !setter)
-                .and(function.return_type)
+                .filter(|(field, setter)| field.as_ref() == name && !setter)
+                .and(function.return_type.map(|ty| ty as usize))
         }))
     }
 }
@@ -1076,18 +1358,21 @@ fn same_name(work: &dyn crate::compilation::Work, left: &str, right: &str) -> Re
     Ok(true)
 }
 
-fn local_names(
+fn append_local_names(
+    names: &mut Vec<String>,
     locals: &Table<usize>,
     slots: usize,
     work: &dyn crate::compilation::Work,
-) -> Result<Vec<String>> {
+) -> Result<Span> {
     work.charge(slots)?;
-    let mut names = vec![String::new(); slots];
+    let span = Span::new(names.len(), slots)?;
+    names.resize_with(names.len() + slots, String::new);
+    let names = span.slice_mut(names)?;
     for (name, &index) in locals.iter(work)? {
         work.bytes(name.len())?;
         *names.at_mut(index)? = name.as_str().to_owned();
     }
-    Ok(names)
+    Ok(span)
 }
 
 fn expanded(args: &[Argument], work: &dyn crate::compilation::Work) -> Result<bool> {
@@ -1109,27 +1394,29 @@ struct Compiler<'a> {
     instance: bool,
     namespace: Option<usize>,
     program: &'a mut Program,
+    members: &'a mut pools::Members,
+    types: &'a mut pools::Types,
     /// The declared block of the function being generated, which each
     /// `yield` in it and its blocks is checked against.
     block: Option<BlockContract>,
-    /// The declared type and check subject of each typed local.
-    typed: Table<(usize, usize)>,
+    /// Each typed local's runtime check, including bindings with a proven type.
+    typed: Table<Option<TypeCheck>>,
     /// The typed locals of each enclosing scope, parallel to `outer`.
-    outer_typed: Buffer<Table<(usize, usize)>>,
+    outer_typed: Buffer<Table<Option<TypeCheck>>>,
     locals: Table<usize>,
     slots: usize,
-    code: Vec<Op>,
-    /// The generated code's [`Function::plain_values`].
-    plain_values: Bits,
-    /// The generated code's [`Function::plain_inputs`].
-    plain_inputs: Bits,
-    locations: Vec<u32>,
+    instructions: Instructions,
+    /// Completed bodies leave their empty buffers here for the next scope.
+    scratch: &'a mut Vec<Instructions>,
     offset: u32,
     parameters: Table<()>,
     loop_bindings: Buffer<Buffer<usize>>,
     outer: Buffer<Table<usize>>,
     reads: Table<()>,
     assigned: Table<()>,
+    /// Enclosing `begin`/`rescue`/`ensure` handlers in the current function that
+    /// could still observe this function's own locals if a later subexpression raises.
+    handler_depth: usize,
     /// The reservation of the locals each `begin`'s handlers reset, which
     /// the generated code keeps. Nested `begin`s each list the locals of
     /// every level inside them, so the lists can grow with the square of
@@ -1140,29 +1427,38 @@ struct Compiler<'a> {
 /// A declared block's argument and result types, each with its check
 /// subject. Without a result type the block's value is discarded.
 struct BlockContract {
-    params: Vec<(usize, usize)>,
-    result: Option<(usize, usize)>,
+    params: Vec<Option<TypeCheck>>,
+    result: BlockResult,
+}
+
+#[derive(Clone, Copy)]
+enum BlockResult {
+    Discard,
+    Keep(Option<TypeCheck>),
+}
+
+#[derive(Clone, Copy)]
+struct TypeCheck {
+    ty: usize,
+    // One-based so an optional check takes two words in the metered local table.
+    subject: NonZeroUsize,
 }
 
 /// The state of the function being generated, set aside while a nested block
 /// is generated in its place.
 struct Scope {
-    typed: Table<(usize, usize)>,
-    outer_typed: Buffer<Table<(usize, usize)>>,
+    typed: Table<Option<TypeCheck>>,
+    outer_typed: Buffer<Table<Option<TypeCheck>>>,
     locals: Table<usize>,
     slots: usize,
-    code: Vec<Op>,
-    /// The generated code's [`Function::plain_values`].
-    plain_values: Bits,
-    /// The generated code's [`Function::plain_inputs`].
-    plain_inputs: Bits,
-    locations: Vec<u32>,
+    instructions: Instructions,
     offset: u32,
     parameters: Table<()>,
     loop_bindings: Buffer<Buffer<usize>>,
     outer: Buffer<Table<usize>>,
     reads: Table<()>,
     assigned: Table<()>,
+    handler_depth: usize,
 }
 
 // A syntax item still to visit, walked on an explicit stack because syntax
@@ -1374,7 +1670,11 @@ impl Compiler<'_> {
     fn outer_binding(&self, name: &str) -> Result<Option<Capture>> {
         for (depth, scope) in self.outer.iter().enumerate() {
             if let Some(&slot) = scope.get(self.work, name)? {
-                return Ok(Some(Capture { depth, slot }));
+                return Ok(Some(Capture {
+                    hops: std::num::NonZeroU32::new(narrow(depth + 1)?)
+                        .ok_or(violation("capture must have a parent scope"))?,
+                    slot: narrow(slot)?,
+                }));
             }
         }
         Ok(None)
@@ -1469,6 +1769,10 @@ impl Compiler<'_> {
             Op::Shovel(site, last) => Some(Extended::Shovel(site, last)),
             Op::AddressTarget(count, read) => Some(Extended::AddressTarget(count, read)),
             Op::AddressStore => Some(Extended::AddressStore),
+            Op::TextStart => Some(Extended::TextStart),
+            Op::TextPart => Some(Extended::TextPart),
+            Op::TextEnd(symbol) => Some(Extended::TextEnd(symbol)),
+            Op::Hash(count, distinct) => Some(Extended::Hash(count, distinct)),
             _ => None,
         };
         let op = if let Some(extended) = extended {
@@ -1478,9 +1782,9 @@ impl Compiler<'_> {
         } else {
             op
         };
-        let pos = self.code.len();
-        self.code.push(op);
-        self.locations.push(self.offset);
+        let pos = self.instructions.code.len();
+        self.instructions.code.push(op);
+        self.instructions.locations.push(self.offset);
         pos
     }
     /// Emits unary operator `op`.
@@ -1496,7 +1800,7 @@ impl Compiler<'_> {
         Ok(self.emit(Op::Binary(operator, false)))
     }
     fn patch(&mut self, pos: usize, target: usize) -> crate::checked::Access<()> {
-        match self.code.get_mut(pos) {
+        match self.instructions.code.get_mut(pos) {
             Some(
                 Op::RaiseStart(_, n)
                 | Op::Jump(n)
@@ -1668,13 +1972,13 @@ impl Compiler<'_> {
             self.emit(Op::Unbound(site.name, receiving));
         }
         if let Some(constant) = constant {
-            self.patch(constant, self.code.len())?;
+            self.patch(constant, self.instructions.code.len())?;
         }
         if let Some(ambient) = ambient {
-            self.patch(ambient, self.code.len())?;
+            self.patch(ambient, self.instructions.code.len())?;
         }
         if let Some(file) = file {
-            self.patch(file, self.code.len())?;
+            self.patch(file, self.instructions.code.len())?;
         }
         Ok(())
     }
@@ -1726,40 +2030,55 @@ impl Compiler<'_> {
         Ok(())
     }
     fn call_site(&mut self, name: &str, auto: bool) -> crate::checked::Access<CallSite> {
-        let index = self.program.members.len();
-        self.program.members.push(name.to_owned());
         Ok(CallSite {
-            name: narrow(index)?,
+            name: self.members.intern(name)?,
             method: Method::parse(name),
             iteration: crate::iteration::MethodKind::parse(name),
             auto,
             scope: false,
         })
     }
-    fn annotation(&mut self, ty: &crate::compilation::Type) -> Result<usize> {
-        let index = self.program.types.len();
+    fn compile_type(&self, ty: &crate::compilation::Type) -> Result<crate::types::Type> {
         let scope = aliases::scope(&self.program.namespaces, self.namespace);
-        let compiled = self.aliases.compile(scope, ty, self.work)?;
-        self.program.types.push(compiled);
-        Ok(index)
+        self.aliases.compile(scope, ty, self.work)
     }
-    /// Adds the subject a value check names in its failure, such as
-    /// `local variable count`.
-    fn subject(&mut self, parts: &[&str]) -> Result<usize> {
+    fn annotation(&mut self, ty: &crate::compilation::Type) -> Result<usize> {
+        let ty = self.compile_type(ty)?;
+        Ok(self.types.intern(ty)?)
+    }
+    fn needs_check(&self, ty: &crate::types::Type) -> bool {
+        self.facts.keep_type_checks || ty.unproven()
+    }
+    fn subject_text(&self, parts: &[&str]) -> Result<Buffer<u8>> {
         let mut text = Buffer::new();
         for part in parts {
             text.extend_from_slice(self.work, part.as_bytes())?;
         }
-        let index = self.program.constants.len();
-        self.program.constants.push(Value::bytes_from_slice(&text));
-        Ok(index)
+        Ok(text)
     }
-    /// The declared type and check subject of a typed local visible here.
-    fn local_type(&self, name: &str) -> Result<Option<(usize, usize)>> {
+    /// Retains check operands only for checks the VM can execute.
+    fn type_check(&mut self, ty: crate::types::Type, parts: &[&str]) -> Result<Option<TypeCheck>> {
+        // Build the label for the compilation work it accounts for even if
+        // the checker proved the type and there will be no runtime diagnostic.
+        let text = self.subject_text(parts)?;
+        if !self.needs_check(&ty) {
+            return Ok(None);
+        }
+        let ty = self.types.intern(ty)?;
+        Ok(Some(self.check_operands(ty, &text)?))
+    }
+    fn check_operands(&mut self, ty: usize, text: &[u8]) -> crate::checked::Access<TypeCheck> {
+        let subject = NonZeroUsize::new(self.program.constants.len() + 1)
+            .ok_or(violation("type check subject index overflow"))?;
+        self.program.constants.push(Value::bytes_from_slice(text));
+        Ok(TypeCheck { ty, subject })
+    }
+    /// Finds a typed binding and its check, which may have been proved.
+    fn local_type(&self, name: &str) -> Result<Option<&Option<TypeCheck>>> {
         if self.typed.is_empty() && self.outer_typed.is_empty() {
             return Ok(None);
         }
-        if let Some(&typed) = self.typed.get(self.work, name)? {
+        if let Some(typed) = self.typed.get(self.work, name)? {
             return Ok(Some(typed));
         }
         if self.parameters.contains(self.work, name)? {
@@ -1768,8 +2087,8 @@ impl Compiler<'_> {
         let Some(capture) = self.outer_binding(name)? else {
             return Ok(None);
         };
-        Ok(match self.outer_typed.get(capture.depth) {
-            Some(typed) => typed.get(self.work, name)?.copied(),
+        Ok(match self.outer_typed.get((capture.hops() - 1) as usize) {
+            Some(typed) => typed.get(self.work, name)?,
             None => None,
         })
     }
@@ -1796,7 +2115,7 @@ impl Compiler<'_> {
     /// Records that the value instruction `ip` leaves is plain.
     fn mark_plain(&mut self, ip: usize, plain: bool) {
         if plain {
-            self.plain_values.insert(ip);
+            self.instructions.plain_values.insert(ip);
         }
     }
     /// Whether the value `body`'s statements leave is plain, as far as the
@@ -1810,21 +2129,18 @@ impl Compiler<'_> {
             Some(_) => false,
         }
     }
-    /// Checks the value on top of the stack against `ty`, naming it by
-    /// `subject`, unless the checker proves the check (see
-    /// [`crate::types::Type::unproven`]).
-    fn check(&mut self, ty: usize, subject: usize) -> crate::checked::Access<()> {
-        // A type the table lacks is checked, so the VM reports the bug.
-        if self.facts.keep_type_checks || self.program.types.get(ty).is_none_or(|ty| ty.unproven())
-        {
-            self.emit(Op::Check(narrow(ty)?, narrow(subject)?));
-        }
+    /// Checks the value on top of the stack using the retained operands.
+    fn check(&mut self, check: TypeCheck) -> crate::checked::Access<()> {
+        self.emit(Op::Check(
+            narrow(check.ty)?,
+            narrow(check.subject.get() - 1)?,
+        ));
         Ok(())
     }
     /// Checks a value stored into `name` when it is a typed local.
     fn check_local(&mut self, name: &str) -> Result<()> {
-        if let Some((ty, subject)) = self.local_type(name)? {
-            self.check(ty, subject)?;
+        if let Some(&Some(check)) = self.local_type(name)? {
+            self.check(check)?;
         }
         Ok(())
     }
@@ -1888,21 +2204,20 @@ impl Compiler<'_> {
                 outer_typed.push(self.work, scope.copy(self.work)?)?;
             }
         }
+        let instructions = self.scratch.pop().unwrap_or_default();
         Ok(self.swap_scope(Scope {
             typed: Table::new(),
             outer_typed,
             locals: Table::new(),
             slots: 0,
-            code: Vec::new(),
-            plain_values: Bits::default(),
-            plain_inputs: Bits::default(),
-            locations: Vec::new(),
+            instructions,
             offset: self.offset,
             parameters: Table::new(),
             loop_bindings: Buffer::new(),
             outer,
             reads: Table::new(),
             assigned: Table::new(),
+            handler_depth: 0,
         }))
     }
     fn swap_scope(&mut self, mut scope: Scope) -> Scope {
@@ -1910,46 +2225,53 @@ impl Compiler<'_> {
         std::mem::swap(&mut self.outer_typed, &mut scope.outer_typed);
         std::mem::swap(&mut self.locals, &mut scope.locals);
         std::mem::swap(&mut self.slots, &mut scope.slots);
-        std::mem::swap(&mut self.code, &mut scope.code);
-        std::mem::swap(&mut self.plain_values, &mut scope.plain_values);
-        std::mem::swap(&mut self.plain_inputs, &mut scope.plain_inputs);
-        std::mem::swap(&mut self.locations, &mut scope.locations);
+        std::mem::swap(&mut self.instructions, &mut scope.instructions);
         std::mem::swap(&mut self.offset, &mut scope.offset);
         std::mem::swap(&mut self.parameters, &mut scope.parameters);
         std::mem::swap(&mut self.loop_bindings, &mut scope.loop_bindings);
         std::mem::swap(&mut self.outer, &mut scope.outer);
         std::mem::swap(&mut self.reads, &mut scope.reads);
         std::mem::swap(&mut self.assigned, &mut scope.assigned);
+        std::mem::swap(&mut self.handler_depth, &mut scope.handler_depth);
         scope
     }
     // Finish the block generated since `begin_block` and restore its parent.
     fn finish_block(&mut self, parent: Scope, block_arity: usize) -> Result<usize> {
-        let mut captures = vec![None; self.slots];
+        let start = self.program.captures.len();
+        let mut len = 0;
         for (name, &slot) in self.locals.iter(self.work)? {
             self.work.bytes(name.len())?;
             if name.starts_with('\0') {
                 continue;
             }
-            *captures.at_mut(slot)? = self.outer_binding(name)?;
+            if let Some(capture) = self.outer_binding(name)? {
+                if slot >= len {
+                    len = slot + 1;
+                    self.program.captures.resize(start + len, None);
+                }
+                *self.program.captures.at_mut(start + slot)? = Some(capture);
+            }
         }
-        let local_names = local_names(&self.locals, self.slots, self.work)?;
-        let child = self.swap_scope(parent);
-        let function = Function {
+        let captures = Span::new(start, len)?;
+        let local_names = append_local_names(
+            &mut self.program.local_names,
+            &self.locals,
+            self.slots,
+            self.work,
+        )?;
+        let mut child = self.swap_scope(parent);
+        let mut function = Function {
             offset: self.offset,
-            locations: child.locations,
-            trace_name: "<block>".into(),
             instance: self.instance,
-            namespace: self.namespace,
-            name: "<block>".into(),
-            locals: child.slots,
+            namespace: self.namespace.map(narrow).transpose()?,
+            locals: narrow(child.slots)?,
             local_names,
-            code: child.code,
-            plain_values: child.plain_values,
-            plain_inputs: child.plain_inputs,
             captures,
-            block_arity,
+            block_arity: narrow(block_arity)?,
             ..Function::default()
         };
+        child.instructions.finish(self.program, &mut function)?;
+        self.scratch.push(child.instructions);
         let index = self.program.functions.len();
         self.program.functions.push(function);
         Ok(index)
@@ -1982,7 +2304,6 @@ struct Compiling<'a, 'x> {
     work: &'a dyn crate::compilation::Work,
     compiler: Shared<Compiler<'a>>,
     tasks: Tasks<Call<'x>, ()>,
-    params: Shared<Vec<Parameter>>,
     /// The function's [`Function::proven`] start, once its prologue is generated.
     proven: Shared<Option<usize>>,
 }
@@ -1993,7 +2314,6 @@ impl<'a, 'x> Compiling<'a, 'x> {
             work: compiler.work,
             compiler: Shared::new(compiler),
             tasks: Tasks::new(),
-            params: Shared::new(Vec::new()),
             proven: Shared::new(None),
         }
     }
@@ -2078,17 +2398,19 @@ impl<'a, 'x> Compiling<'a, 'x> {
             let mut c = self.c();
             let mut params = Vec::with_capacity(block.params.len());
             for (index, ty) in block.params.iter().enumerate() {
-                let ty = c.annotation(ty)?;
-                let subject = c.subject(&["yield argument ", &(index + 1).to_string()])?;
-                params.push((ty, subject));
+                let ty = c.compile_type(ty)?;
+                params.push(c.type_check(ty, &["yield argument ", &(index + 1).to_string()])?);
             }
             let result = match &block.result {
-                Some(ty) => Some((c.annotation(ty)?, c.subject(&["block result"])?)),
-                None => None,
+                Some(ty) => {
+                    let ty = c.compile_type(ty)?;
+                    BlockResult::Keep(c.type_check(ty, &["block result"])?)
+                }
+                None => BlockResult::Discard,
             };
             c.block = Some(BlockContract { params, result });
         }
-        let mut params = Vec::new();
+        let params_start = self.c().program.params.len();
         for (i, param) in def.params.iter().enumerate() {
             let (ty, bind) = {
                 let mut c = self.c();
@@ -2107,7 +2429,8 @@ impl<'a, 'x> Compiling<'a, 'x> {
                 // The checker proves most defaults' types.
                 let checked = match ty {
                     Some(ty) => {
-                        self.c().facts.keep_type_checks || self.c().program.types.at(ty)?.unproven()
+                        let c = self.c();
+                        c.needs_check(c.types.get(ty)?)
                     }
                     None => false,
                 };
@@ -2127,7 +2450,7 @@ impl<'a, 'x> Compiling<'a, 'x> {
                 c.emit(Op::Pop);
             }
             if let Some(bind) = bind {
-                let end = c.code.len();
+                let end = c.instructions.code.len();
                 c.patch(bind, end)?;
             }
             if c.instance {
@@ -2137,7 +2460,7 @@ impl<'a, 'x> Compiling<'a, 'x> {
                 }
             }
             c.parameters.insert(work, param.name.clone(), ())?;
-            params.push(Parameter {
+            c.program.params.push(Parameter {
                 name: param.name.as_str().to_owned(),
                 kind: param.kind,
                 default: param.default.is_some(),
@@ -2151,32 +2474,42 @@ impl<'a, 'x> Compiling<'a, 'x> {
                 c.emit(Op::BindEnd);
             }
             let mut direct = additions.prologue.is_empty();
-            for (param, compiled) in def.params.iter().zip(&params) {
+            for (index, (param, compiled)) in def
+                .params
+                .iter()
+                .zip(c.program.params.tail(params_start)?)
+                .enumerate()
+            {
                 work.checkpoint()?;
                 work.charge(1)?;
                 let proven_type = match compiled.ty {
-                    Some(ty) => !c.program.types.at(ty)?.unproven(),
+                    Some(ty) => !c.types.get(ty)?.unproven(),
                     None => true,
                 };
                 direct &= param.kind == ParamKind::Positional
+                    && compiled.slot == index
                     && param.default.is_none()
                     && !(c.instance && param.ivar.is_some())
                     && proven_type;
             }
-            self.proven.replace(direct.then_some(c.code.len()));
+            self.proven
+                .replace(direct.then_some(c.instructions.code.len()));
             if c.facts.keep_type_checks {
-                for param in &params {
-                    if let Some(ty) = param.ty {
-                        let subject = c.subject(&["parameter ", &param.name])?;
-                        c.emit(Op::Load(narrow(param.slot)?));
-                        c.check(ty, subject)?;
+                for (index, param) in def.params.iter().enumerate() {
+                    let compiled = c.program.params.at(params_start + index)?;
+                    if let Some(ty) = compiled.ty {
+                        let slot = narrow(compiled.slot)?;
+                        let text = c.subject_text(&["parameter ", &param.name])?;
+                        let check = c.check_operands(ty, &text)?;
+                        drop(text);
+                        c.emit(Op::Load(slot));
+                        c.check(check)?;
                         c.emit(Op::Pop);
                     }
                 }
             }
             c.declare(&def.body)?;
         }
-        *self.params.borrow_mut() = params;
         self.block(&def.body).await
     }
 
@@ -2241,34 +2574,35 @@ impl<'a, 'x> Compiling<'a, 'x> {
         Ok(())
     }
 
-    async fn assignment_rhs(&self, target: &'x Target, values: &[&'x Expr]) -> Result<()> {
-        let slots = {
-            let mut c = self.c();
-            let work = c.work;
-            work.charge(1)?;
-            let mut names = Buffer::new();
-            target_names(target, &mut names, work)?;
-            let mut calls = Table::new();
-            for value in values {
-                call_names(value, &mut calls, work)?;
-            }
-            let mut seen = Table::new();
-            let mut slots = Buffer::new();
-            for name in names {
-                if let Some(&slot) = c.locals.get(work, name)? {
-                    if calls.contains(work, name)? && seen.insert(work, name.clone(), ())?.is_none()
-                    {
-                        slots.push(work, slot)?;
-                    }
+    fn begin_assignment_rhs(&self, target: &'x Target, values: &[&'x Expr]) -> Result<usize> {
+        let mut c = self.c();
+        let work = c.work;
+        work.charge(1)?;
+        let mut names = Buffer::new();
+        target_names(target, &mut names, work)?;
+        let mut calls = Table::new();
+        for value in values {
+            call_names(value, &mut calls, work)?;
+        }
+        let mut seen = Table::new();
+        let mut slots = Buffer::new();
+        for name in names {
+            if let Some(&slot) = c.locals.get(work, name)? {
+                if calls.contains(work, name)? && seen.insert(work, name.clone(), ())?.is_none() {
+                    slots.push(work, slot)?;
                 }
             }
-            drop(calls);
-            drop(seen);
-            for &slot in &slots {
-                c.emit(Op::Bypass(narrow(slot)?));
-            }
-            slots.len()
-        };
+        }
+        drop(calls);
+        drop(seen);
+        for &slot in &slots {
+            c.emit(Op::Bypass(narrow(slot)?));
+        }
+        Ok(slots.len())
+    }
+
+    async fn assignment_rhs(&self, target: &'x Target, values: &[&'x Expr]) -> Result<()> {
+        let slots = self.begin_assignment_rhs(target, values)?;
         for value in values {
             self.expr(value).await?;
         }
@@ -2334,13 +2668,13 @@ impl<'a, 'x> Compiling<'a, 'x> {
                     let mut c = self.c();
                     let work = c.work;
                     done.push(work, c.emit(Op::Jump(0)))?;
-                    let end = c.code.len();
+                    let end = c.instructions.code.len();
                     c.patch(branch, end)?;
                     c.declare_bindings(body)?;
                 }
                 self.block(alternate).await?;
                 let mut c = self.c();
-                let end = c.code.len();
+                let end = c.instructions.code.len();
                 for done in done {
                     c.patch(done, end)?;
                 }
@@ -2354,10 +2688,11 @@ impl<'a, 'x> Compiling<'a, 'x> {
                     let mark = c.emit(Op::LoopStart {
                         iterable: false,
                         expression,
+                        unused: false,
                         next: 0,
                         end: 0,
                     });
-                    (mark, c.code.len())
+                    (mark, c.instructions.code.len())
                 };
                 self.expr(cond).await?;
                 self.c().emit(Op::LoopTest);
@@ -2365,9 +2700,10 @@ impl<'a, 'x> Compiling<'a, 'x> {
                 let mut c = self.c();
                 c.emit(Op::LoopBody);
                 let end = c.emit(Op::LoopEnd);
-                *c.code.at_mut(mark)? = Op::LoopStart {
+                *c.instructions.code.at_mut(mark)? = Op::LoopStart {
                     iterable: false,
                     expression,
+                    unused: false,
                     next: narrow(next)?,
                     end: narrow(end)?,
                 };
@@ -2387,6 +2723,7 @@ impl<'a, 'x> Compiling<'a, 'x> {
                     c.emit(Op::LoopStart {
                         iterable: true,
                         expression,
+                        unused: false,
                         next: 0,
                         end: 0,
                     })
@@ -2404,9 +2741,10 @@ impl<'a, 'x> Compiling<'a, 'x> {
                 let mut c = self.c();
                 c.emit(Op::LoopBody);
                 let end = c.emit(Op::LoopEnd);
-                *c.code.at_mut(mark)? = Op::LoopStart {
+                *c.instructions.code.at_mut(mark)? = Op::LoopStart {
                     iterable: true,
                     expression,
+                    unused: false,
                     next: narrow(next)?,
                     end: narrow(end)?,
                 };
@@ -2449,8 +2787,8 @@ impl<'a, 'x> Compiling<'a, 'x> {
                 if let Some(bindings) = c.loop_bindings.last() {
                     for &slot in bindings {
                         c.work.charge(1)?;
-                        c.code.push(Op::Declare(narrow(slot)?));
-                        c.locations.push(c.offset);
+                        c.instructions.code.push(Op::Declare(narrow(slot)?));
+                        c.instructions.locations.push(c.offset);
                     }
                 }
                 c.emit(Op::Next(value.is_some()));
@@ -2503,7 +2841,7 @@ impl<'a, 'x> Compiling<'a, 'x> {
                         self.assignment_rhs(binding_target, &[rhs]).await?;
                         let mut c = self.c();
                         c.emit(Op::StoreGlobal(narrow(global)?));
-                        let end = c.code.len();
+                        let end = c.instructions.code.len();
                         c.patch(skip, end)?;
                         return Ok(());
                     }
@@ -2536,7 +2874,7 @@ impl<'a, 'x> Compiling<'a, 'x> {
                     let mut c = self.c();
                     c.check_local(name)?;
                     c.emit(Op::Store(narrow(slot)?));
-                    let end = c.code.len();
+                    let end = c.instructions.code.len();
                     c.patch(skip, end)?;
                     return Ok(());
                 }
@@ -2546,10 +2884,26 @@ impl<'a, 'x> Compiling<'a, 'x> {
                 let fused = !self.c().program.file && !typed;
                 if binary.is_none() && fused {
                     if let Node::Binary("+", left, right) = &rhs.node {
+                        let chain = self.c().chained_add_store(name, rhs, left)?;
+                        if let Some((leaf, steps)) = chain {
+                            let slots =
+                                self.begin_assignment_rhs(binding_target, &[left, right])?;
+                            self.expr(leaf).await?;
+                            for step in steps {
+                                self.expr(step.right).await?;
+                                let mut c = self.c();
+                                let instruction = c.number_store(slot, step.left, step.right)?;
+                                *c.instructions.locations.at_mut(instruction)? = step.add.offset;
+                            }
+                            if slots != 0 {
+                                self.c().emit(Op::BypassEnd(narrow(slots)?));
+                            }
+                            return Ok(());
+                        }
                         self.assignment_rhs(binding_target, &[left, right]).await?;
                         let mut c = self.c();
                         let instruction = c.number_store(slot, left, right)?;
-                        *c.locations.at_mut(instruction)? = rhs.offset;
+                        *c.instructions.locations.at_mut(instruction)? = rhs.offset;
                         return Ok(());
                     }
                 }
@@ -2577,7 +2931,7 @@ impl<'a, 'x> Compiling<'a, 'x> {
                     self.address_target(target, false).await?;
                     let mut c = self.c();
                     let store = c.emit(Op::AddressStore);
-                    *c.locations.at_mut(store)? = target.offset;
+                    *c.instructions.locations.at_mut(store)? = target.offset;
                 } else {
                     self.address_target(target, true).await?;
                     if matches!(op, "||=" | "&&=") {
@@ -2595,12 +2949,12 @@ impl<'a, 'x> Compiling<'a, 'x> {
                         self.assignment_rhs(binding_target, &[rhs]).await?;
                         let mut c = self.c();
                         let store = c.emit(Op::AddressStore);
-                        *c.locations.at_mut(store)? = target.offset;
+                        *c.instructions.locations.at_mut(store)? = target.offset;
                         let end = c.emit(Op::Jump(0));
-                        let drop = c.code.len();
+                        let drop = c.instructions.code.len();
                         c.patch(skip, drop)?;
                         c.emit(Op::AddressDrop);
-                        let done = c.code.len();
+                        let done = c.instructions.code.len();
                         c.patch(end, done)?;
                     } else {
                         self.assignment_rhs(binding_target, &[rhs]).await?;
@@ -2613,8 +2967,8 @@ impl<'a, 'x> Compiling<'a, 'x> {
                             rhs,
                         )?;
                         let store = c.emit(Op::AddressStore);
-                        *c.locations.at_mut(operator)? = target.offset;
-                        *c.locations.at_mut(store)? = target.offset;
+                        *c.instructions.locations.at_mut(operator)? = target.offset;
+                        *c.instructions.locations.at_mut(store)? = target.offset;
                     }
                 }
             }
@@ -2638,15 +2992,17 @@ impl<'a, 'x> Compiling<'a, 'x> {
         self.assignment_rhs(target, &[rhs]).await?;
         let check = {
             let mut c = self.c();
-            let ty = c.annotation(ty)?;
+            let ty = c.compile_type(ty)?;
             let kind = if c.namespace_binding(name)? {
                 "constant "
             } else {
                 "local variable "
             };
-            let subject = c.subject(&[kind, name])?;
-            c.check(ty, subject)?;
-            (ty, subject)
+            let check = c.type_check(ty, &[kind, name])?;
+            if let Some(check) = check {
+                c.check(check)?;
+            }
+            check
         };
         let Target::Typed(inner, _) = target else {
             return Err(crate::checked::internal("typed assignment target expected"));
@@ -2682,13 +3038,14 @@ impl<'a, 'x> Compiling<'a, 'x> {
                 {
                     let mut c = self.c();
                     let work = c.work;
-                    let ty = c.annotation(ty)?;
+                    let ty = c.compile_type(ty)?;
                     let mut text = Buffer::new();
                     target_label(target, &mut text, work)?;
                     if text.is_empty() {
                         text.extend_from_slice(work, b"destructured value")?;
                     }
-                    if c.facts.keep_type_checks || c.program.types.at(ty)?.unproven() {
+                    if c.needs_check(&ty) {
+                        let ty = c.types.intern(ty)?;
                         let label = c.program.constants.len();
                         c.program.constants.push(Value::bytes_from_slice(&text));
                         c.emit(Op::Normalize(narrow(ty)?, narrow(label)?));
@@ -2799,7 +3156,7 @@ impl<'a, 'x> Compiling<'a, 'x> {
                     self.expr(part).await?;
                     let mut c = self.c();
                     let instruction = c.emit(Op::TextPart);
-                    *c.locations.at_mut(instruction)? = part.offset;
+                    *c.instructions.locations.at_mut(instruction)? = part.offset;
                 }
                 self.c().emit(Op::TextEnd(*symbol));
             }
@@ -2808,7 +3165,8 @@ impl<'a, 'x> Compiling<'a, 'x> {
                     self.c().literal(k.compiler_constant())?;
                     self.expr(v).await?;
                 }
-                self.c().emit(Op::Hash(narrow(values.len())?));
+                let distinct = distinct_hash_keys(values);
+                self.c().emit(Op::Hash(narrow(values.len())?, distinct));
             }
             Node::Unary(op, v) => {
                 self.expr(v).await?;
@@ -2837,12 +3195,12 @@ impl<'a, 'x> Compiling<'a, 'x> {
                     let mut c = self.c();
                     let work = c.work;
                     done.push(work, c.emit(Op::Jump(0)))?;
-                    let end = c.code.len();
+                    let end = c.instructions.code.len();
                     c.patch(branch, end)?;
                 }
                 self.expr(alternate).await?;
                 let mut c = self.c();
-                let end = c.code.len();
+                let end = c.instructions.code.len();
                 for done in done {
                     c.patch(done, end)?;
                 }
@@ -2878,7 +3236,7 @@ impl<'a, 'x> Compiling<'a, 'x> {
                     };
                     self.expr(b).await?;
                     let mut c = self.c();
-                    let end = c.code.len();
+                    let end = c.instructions.code.len();
                     c.patch(jump, end)?;
                 } else {
                     self.expr(b).await?;
@@ -2894,21 +3252,21 @@ impl<'a, 'x> Compiling<'a, 'x> {
                     self.expr(arg).await?;
                     let mut c = self.c();
                     let check = c.block.as_ref().and_then(|block| block.params.get(index));
-                    if let Some(&(ty, subject)) = check {
-                        c.check(ty, subject)?;
+                    if let Some(&Some(check)) = check {
+                        c.check(check)?;
                     }
                 }
                 let mut c = self.c();
                 c.emit(Op::Yield(narrow(args.len())?));
                 match c.block.as_ref().map(|block| block.result) {
-                    Some(Some((ty, subject))) => {
-                        c.check(ty, subject)?;
+                    Some(BlockResult::Keep(Some(check))) => {
+                        c.check(check)?;
                     }
-                    Some(None) => {
+                    Some(BlockResult::Discard) => {
                         c.emit(Op::Pop);
                         c.emit(Op::Nil);
                     }
-                    None => (),
+                    Some(BlockResult::Keep(None)) | None => (),
                 }
             }
             Node::BlockCall(call, block) => {
@@ -2965,11 +3323,11 @@ impl<'a, 'x> Compiling<'a, 'x> {
                 {
                     let mut c = self.c();
                     c.literal(key.clone())?;
-                    let ip = c.code.len() - 1;
-                    let Op::Shared(slot) = *c.code.at(ip)? else {
+                    let ip = c.instructions.code.len() - 1;
+                    let Op::Shared(slot) = *c.instructions.code.at(ip)? else {
                         return Err(crate::checked::internal("compound expression expected"));
                     };
-                    *c.code.at_mut(ip)? = Op::IndexLiteral(slot);
+                    *c.instructions.code.at_mut(ip)? = Op::IndexLiteral(slot);
                     let plain = c.facts.plain(e);
                     c.mark_plain(ip, plain);
                     return Ok(());
@@ -3026,7 +3384,7 @@ impl<'a, 'x> Compiling<'a, 'x> {
             let done = {
                 let mut c = self.c();
                 let done = c.emit(Op::Jump(0));
-                let end = c.code.len();
+                let end = c.instructions.code.len();
                 c.patch(
                     guard.ok_or(violation("type fallback must have a guard"))?,
                     end,
@@ -3035,7 +3393,7 @@ impl<'a, 'x> Compiling<'a, 'x> {
             };
             self.expr(fallback).await?;
             let mut c = self.c();
-            let end = c.code.len();
+            let end = c.instructions.code.len();
             c.patch(done, end)?;
         }
         Ok(())
@@ -3067,7 +3425,7 @@ impl<'a, 'x> Compiling<'a, 'x> {
                 let mut c = self.c();
                 let next = c.emit(Op::Jump(0));
                 for matched in matches {
-                    let end = c.code.len();
+                    let end = c.instructions.code.len();
                     c.patch(matched, end)?;
                 }
                 if target.is_some() {
@@ -3078,7 +3436,7 @@ impl<'a, 'x> Compiling<'a, 'x> {
             self.expr(&clause.result).await?;
             let mut c = self.c();
             completed.push(work, c.emit(Op::Jump(0)))?;
-            let end = c.code.len();
+            let end = c.instructions.code.len();
             c.patch(next, end)?;
         }
         if target.is_some() {
@@ -3091,7 +3449,7 @@ impl<'a, 'x> Compiling<'a, 'x> {
         }
         let mut c = self.c();
         for completed in completed {
-            let end = c.code.len();
+            let end = c.instructions.code.len();
             c.patch(completed, end)?;
         }
         Ok(())
@@ -3175,10 +3533,10 @@ impl<'a, 'x> Compiling<'a, 'x> {
             let ip = c.emit(Op::Direct(site, narrow(args.len())?));
             c.mark_plain(ip, plain);
             if plain_args {
-                c.plain_inputs.insert(ip);
+                c.instructions.plain_inputs.insert(ip);
             }
             if let Some(skip) = skip {
-                let end = c.code.len();
+                let end = c.instructions.code.len();
                 c.patch(skip, end)?;
             }
             return Ok(());
@@ -3196,7 +3554,7 @@ impl<'a, 'x> Compiling<'a, 'x> {
             }
             c.emit(Op::Invoke(Invocation::Resolved));
             if let Some(skip) = skip {
-                let end = c.code.len();
+                let end = c.instructions.code.len();
                 c.patch(skip, end)?;
             }
             return Ok(());
@@ -3215,7 +3573,7 @@ impl<'a, 'x> Compiling<'a, 'x> {
             let ip = c.emit(Op::Invoke(Invocation::Member(site, mutating)));
             c.mark_plain(ip, plain);
             if plain_args && c.facts.plain(receiver) {
-                c.plain_inputs.insert(ip);
+                c.instructions.plain_inputs.insert(ip);
             }
         } else {
             for arg in args {
@@ -3240,7 +3598,7 @@ impl<'a, 'x> Compiling<'a, 'x> {
         }
         if let Some(skip) = skip {
             let mut c = self.c();
-            let end = c.code.len();
+            let end = c.instructions.code.len();
             c.patch(skip, end)?;
         }
         Ok(())
@@ -3281,7 +3639,7 @@ impl<'a, 'x> Compiling<'a, 'x> {
                 let bound = self.c().emit(Op::ReceiverBound(narrow(slot)?, 0));
                 self.receiver_expr(receiver, receiving).await?;
                 let mut c = self.c();
-                let end = c.code.len();
+                let end = c.instructions.code.len();
                 c.patch(bound, end)?;
                 return Ok(());
             }
@@ -3530,8 +3888,9 @@ impl<'a, 'x> Compiling<'a, 'x> {
         let plain = c.plain_result(&block.body);
         c.mark_plain(finish, plain);
         let parent_offset = c.offset;
-        *c.locations.at_mut(finish)? = block.body.last().map_or(parent_offset, |stmt| stmt.offset);
-        debug_assert_eq!(c.code.len(), c.locations.len());
+        *c.instructions.locations.at_mut(finish)? =
+            block.body.last().map_or(parent_offset, |stmt| stmt.offset);
+        debug_assert_eq!(c.instructions.code.len(), c.instructions.locations.len());
         Ok(block_arity)
     }
 
@@ -3740,7 +4099,7 @@ impl<'a, 'x> Compiling<'a, 'x> {
                         self.c().emit(Op::AddressValue);
                     }
                     let mut c = self.c();
-                    let end = c.code.len();
+                    let end = c.instructions.code.len();
                     c.patch(bound, end)?;
                     for jump in constant.into_iter().chain(ambient).chain(implicit) {
                         c.patch(jump, end)?;
@@ -3768,7 +4127,7 @@ impl<'a, 'x> Compiling<'a, 'x> {
                     self.c().emit(Op::AddressValue);
                 }
                 let mut c = self.c();
-                let end = c.code.len();
+                let end = c.instructions.code.len();
                 for jump in std::iter::once(ambient).chain(implicit) {
                     c.patch(jump, end)?;
                 }
@@ -3788,7 +4147,7 @@ impl<'a, 'x> Compiling<'a, 'x> {
                 let site = c.call_site(name, true)?;
                 c.emit(Op::AddressMember(site));
                 if let Some(skip) = skip {
-                    let end = c.code.len();
+                    let end = c.instructions.code.len();
                     c.patch(skip, end)?;
                 }
             }
@@ -3805,7 +4164,7 @@ impl<'a, 'x> Compiling<'a, 'x> {
             }
         }
         let mut c = self.c();
-        let end = c.code.len();
+        let end = c.instructions.code.len();
         for jump in [early, root, file].into_iter().flatten() {
             c.patch(jump, end)?;
         }
@@ -4055,11 +4414,47 @@ mod budget_tests {
     use crate::{CallContext, CallOptions, ErrorKind, compilation::Meter};
 
     #[test]
+    fn function_metadata_stays_compact() {
+        assert!(size_of::<Function>() <= 160);
+        assert_eq!(size_of::<Option<Capture>>(), 8);
+    }
+
+    #[test]
     fn receiver_member_index_must_fit_beside_its_kind() {
         let limit = 1usize << (32 - Receiving::KIND_BITS);
         let receiving = Receiving::of("value", limit - 1, CallForm::Auto, 0).unwrap();
         assert_eq!(receiving.member(), Some(limit - 1));
         assert!(Receiving::of("value", limit, CallForm::Auto, 0).is_err());
+    }
+
+    #[test]
+    fn annotations_share_slots_and_proven_checks_drop_their_operands() {
+        let source = "def label(a: int, b: int) -> string\n  text: string = (a + b).to_s\n  text = text + '!'\n  text\nend";
+        for keep_type_checks in [false, true] {
+            let mut facts = crate::typing::Facts::default();
+            facts.keep_type_checks = keep_type_checks;
+            let parsed = syntax::parse(source, &()).unwrap();
+            let program = compile_parsed(source, parsed, Vec::new(), false, &facts, &()).unwrap();
+            let function = &program.functions[1];
+            let params = function.params(&program).unwrap();
+            assert_eq!(params[0].ty, params[1].ty);
+            assert_eq!(program.types.len(), if keep_type_checks { 2 } else { 1 });
+            assert_eq!(function.return_check.is_some(), keep_type_checks);
+            assert!(
+                !function
+                    .instructions(&program)
+                    .unwrap()
+                    .iter()
+                    .any(|op| matches!(op, Op::AddStore(..)))
+            );
+            assert_eq!(
+                program
+                    .constants
+                    .iter()
+                    .any(|value| value.as_bytes() == Some(b"local variable text")),
+                keep_type_checks,
+            );
+        }
     }
 
     #[test]

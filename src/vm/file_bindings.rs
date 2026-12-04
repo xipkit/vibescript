@@ -23,11 +23,10 @@ pub(super) fn set(
 ) -> Result<()> {
     let environment = environment(program).ok_or(violation("file must have an environment"))?;
     if let Some(field) = crate::objects::field_slot(ctx, environment, name)? {
-        address::refresh(
+        storage.addresses.refresh(
             ctx,
             address::Root::Environment(environment.clone(), field),
             value,
-            &mut storage.addresses.data,
             &[],
         )?;
     }
@@ -73,11 +72,11 @@ pub(super) fn local(
     };
     let frame = frames.at(current)?;
     let function = program.functions.at(frame.required_function()?)?;
-    let name = function.local_names.at(relative)?;
+    let name = function.local_names(program)?.at(relative)?;
     if name.starts_with('\0') || storage.locals.at(absolute)?.is_some() {
         return Ok(false);
     }
-    for param in &function.params {
+    for param in function.params(program)? {
         ctx.charge(1)?;
         if param.slot == relative {
             return Ok(false);
@@ -86,7 +85,7 @@ pub(super) fn local(
     if frame.function() == Some(0) {
         return Ok(true);
     }
-    if function.name == "<block>" {
+    if function.name() == "<block>" {
         let mut parent = frame.parent();
         while let Some(index) = parent {
             ctx.charge(1)?;
@@ -98,7 +97,7 @@ pub(super) fn local(
             if parent_function.initializer {
                 return Ok(false);
             }
-            if parent_function.name != "<block>" {
+            if parent_function.name() != "<block>" {
                 break;
             }
             parent = parent_frame.parent();
@@ -123,14 +122,14 @@ pub(super) fn unshadowed(
     let function = program
         .functions
         .at(frames.at(current)?.required_function()?)?;
-    for (relative, candidate) in function.local_names.iter().enumerate() {
+    for (relative, candidate) in function.local_names(program)?.iter().enumerate() {
         ctx.charge(1)?;
         if candidate == name {
             let absolute = resolve_slot(ctx, frames, storage, current, relative, false)?;
             return local(program, ctx, frames, storage, current, relative, absolute);
         }
     }
-    if namespaces::constant(program, ctx, storage, function.namespace, name)?.is_some() {
+    if namespaces::constant(program, ctx, storage, function.namespace(), name)?.is_some() {
         return Ok(false);
     }
     Ok(namespaces::ambient_slot(ctx, frames, storage, current, name)?.is_none())
@@ -199,15 +198,7 @@ pub(super) fn global_address(
         return Ok(Address::global(slot, value));
     }
     if requires::get(ctx, storage, name)?.is_some() {
-        return crate::objects::address(
-            ctx,
-            storage
-                .bindings
-                .as_ref()
-                .ok_or(violation("global binding must be present"))?,
-            name,
-        )
-        .and_then(|address| Ok(address.in_environment()?));
+        return requires::binding_address(ctx, storage, name);
     }
     let mut value = global_value(program, ctx, storage, index)?;
     if read {
@@ -340,23 +331,22 @@ pub(super) fn receive_root(
                     .program
                     .functions
                     .at(function.index)?
-                    .params
-                    .len(),
+                    .parameter_count(),
             )) =>
         {
             Err(callable_member_error(
                 "function",
-                &function.code.program.functions.at(function.index)?.name,
+                function.code.program.functions.at(function.index)?.name(),
                 member,
             ))
         }
         RootBinding::Value(value @ Value(Kind::Builtin(_))) => stack.push(ctx, value),
         RootBinding::Function(owner, function)
-            if !receiving.runs_static(Some(owner.functions.at(function)?.params.len())) =>
+            if !receiving.runs_static(Some(owner.functions.at(function)?.parameter_count())) =>
         {
             Err(callable_member_error(
                 "function",
-                &owner.functions.at(function)?.name,
+                owner.functions.at(function)?.name(),
                 member,
             ))
         }

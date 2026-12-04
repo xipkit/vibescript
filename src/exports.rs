@@ -73,7 +73,7 @@ impl Function {
                     .program
                     .functions
                     .get(self.index)
-                    .map_or("", |function| function.name.as_str())
+                    .map_or("", |function| function.name())
             ),
         )
     }

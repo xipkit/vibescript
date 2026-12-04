@@ -39,6 +39,22 @@ impl Stage {
     }
 }
 
+/// Identifies the ordered program names and sources, so a paired run can
+/// confirm that both revisions measured the same workload.
+fn programs_digest(programs: &[(&str, &str)]) -> String {
+    // FNV-1a, with each name and source preceded by its length so bytes moved
+    // across a boundary change the digest.
+    let mut hash = 0xcbf29ce484222325_u64;
+    for (name, source) in programs {
+        for part in [name.as_bytes(), source.as_bytes()] {
+            for byte in (part.len() as u64).to_le_bytes().iter().chain(part) {
+                hash = (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3);
+            }
+        }
+    }
+    format!("{hash:016x}")
+}
+
 fn registered(engine: &mut Engine) -> vibescript::Result<Vec<Capability>> {
     let mut capabilities = Vec::new();
     for name in ["log_event", "metric", "lookup", "publish"] {
@@ -168,7 +184,49 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "{}",
         serde_json::json!({"calls": 1000, "steps": steps, "tracked_peak_bytes": peak,
-        "tracked_retained_bytes_sum": retained, "source_bytes": programs::PROGRAMS.iter().map(|(_, source)| source.len()).sum::<usize>()})
+        "tracked_retained_bytes_sum": retained, "source_bytes": programs::PROGRAMS.iter().map(|(_, source)| source.len()).sum::<usize>(),
+        "programs_digest": programs_digest(&programs::PROGRAMS)})
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::programs_digest;
+
+    const PROGRAMS: [(&str, &str); 2] = [
+        ("a.vibe", "def run\n  1\nend\n"),
+        ("b.vibe", "def run\n  2\nend\n"),
+    ];
+
+    #[test]
+    fn digest_changes_with_a_same_length_source_edit() {
+        let edited = [PROGRAMS[0], ("b.vibe", "def run\n  3\nend\n")];
+        assert_ne!(programs_digest(&PROGRAMS), programs_digest(&edited));
+    }
+
+    #[test]
+    fn digest_changes_with_program_order() {
+        let reordered = [PROGRAMS[1], PROGRAMS[0]];
+        assert_ne!(programs_digest(&PROGRAMS), programs_digest(&reordered));
+    }
+
+    #[test]
+    fn digest_changes_with_a_renamed_program() {
+        let renamed = [PROGRAMS[0], ("c.vibe", PROGRAMS[1].1)];
+        assert_ne!(programs_digest(&PROGRAMS), programs_digest(&renamed));
+    }
+
+    #[test]
+    fn digest_changes_when_bytes_cross_a_boundary() {
+        // Each pair concatenates to the same bytes.
+        assert_ne!(
+            programs_digest(&[("ab", "c")]),
+            programs_digest(&[("a", "bc")])
+        );
+        assert_ne!(
+            programs_digest(&[("a", "xy"), ("b", "z")]),
+            programs_digest(&[("a", "x"), ("yb", "z")])
+        );
+    }
 }

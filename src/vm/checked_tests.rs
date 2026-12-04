@@ -24,10 +24,10 @@ fn corrupt(script: Script, function: &str, edit: impl FnOnce(&mut [Op])) -> Scri
     let function = code
         .program
         .functions
-        .iter_mut()
-        .find(|candidate| candidate.name == function)
+        .iter()
+        .position(|candidate| candidate.name() == function)
         .unwrap();
-    edit(function.code.as_mut_slice());
+    edit(code.program.instructions_mut(function).unwrap());
     let code = Arc::new(code);
     Script {
         inner: Arc::new(crate::ScriptInner {
@@ -150,19 +150,11 @@ struct Observed {
 
 impl Observed {
     fn check(&self, result: Result<()>, reaction: Reaction) {
-        self.check_terminal(result, reaction);
-        self.check_callback(reaction);
-    }
-
-    fn check_terminal(&self, result: Result<()>, reaction: Reaction) {
         let error = result.expect_err("the corrupted block target must fail the call");
         assert!(is_internal(&error), "{reaction:?}: {error}");
-        assert_eq!(self.handlers.load(Ordering::Relaxed), 0, "{reaction:?}");
-    }
-
-    fn check_callback(&self, reaction: Reaction) {
         assert!(self.block.load(Ordering::Relaxed), "{reaction:?}");
         assert!(self.later.load(Ordering::Relaxed), "{reaction:?}");
+        assert_eq!(self.handlers.load(Ordering::Relaxed), 0, "{reaction:?}");
     }
 }
 
@@ -449,6 +441,7 @@ fn an_open_range_in_an_active_loop_is_an_internal_error() {
                     next: 0,
                     end: 0,
                     expression: true,
+                    unused: false,
                     source: Value(Kind::Range(Range::untracked(start, end, false))),
                     position: 0,
                     length: 3,
@@ -635,13 +628,10 @@ mod asynchronous {
             let observed = Arc::new(Observed::default());
             let mut engine = marking(&observed);
             let seen = observed.clone();
-            let finished = Arc::new(AtomicBool::new(false));
-            let returned = finished.clone();
             engine.register_method(
                 "visit",
                 HostMethod::new_async("visit", move |call, _, _| {
                     let seen = seen.clone();
-                    let returned = returned.clone();
                     Box::pin(async move {
                         let block = call.call_block(vec![]).await;
                         seen.block
@@ -649,7 +639,6 @@ mod asynchronous {
                         let later = call.context().and_then(|ctx| ctx.checkpoint());
                         seen.later
                             .store(later.is_err_and(|e| is_internal(&e)), Ordering::Relaxed);
-                        returned.store(true, Ordering::Relaxed);
                         reaction.result()
                     })
                 }),
@@ -663,13 +652,9 @@ mod asynchronous {
             let result = runner
                 .call(script, "run".into(), vec![], CallOptions::default())
                 .await;
-            // The watchdog can retire the callback at its await as soon as
-            // the block latches Internal. Both outcomes must be terminal;
-            // only a callback that finished can have consumed the error.
-            observed.check_terminal(result.map(drop), reaction);
-            if finished.load(Ordering::Relaxed) {
-                observed.check_callback(reaction);
-            }
+            // The block's latched error reaches the callback waiting on it;
+            // the callback is not retired before it can see the error.
+            observed.check(result.map(drop), reaction);
         }
     }
 
@@ -717,4 +702,154 @@ mod asynchronous {
         assert!(!completed.load(Ordering::Relaxed));
         assert_eq!(observed.handlers.load(Ordering::Relaxed), 0);
     }
+}
+
+#[test]
+fn distinct_hash_literals_emit_fast_op_and_preserve_semantics() {
+    let engine = Engine::new();
+
+    // Distinct keys below INDEX_THRESHOLD emit Extended::Hash(n, true).
+    let distinct_script = engine
+        .compile(
+            "def run(x: int) -> { id: int, score: int, label: string }\n\
+               { id: x, score: x * 3, label: \"r\" }\n\
+             end",
+        )
+        .unwrap();
+    assert!(
+        distinct_script
+            .inner
+            .code
+            .program
+            .extended
+            .iter()
+            .any(|op| matches!(op, crate::bytecode::Extended::Hash(3, true))),
+        "expected Extended::Hash(3, true)"
+    );
+    let distinct_out = distinct_script
+        .call("run", &[Value::int(7)], CallOptions::default())
+        .unwrap();
+    assert_eq!(distinct_out.value.as_hash().unwrap().len(), 3);
+
+    // Duplicate keys fall back to Extended::Hash(n, false) and keep last value
+    // at first key position.
+    let dup_script = engine
+        .compile(
+            "def run -> hash<string, int>\n\
+               { a: 1, b: 2, a: 3 }\n\
+             end",
+        )
+        .unwrap();
+    assert!(
+        dup_script
+            .inner
+            .code
+            .program
+            .extended
+            .iter()
+            .any(|op| matches!(op, crate::bytecode::Extended::Hash(3, false))),
+        "expected Extended::Hash(3, false) for duplicate keys"
+    );
+    let dup_out = dup_script.call("run", &[], CallOptions::default()).unwrap();
+    let entries = dup_out.value.as_hash().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].0.as_bytes(), Some(b"a".as_slice()));
+    assert_eq!(entries[0].1.as_int(), Some(3));
+    assert_eq!(entries[1].0.as_bytes(), Some(b"b".as_slice()));
+    assert_eq!(entries[1].1.as_int(), Some(2));
+
+    // Literals at or above INDEX_THRESHOLD fall back to Extended::Hash(n, false).
+    let pairs: String = (0..crate::hash::INDEX_THRESHOLD)
+        .map(|i| format!("k{i}: {i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let wide_src = format!("def run -> hash<string, int>\n  {{ {pairs} }}\nend");
+    let wide_script = engine.compile(&wide_src).unwrap();
+    assert!(
+        wide_script
+            .inner
+            .code
+            .program
+            .extended
+            .iter()
+            .any(|op| matches!(op, crate::bytecode::Extended::Hash(n, false) if *n as usize == crate::hash::INDEX_THRESHOLD)),
+        "expected Extended::Hash(INDEX_THRESHOLD, false)"
+    );
+    let wide_out = wide_script
+        .call("run", &[], CallOptions::default())
+        .unwrap();
+    assert_eq!(
+        wide_out.value.as_hash().unwrap().len(),
+        crate::hash::INDEX_THRESHOLD
+    );
+
+    // Shared long (>14 byte) record keys survive literal construction and lookup.
+    let long_script = engine
+        .compile(
+            "def run(v: int) -> int\n\
+               r = { very_long_first_field_name: v, very_long_second_field_name: v + 1 }\n\
+               r[\"very_long_first_field_name\"] + r[\"very_long_second_field_name\"]\n\
+             end",
+        )
+        .unwrap();
+    let long_out = long_script
+        .call("run", &[Value::int(20)], CallOptions::default())
+        .unwrap();
+    assert_eq!(long_out.value.as_int(), Some(41));
+
+    // Distinct literal reduces steps compared to forcing distinct=false on the
+    // exact same bytecode, while keeping peak and retained bytes identical.
+    let forced_general = {
+        let script = engine
+            .compile(
+                "def run(x: int) -> { id: int, score: int, label: string }\n\
+                   { id: x, score: x * 3, label: \"r\" }\n\
+                 end",
+            )
+            .unwrap();
+        let crate::ScriptInner {
+            code,
+            loader,
+            strict_effects,
+            random_source,
+            output_writer,
+            error_writer,
+        } = Arc::try_unwrap(script.inner).ok().unwrap();
+        let mut code = Arc::try_unwrap(code).ok().unwrap();
+        for op in &mut code.program.extended {
+            if let crate::bytecode::Extended::Hash(n, distinct) = op {
+                *op = crate::bytecode::Extended::Hash(*n, !*distinct);
+            }
+        }
+        Script {
+            inner: Arc::new(crate::ScriptInner {
+                code: Arc::new(code),
+                loader,
+                strict_effects,
+                random_source,
+                output_writer,
+                error_writer,
+            }),
+        }
+    };
+    let general_out = forced_general
+        .call("run", &[Value::int(7)], CallOptions::default())
+        .unwrap();
+    let mut ctx = CallContext::new(CallOptions::default());
+    assert!(ops::equal(&mut ctx, &distinct_out.value, &general_out.value, 0).unwrap());
+    let distinct_entries = distinct_out.value.as_hash().unwrap();
+    let general_entries = general_out.value.as_hash().unwrap();
+    assert_eq!(distinct_entries.len(), general_entries.len());
+    for ((dk, _), (gk, _)) in distinct_entries.iter().zip(general_entries.iter()) {
+        assert_eq!(dk.as_bytes(), gk.as_bytes());
+    }
+    assert!(distinct_out.stats.steps < general_out.stats.steps);
+    assert_eq!(
+        distinct_out.stats.peak_memory_bytes,
+        general_out.stats.peak_memory_bytes
+    );
+    assert_eq!(
+        distinct_out.stats.retained_memory_bytes,
+        general_out.stats.retained_memory_bytes
+    );
 }

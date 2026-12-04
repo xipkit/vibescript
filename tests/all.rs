@@ -267,3 +267,5 @@ fn every_root_test_file_is_registered() {
 mod memory_modules;
 #[path = "name_suffix.rs"]
 mod name_suffix;
+#[path = "no_accounting.rs"]
+mod no_accounting;

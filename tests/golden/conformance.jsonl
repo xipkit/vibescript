@@ -40,6 +40,10 @@
 {"id":"array_each_index/unlimited","ok":["int","1001000"]}
 {"id":"array_growth/metered","ok":["int","8128"]}
 {"id":"array_growth/unlimited","ok":["int","8128"]}
+{"id":"array_import_alternating_int_string/metered","ok":["int","1000"]}
+{"id":"array_import_alternating_int_string/unlimited","ok":["int","1000"]}
+{"id":"array_import_point_records/metered","ok":["int","500"]}
+{"id":"array_import_point_records/unlimited","ok":["int","500"]}
 {"id":"array_map/metered","ok":{"bytes":14642,"sha256":"214d4a0c51c2faa8bba8f996206c10ce7b2846d7915e8db19b7e363da6ed4bc4"}}
 {"id":"array_map/unlimited","ok":{"bytes":14642,"sha256":"214d4a0c51c2faa8bba8f996206c10ce7b2846d7915e8db19b7e363da6ed4bc4"}}
 {"id":"array_map_select/metered","ok":["int","500"]}

@@ -17,6 +17,8 @@ future_not_send = ["src/syntax.rs", "src/syntax/", "src/bytecode.rs", "src/bytec
 unsafe_code = [
   # SIMD intrinsics and the byte-aligned Arc handle for heap strings.
   "src/scan.rs", "src/json/scan.rs", "src/value/bytes.rs",
+  # Bulk copy of checked non-owning array elements into reserved storage.
+  "src/value/plain.rs",
   # Platform filesystem, timezone and signal APIs.
   "src/loading/files/platform.rs", "src/loading/files/platform/windows.rs",
   "src/time/zone/windows.rs", "cli/src/files.rs", "cli/src/signal.rs",

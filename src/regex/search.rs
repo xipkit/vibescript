@@ -3,18 +3,52 @@ use super::{
     program::{Op, View},
     unicode,
 };
-use crate::checked::{Access, Checked, convert, violation};
+use crate::checked::{Access, Checked, convert};
 use crate::{
     CallContext, Result,
     budget::{Buffer, CHUNK},
     scan,
 };
+use std::ops::Deref;
 
 pub(super) const ABSENT: usize = usize::MAX;
 
 struct Thread {
     pc: usize,
-    captures: Buffer<usize>,
+    captures: Captures,
+}
+
+#[derive(Debug)]
+pub(super) enum Captures {
+    Span([usize; 2]),
+    Groups(Buffer<usize>),
+}
+
+impl Captures {
+    /// Makes a returned group buffer available for reuse or quota reclamation.
+    pub(super) fn retain(self, ctx: &mut CallContext) {
+        if let Self::Groups(groups) = self {
+            ctx.regex_captures = groups;
+        }
+    }
+
+    fn indices_mut(&mut self) -> &mut [usize] {
+        match self {
+            Self::Span(span) => span,
+            Self::Groups(groups) => &mut groups.data,
+        }
+    }
+}
+
+impl Deref for Captures {
+    type Target = [usize];
+
+    fn deref(&self) -> &[usize] {
+        match self {
+            Self::Span(span) => span,
+            Self::Groups(groups) => &groups.data,
+        }
+    }
 }
 
 enum Action {
@@ -28,7 +62,7 @@ struct Boundary {
     after: Option<u32>,
 }
 
-pub(super) struct Search {
+pub(crate) struct Search {
     current: Buffer<Thread>,
     next: Buffer<Thread>,
     visited: Buffer<u32>,
@@ -36,8 +70,42 @@ pub(super) struct Search {
     pool: Buffer<Buffer<usize>>,
     epoch: u32,
     slots: usize,
-    literal: Option<Literal>,
+    literal: Literal,
     anchored: bool,
+    reuse_workspace: bool,
+}
+
+/// Takes idle storage only at an allocation the fresh search would make.
+/// Every other buffer remains on the context for quota reclamation.
+fn reuse_buffer<T>(
+    ctx: &mut CallContext,
+    buffer: &mut Buffer<T>,
+    capacity: usize,
+    select: impl FnOnce(&mut Search) -> &mut Buffer<T>,
+) -> Result<()> {
+    if buffer.data.capacity() == 0
+        && capacity != 0
+        && let Some(idle) = ctx.regex_search.as_mut().map(select)
+        && idle.data.capacity() == capacity
+    {
+        *buffer = std::mem::replace(idle, Buffer::empty());
+        buffer.data.clear();
+        ctx.checkpoint()?;
+    }
+    Ok(())
+}
+
+fn push_buffer<T>(
+    ctx: &mut CallContext,
+    buffer: &mut Buffer<T>,
+    value: T,
+    reuse: bool,
+    select: impl FnOnce(&mut Search) -> &mut Buffer<T>,
+) -> Result<()> {
+    if reuse {
+        reuse_buffer(ctx, buffer, Buffer::<T>::initial_capacity(), select)?;
+    }
+    buffer.push(ctx, value)
 }
 
 /// Proves that every path to a rune or a match passes BeginText first. Other
@@ -128,23 +196,33 @@ fn prefix(
     ctx: &mut CallContext,
     program: View<'_>,
     visited: &mut [u32],
-) -> Result<(Option<Literal>, bool)> {
-    let mut literal = Literal {
-        runes: Buffer::empty(),
-        table: Buffer::empty(),
-        fold: false,
-        complete: false,
-        saves: Buffer::empty(),
-    };
+    literal: &mut Literal,
+    reuse_workspace: bool,
+) -> Result<bool> {
+    // Many prefixes end at the first capture's body. Keep its save inline
+    // until another save or a complete literal makes the table necessary.
+    let mut last_save = None;
     let mut pc = program.start;
     loop {
         ctx.charge(1)?;
         let instruction = *program.instructions.at(pc)?;
         match instruction.op {
-            Op::Save(slot) => literal.saves.push(ctx, (slot, literal.runes.data.len()))?,
+            Op::Save(slot) => {
+                if let Some(save) = last_save.replace((slot, literal.runes.data.len())) {
+                    push_buffer(ctx, &mut literal.saves, save, reuse_workspace, |idle| {
+                        &mut idle.literal.saves
+                    })?;
+                }
+            }
             Op::Rune(rune, fold) if literal.runes.data.is_empty() || fold == literal.fold => {
                 literal.fold = fold;
-                literal.runes.push(ctx, canonical(rune, fold))?;
+                push_buffer(
+                    ctx,
+                    &mut literal.runes,
+                    canonical(rune, fold),
+                    reuse_workspace,
+                    |idle| &mut idle.literal.runes,
+                )?;
             }
             Op::Match => {
                 literal.complete = true;
@@ -155,12 +233,24 @@ fn prefix(
         pc = instruction.next;
     }
     if literal.runes.data.is_empty() {
-        return Ok((None, anchored(ctx, program, pc, visited)?));
+        literal.saves = Buffer::empty();
+        return anchored(ctx, program, pc, visited);
     }
-    if !literal.complete {
+    if literal.complete {
+        if let Some(save) = last_save {
+            push_buffer(ctx, &mut literal.saves, save, reuse_workspace, |idle| {
+                &mut idle.literal.saves
+            })?;
+        }
+    } else {
         literal.saves = Buffer::empty();
     }
     let runes = &literal.runes.data;
+    if reuse_workspace {
+        reuse_buffer(ctx, &mut literal.table, runes.len(), |idle| {
+            &mut idle.literal.table
+        })?;
+    }
     literal.table.ensure(ctx, runes.len())?;
     literal.table.data.push(0);
     let mut matched = 0;
@@ -175,7 +265,7 @@ fn prefix(
         }
         literal.table.data.push(convert(matched)?);
     }
-    Ok((Some(literal), false))
+    Ok(false)
 }
 
 // Keep the byte loop independent of the fallible KMP scan's register pressure.
@@ -273,24 +363,92 @@ impl Literal {
 }
 
 impl Search {
-    pub fn new(ctx: &mut CallContext, program: View<'_>, captures: bool) -> Result<Self> {
-        let mut visited = Buffer::with_capacity(ctx, program.instructions.len())?;
-        for chunk in program.instructions.chunks(4096 / size_of::<u32>()) {
-            ctx.work_bytes(chunk.len() * size_of::<u32>())?;
-            visited.data.resize(visited.data.len() + chunk.len(), 0);
-        }
-        let (literal, anchored) = prefix(ctx, program, &mut visited.data)?;
-        Ok(Self {
+    fn empty() -> Self {
+        Self {
             current: Buffer::empty(),
             next: Buffer::empty(),
-            visited,
+            visited: Buffer::empty(),
             actions: Buffer::empty(),
             pool: Buffer::empty(),
             epoch: 1,
-            slots: if captures { 2 * program.names.len() } else { 2 },
-            literal,
-            anchored,
-        })
+            slots: 2,
+            literal: Literal {
+                runes: Buffer::empty(),
+                table: Buffer::empty(),
+                fold: false,
+                complete: false,
+                saves: Buffer::empty(),
+            },
+            anchored: false,
+            reuse_workspace: false,
+        }
+    }
+
+    /// Prepares independent search state for a program.
+    pub(super) fn new(ctx: &mut CallContext, program: View<'_>, captures: bool) -> Result<Self> {
+        let mut search = Self::empty();
+        search.prepare(ctx, program, captures)?;
+        Ok(search)
+    }
+
+    /// Runs a single search using the invocation's idle workspace.
+    pub(super) fn one<R>(
+        ctx: &mut CallContext,
+        program: View<'_>,
+        captures: bool,
+        text: &[u8],
+        from: usize,
+        finish: impl FnOnce(&mut CallContext, Option<&[usize]>) -> Result<R>,
+    ) -> Result<R> {
+        let mut search = Self::empty();
+        search.reuse_workspace = true;
+        let found = search
+            .prepare(ctx, program, captures)
+            .and_then(|()| search.find(ctx, program, text, from));
+        let found = match found {
+            Ok(found) => found,
+            Err(err) => {
+                ctx.regex_search = None;
+                return Err(err);
+            }
+        };
+        if search.pool.data.capacity() == 0
+            && let Some(pool) = search.idle_pool(ctx)
+        {
+            search.pool = std::mem::replace(pool, Buffer::empty());
+        }
+        ctx.regex_search = Some(search);
+        let result = finish(ctx, found.as_deref());
+        if result.is_err() {
+            ctx.regex_search = None;
+        } else if let Some(found) = found {
+            found.retain(ctx);
+        }
+        result
+    }
+
+    fn prepare(&mut self, ctx: &mut CallContext, program: View<'_>, captures: bool) -> Result<()> {
+        self.slots = if captures { 2 * program.names.len() } else { 2 };
+        if self.reuse_workspace {
+            reuse_buffer(ctx, &mut self.visited, program.instructions.len(), |idle| {
+                &mut idle.visited
+            })?;
+        }
+        self.visited.ensure(ctx, program.instructions.len())?;
+        for chunk in program.instructions.chunks(4096 / size_of::<u32>()) {
+            ctx.work_bytes(chunk.len() * size_of::<u32>())?;
+            self.visited
+                .data
+                .resize(self.visited.data.len() + chunk.len(), 0);
+        }
+        self.anchored = prefix(
+            ctx,
+            program,
+            &mut self.visited.data,
+            &mut self.literal,
+            self.reuse_workspace,
+        )?;
+        Ok(())
     }
 
     /// Matches a pattern that is exactly its literal, filling captures at the
@@ -300,27 +458,16 @@ impl Search {
         ctx: &mut CallContext,
         text: &[u8],
         from: usize,
-    ) -> Result<Option<Buffer<usize>>> {
-        let Some((start, end)) = self
-            .literal
-            .as_ref()
-            .ok_or(violation("literal search must have a literal"))?
-            .scan(ctx, text, from)?
-        else {
+    ) -> Result<Option<Captures>> {
+        let Some((start, end)) = self.literal.scan(ctx, text, from)? else {
             return Ok(None);
         };
         let mut captures = self.captures(ctx)?;
-        *captures.at_mut(0)? = start;
-        *captures.at_mut(1)? = end;
+        *captures.indices_mut().at_mut(0)? = start;
+        *captures.indices_mut().at_mut(1)? = end;
         let mut position = start;
         let mut offset = 0;
-        for &(slot, runes) in &self
-            .literal
-            .as_ref()
-            .ok_or(violation("literal search must have a literal"))?
-            .saves
-            .data
-        {
+        for &(slot, runes) in &self.literal.saves.data {
             ctx.charge(1)?;
             while offset < runes {
                 ctx.charge(1)?;
@@ -328,7 +475,7 @@ impl Search {
                 offset += 1;
             }
             if slot < self.slots {
-                *captures.at_mut(slot)? = position;
+                *captures.indices_mut().at_mut(slot)? = position;
             }
         }
         Ok(Some(captures))
@@ -346,8 +493,12 @@ impl Search {
         Ok(())
     }
 
-    fn captures(&mut self, ctx: &mut CallContext) -> Result<Buffer<usize>> {
-        let mut captures = self.pool.data.pop().unwrap_or_else(Buffer::empty);
+    fn captures(&mut self, ctx: &mut CallContext) -> Result<Captures> {
+        if self.slots == 2 {
+            ctx.work_bytes(2 * size_of::<usize>())?;
+            return Ok(Captures::Span([ABSENT; 2]));
+        }
+        let mut captures = self.capture_buffer(ctx)?;
         captures.ensure(ctx, self.slots)?;
         captures.data.clear();
         for start in (0..self.slots).step_by(512) {
@@ -355,7 +506,50 @@ impl Search {
             ctx.work_bytes(count * size_of::<usize>())?;
             captures.data.resize(start + count, ABSENT);
         }
-        Ok(captures)
+        Ok(Captures::Groups(captures))
+    }
+
+    fn idle_pool<'a>(&self, ctx: &'a mut CallContext) -> Option<&'a mut Buffer<Buffer<usize>>> {
+        ctx.regex_search
+            .as_mut()
+            .filter(|idle| self.reuse_workspace && idle.slots == self.slots)
+            .map(|idle| &mut idle.pool)
+    }
+
+    fn capture_buffer(&mut self, ctx: &mut CallContext) -> Result<Buffer<usize>> {
+        if let Some(groups) = self.pool.data.pop() {
+            return Ok(groups);
+        }
+        if let Some(pool) = self.idle_pool(ctx)
+            && pool
+                .data
+                .last()
+                .is_some_and(|groups| groups.data.capacity() == self.slots)
+            && let Some(groups) = pool.data.pop()
+        {
+            ctx.checkpoint()?;
+            return Ok(groups);
+        }
+        // Take the spare only where a fresh buffer would need this capacity.
+        if ctx.regex_captures.data.capacity() == self.slots {
+            return Ok(std::mem::replace(&mut ctx.regex_captures, Buffer::empty()));
+        }
+        Ok(Buffer::empty())
+    }
+
+    fn recycle(&mut self, ctx: &mut CallContext, captures: Captures) -> Result<()> {
+        if let Captures::Groups(groups) = captures {
+            // Idle storage can take this buffer back without allocating.
+            if let Some(pool) = self
+                .idle_pool(ctx)
+                .filter(|pool| pool.data.len() < pool.data.capacity())
+            {
+                pool.data.push(groups);
+            } else {
+                self.pool.push(ctx, groups)?;
+            }
+        }
+        Ok(())
     }
 
     fn add(
@@ -363,7 +557,7 @@ impl Search {
         ctx: &mut CallContext,
         program: View<'_>,
         pc: usize,
-        mut captures: Buffer<usize>,
+        mut captures: Captures,
         boundary: Boundary,
     ) -> Result<()> {
         let Boundary {
@@ -371,11 +565,18 @@ impl Search {
             before,
             after,
         } = boundary;
-        self.actions.push(ctx, Action::Visit(pc))?;
+        let indices = captures.indices_mut();
+        push_buffer(
+            ctx,
+            &mut self.actions,
+            Action::Visit(pc),
+            self.reuse_workspace,
+            |idle| &mut idle.actions,
+        )?;
         while let Some(action) = self.actions.data.pop() {
             ctx.charge(1)?;
             match action {
-                Action::Restore(slot, value) => *captures.at_mut(slot)? = value,
+                Action::Restore(slot, value) => *indices.at_mut(slot)? = value,
                 Action::Visit(pc) => {
                     if *self.visited.at(pc)? == self.epoch {
                         continue;
@@ -392,8 +593,8 @@ impl Search {
                         Op::Save(slot) => {
                             if slot < self.slots {
                                 self.actions
-                                    .push(ctx, Action::Restore(slot, *captures.at(slot)?))?;
-                                *captures.at_mut(slot)? = position;
+                                    .push(ctx, Action::Restore(slot, *indices.at(slot)?))?;
+                                *indices.at_mut(slot)? = position;
                             }
                             self.actions.push(ctx, Action::Visit(instruction.next))?;
                         }
@@ -403,14 +604,31 @@ impl Search {
                             }
                         }
                         _ => {
-                            let mut saved = self.pool.data.pop().unwrap_or_else(Buffer::empty);
-                            saved.data.clear();
-                            saved.extend(ctx, &captures.data)?;
-                            self.next.push(
+                            let saved = if let &[start, end] = &*indices {
+                                ctx.work_bytes(size_of_val(indices))?;
+                                Captures::Span([start, end])
+                            } else {
+                                let mut saved = self.capture_buffer(ctx)?;
+                                saved.data.clear();
+                                saved.extend(ctx, indices)?;
+                                Captures::Groups(saved)
+                            };
+                            push_buffer(
                                 ctx,
+                                &mut self.next,
                                 Thread {
                                     pc,
                                     captures: saved,
+                                },
+                                self.reuse_workspace,
+                                |idle| {
+                                    if idle.next.data.capacity()
+                                        == Buffer::<Thread>::initial_capacity()
+                                    {
+                                        &mut idle.next
+                                    } else {
+                                        &mut idle.current
+                                    }
                                 },
                             )?;
                         }
@@ -418,26 +636,23 @@ impl Search {
                 }
             }
         }
-        self.pool.push(ctx, captures)
+        self.recycle(ctx, captures)
     }
 
-    pub fn find(
+    /// Finds the first match at or after `from`, with byte offsets for its captures.
+    pub(super) fn find(
         &mut self,
         ctx: &mut CallContext,
         program: View<'_>,
         text: &[u8],
         from: usize,
-    ) -> Result<Option<Buffer<usize>>> {
+    ) -> Result<Option<Captures>> {
         self.current.data.clear();
         self.next.data.clear();
         if from > text.len() || (self.anchored && from > 0) {
             return Ok(None);
         }
-        if self
-            .literal
-            .as_ref()
-            .is_some_and(|literal| literal.complete)
-        {
+        if !self.literal.runes.data.is_empty() && self.literal.complete {
             return self.find_literal(ctx, text, from);
         }
         self.advance_epoch(ctx)?;
@@ -451,16 +666,14 @@ impl Search {
         loop {
             ctx.checkpoint()?;
             debug_assert!(!self.anchored || position == 0 || !self.next.data.is_empty());
-            if best.is_none() && self.next.data.is_empty() {
+            if best.is_none() && self.next.data.is_empty() && !self.literal.runes.data.is_empty() {
                 // With no thread running, a match can only start where the literal does.
-                if let Some(literal) = &self.literal {
-                    let Some((start, _)) = literal.scan(ctx, text, position)? else {
-                        return Ok(None);
-                    };
-                    if start != position {
-                        position = start;
-                        before = Some(previous(text, start)?);
-                    }
+                let Some((start, _)) = self.literal.scan(ctx, text, position)? else {
+                    return Ok(None);
+                };
+                if start != position {
+                    position = start;
+                    before = Some(previous(text, start)?);
                 }
             }
             let (after, width) = if position < text.len() {
@@ -471,7 +684,7 @@ impl Search {
             };
             if best.is_none() && (!self.anchored || position == 0) {
                 let mut captures = self.captures(ctx)?;
-                *captures.at_mut(0)? = position;
+                *captures.indices_mut().at_mut(0)? = position;
                 self.add(
                     ctx,
                     program,
@@ -496,14 +709,14 @@ impl Search {
             for mut thread in current.data.drain(..) {
                 ctx.charge(1)?;
                 if matched {
-                    self.pool.push(ctx, thread.captures)?;
+                    self.recycle(ctx, thread.captures)?;
                     continue;
                 }
                 let instruction = *program.instructions.at(thread.pc)?;
                 if matches!(instruction.op, Op::Match) {
-                    *thread.captures.at_mut(1)? = position;
+                    *thread.captures.indices_mut().at_mut(1)? = position;
                     if let Some(old) = best.replace(thread.captures) {
-                        self.pool.push(ctx, old)?;
+                        self.recycle(ctx, old)?;
                     }
                     matched = true;
                     continue;
@@ -529,7 +742,7 @@ impl Search {
                         },
                     )?;
                 } else {
-                    self.pool.push(ctx, thread.captures)?;
+                    self.recycle(ctx, thread.captures)?;
                 }
             }
             self.current = current;
@@ -590,6 +803,121 @@ mod tests {
         })
     }
 
+    #[test]
+    fn idle_workspace_releases_its_capacity_under_memory_pressure() {
+        let mut ctx = context(None);
+        let program =
+            Program::compile(&mut ctx, Value::bytes(b"\\A(a+)(b)?\\z"), "Regex.match").unwrap();
+        let program = program.view().unwrap();
+        let before = ctx.stats().retained_memory_bytes;
+        let run = |ctx: &mut CallContext| {
+            Search::one(ctx, program, false, b"aaab", 0, |_, found| {
+                assert_eq!(found, Some(&[0, 4][..]));
+                Ok(())
+            })
+        };
+        run(&mut ctx).unwrap();
+        let search_bytes = ctx.stats().retained_memory_bytes - before;
+        assert!(search_bytes > 0);
+        ctx.options.limits.memory_bytes = Some(ctx.stats().peak_memory_bytes);
+        run(&mut ctx).unwrap();
+        assert_eq!(ctx.stats().retained_memory_bytes, before + search_bytes);
+
+        let bytes = ctx.options.limits.memory_bytes.unwrap() - before;
+        let charge = ctx.reserve(bytes).unwrap();
+        assert!(ctx.regex_search.is_none());
+        assert_eq!(ctx.stats().retained_memory_bytes, before + bytes);
+        let error = ctx.reserve(1).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Memory);
+        drop(charge);
+        assert_eq!(ctx.checkpoint().unwrap_err(), error);
+    }
+
+    #[test]
+    fn empty_matches_reuse_one_thread_queue_at_the_exact_memory_limit() {
+        let mut ctx = context(None);
+        let program = Program::compile(&mut ctx, Value::bytes(b""), "Regex.match").unwrap();
+        let program = program.view().unwrap();
+        let search = |ctx: &mut CallContext| {
+            Search::one(ctx, program, false, b"", 0, |_, found| {
+                assert_eq!(found, Some(&[0, 0][..]));
+                Ok(())
+            })
+        };
+        search(&mut ctx).unwrap();
+        let warm = ctx.stats();
+        ctx.options.limits.memory_bytes = Some(warm.retained_memory_bytes);
+        search(&mut ctx).unwrap();
+        assert_eq!(
+            ctx.stats().retained_memory_bytes,
+            warm.retained_memory_bytes
+        );
+    }
+
+    #[test]
+    fn different_searches_fit_the_quota_of_independent_searches() {
+        let mut compiler = context(None);
+        let groups = Program::compile(
+            &mut compiler,
+            Value::bytes(b"(a+)(b?)(c?)(d?)(e?)"),
+            "Regex.match",
+        )
+        .unwrap();
+        let text = b"x".repeat(512);
+        let literal =
+            Program::compile(&mut compiler, Value::bytes(text.as_slice()), "Regex.match").unwrap();
+        let capture = |ctx: &mut CallContext| {
+            Search::one(
+                ctx,
+                groups.view().unwrap(),
+                true,
+                b"aaabcde",
+                0,
+                |_, found| {
+                    assert_eq!(found.unwrap().len(), 12);
+                    Ok(())
+                },
+            )
+        };
+        let predicate = |ctx: &mut CallContext| {
+            Search::one(ctx, literal.view().unwrap(), false, &text, 0, |_, found| {
+                assert_eq!(found, Some(&[0, text.len()][..]));
+                Ok(())
+            })
+        };
+
+        let mut independent = context(None);
+        capture(&mut independent).unwrap();
+        independent.regex_search = None;
+        independent.regex_captures = Buffer::empty();
+        predicate(&mut independent).unwrap();
+        let baseline = independent.stats();
+
+        let mut reused = context(Some(baseline.steps));
+        reused.options.limits.memory_bytes = Some(baseline.peak_memory_bytes);
+        capture(&mut reused).unwrap();
+        predicate(&mut reused).unwrap();
+        assert_eq!(reused.stats().steps, baseline.steps);
+    }
+
+    #[test]
+    fn returned_capture_storage_is_reclaimable_while_a_search_is_live() {
+        let mut ctx = context(None);
+        let program = Program::compile(&mut ctx, Value::bytes(b"(a)"), "Regex.match").unwrap();
+        let program = program.view().unwrap();
+        let mut search = Search::new(&mut ctx, program, true).unwrap();
+        let found = search.find(&mut ctx, program, b"a", 0).unwrap().unwrap();
+        let Captures::Groups(groups) = &found else {
+            panic!("expected group offsets")
+        };
+        let bytes = groups.data.capacity() * size_of::<usize>();
+        ctx.options.limits.memory_bytes = Some(ctx.stats().retained_memory_bytes);
+        found.retain(&mut ctx);
+        let charge = ctx.reserve(bytes).unwrap();
+        assert_eq!(ctx.regex_captures.data.capacity(), 0);
+        drop((search, charge));
+    }
+
     /// Returns every match found by stepping through `text` like `scan`.
     fn matches(
         ctx: &mut CallContext,
@@ -600,8 +928,8 @@ mod tests {
         let mut found = Vec::new();
         let mut from = 0;
         while let Some(indices) = search.find(ctx, program, text, from).unwrap() {
-            let (start, end) = (indices.data[0], indices.data[1]);
-            found.push(indices.data.clone());
+            let (start, end) = (indices[0], indices[1]);
+            found.push(indices.to_vec());
             from = if start == end { end + 1 } else { end };
             if from > text.len() {
                 break;
@@ -623,7 +951,7 @@ mod tests {
 
         let program = Program::compile(&mut ctx, Value::bytes(b"aab"), "Regex.match").unwrap();
         let mut search = Search::new(&mut ctx, program.view().unwrap(), false).unwrap();
-        let literal = search.literal.as_mut().unwrap();
+        let literal = &mut search.literal;
         literal.table.data.fill(u32::MAX);
         let error = literal.scan(&mut ctx, b"aaac", 0).unwrap_err();
         assert_eq!(error.kind, ErrorKind::Internal);
@@ -719,13 +1047,13 @@ mod tests {
                     let mut fast = Search::new(&mut ctx, view, captures).unwrap();
                     let mut plain = Search::new(&mut ctx, view, captures).unwrap();
                     plain.anchored = false;
-                    plain.literal = None;
+                    plain.literal.runes.data.clear();
                     for from in 0..=text.len() + 1 {
                         let fast = fast.find(&mut ctx, view, text, from).unwrap();
                         let plain = plain.find(&mut ctx, view, text, from).unwrap();
                         assert_eq!(
-                            fast.as_ref().map(|found| &found.data),
-                            plain.as_ref().map(|found| &found.data),
+                            fast.as_deref(),
+                            plain.as_deref(),
                             "{pattern} from {from} in {text:?}"
                         );
                     }
@@ -862,7 +1190,7 @@ mod tests {
                     }
                     let mut fast = Search::new(&mut ctx, view, captures).unwrap();
                     let mut plain = Search::new(&mut ctx, view, captures).unwrap();
-                    plain.literal = None;
+                    plain.literal.runes.data.clear();
                     assert_eq!(
                         matches(&mut ctx, &mut fast, view, &text),
                         matches(&mut ctx, &mut plain, view, &text),
@@ -961,7 +1289,7 @@ mod tests {
                 Program::compile(&mut ctx, Value::bytes(pattern.as_bytes()), "Regex.match")
                     .unwrap();
             let search = Search::new(&mut ctx, program.view().unwrap(), false).unwrap();
-            let literal = search.literal.as_ref().unwrap();
+            let literal = &search.literal;
             let mut texts = Vec::new();
             for case in 0..200 {
                 // Some texts span several chunks, so charges fall mid-scan.
@@ -1040,7 +1368,7 @@ mod tests {
                 .find(&mut ctx, program.view().unwrap(), &text, 0)
                 .unwrap()
                 .unwrap();
-            assert_eq!(found.data[..2], [2 * length, 3 * length]);
+            assert_eq!(found[..2], [2 * length, 3 * length]);
             ctx.stats().steps - before
         };
         let (small, large) = (cost(4096), cost(8192));

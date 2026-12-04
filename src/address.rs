@@ -1,4 +1,4 @@
-use crate::checked::Checked;
+use crate::checked::{Access, Checked};
 use crate::{
     CallContext, Error, ErrorKind, Result, Value, budget::Buffer, numeric::to_i64, ops, value::Kind,
 };
@@ -31,6 +31,7 @@ impl Hop {
 pub(crate) enum Root {
     Local(usize),
     Global(usize),
+    Binding(usize),
     Field(usize, usize),
     Object(std::sync::Arc<crate::objects::Instance>, usize),
     Environment(std::sync::Arc<crate::objects::Instance>, usize),
@@ -47,6 +48,7 @@ pub(crate) struct Bindings<'a> {
     pub recover: bool,
     pub locals: &'a mut [Option<Value>],
     pub globals: &'a mut [Option<Value>],
+    pub bindings: &'a mut [(Value, Value)],
     pub namespaces: &'a mut [crate::namespace::State],
 }
 
@@ -55,6 +57,7 @@ impl Bindings<'_> {
         match root {
             Root::Local(slot) => *self.locals.at_mut(*slot)? = value,
             Root::Global(slot) => *self.globals.at_mut(*slot)? = value,
+            Root::Binding(slot) => self.bindings.at_mut(*slot)?.1 = value.unwrap_or_default(),
             Root::Field(module, field) => {
                 self.namespaces
                     .at_mut(*module)?
@@ -71,15 +74,23 @@ impl Bindings<'_> {
     }
 }
 
+#[derive(Clone, Default)]
+pub(crate) enum Target {
+    #[default]
+    None,
+    Capability(crate::capability::SelectedMethod),
+    Exported(std::sync::Arc<crate::exports::Function>),
+}
+
 pub(crate) struct Address {
-    protected: crate::hash::Tag,
     root: Option<Root>,
-    path: Buffer<Hop>,
     pub value: Value,
-    pub selectors: Buffer<Value>,
+    pub target: Target,
+    path_base: u32,
+    path_len: u32,
+    selector_base: u32,
+    protected: crate::hash::Tag,
     pub member_target: bool,
-    pub exported: Option<std::sync::Arc<crate::exports::Function>>,
-    pub capability: Option<crate::capability::SelectedMethod>,
     /// Whether an index on the way here found its element missing, so that
     /// the value is nil and a write cannot reach its place. The address is
     /// then unrooted, and its path holds only that index.
@@ -88,6 +99,9 @@ pub(crate) struct Address {
     /// so an instance variable it reaches needs no type guard.
     pub proven: bool,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<Address>() == 80);
 
 impl Address {
     pub fn has_binding(&self) -> bool {
@@ -100,16 +114,17 @@ impl Address {
             _ => None,
         }
     }
+
     pub fn new(root: Option<usize>, value: Value) -> Self {
         Self {
-            protected: crate::hash::Tag::None,
             root: root.map(Root::Local),
-            path: Buffer::empty(),
             value,
-            selectors: Buffer::empty(),
+            target: Target::None,
+            path_base: 0,
+            path_len: 0,
+            selector_base: 0,
+            protected: crate::hash::Tag::None,
             member_target: false,
-            exported: None,
-            capability: None,
             missing: false,
             proven: false,
         }
@@ -118,6 +133,12 @@ impl Address {
     pub fn global(slot: usize, value: Value) -> Self {
         let mut address = Self::new(None, value);
         address.root = Some(Root::Global(slot));
+        address
+    }
+
+    pub fn binding(slot: usize, value: Value) -> Self {
+        let mut address = Self::new(None, value);
+        address.root = Some(Root::Binding(slot));
         address
     }
 
@@ -137,7 +158,7 @@ impl Address {
         address
     }
 
-    pub fn in_environment(mut self) -> crate::checked::Access<Self> {
+    pub fn in_environment(mut self) -> Access<Self> {
         let Some(Root::Object(instance, field)) = self.root.take() else {
             return Err(crate::checked::violation(
                 "environment address requires an object root",
@@ -147,96 +168,317 @@ impl Address {
         Ok(self)
     }
 
-    pub fn index(&mut self, ctx: &mut CallContext, args: &[Value]) -> Result<()> {
-        self.check_present(ctx)?;
+    /// Whether [`Addresses::check_top_present`] would fail for this address.
+    pub fn is_missing(&self) -> bool {
+        self.missing && self.path_len != 0
+    }
+
+    /// Rejects a write whose path passes through a protected record. The
+    /// reference reports such a write-back as an assignment.
+    pub fn check_writable(&self) -> Result<()> {
+        if self.protected.protected() {
+            Err(self.protected.mutation_error("assignment"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Restores the shared hop stack to a popped address's base on every exit path.
+struct HopGuard<'a> {
+    hops: &'a mut Vec<Hop>,
+    base: usize,
+}
+
+impl Drop for HopGuard<'_> {
+    fn drop(&mut self) {
+        self.hops.truncate(self.base);
+    }
+}
+
+/// The VM's pending write addresses together with their shared hop and selector
+/// stacks. Each address owns `hops[path_base..path_base + path_len]`; the top
+/// address owns `selectors[selector_base..]`.
+pub(crate) struct Addresses {
+    items: Buffer<Address>,
+    hops: Buffer<Hop>,
+    selectors: Buffer<Value>,
+}
+
+impl Addresses {
+    pub fn empty() -> Self {
+        Self {
+            items: Buffer::empty(),
+            hops: Buffer::empty(),
+            selectors: Buffer::empty(),
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.items.data.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stack_lengths(&self) -> (usize, usize, usize) {
+        (
+            self.items.data.len(),
+            self.hops.data.len(),
+            self.selectors.data.len(),
+        )
+    }
+
+    #[inline]
+    pub fn last(&self) -> Option<&Address> {
+        self.items.data.last()
+    }
+
+    #[inline]
+    pub fn top(&self) -> Access<&Address> {
+        self.items.top()
+    }
+
+    #[inline]
+    pub fn top_mut(&mut self) -> Access<&mut Address> {
+        self.items.top_mut()
+    }
+
+    #[inline]
+    pub fn top_selectors(&self) -> Access<&[Value]> {
+        let base = self.items.top()?.selector_base as usize;
+        self.selectors.tail(base)
+    }
+
+    #[inline(never)]
+    pub fn push(&mut self, ctx: &mut CallContext, mut address: Address) -> Result<()> {
+        address.path_base = crate::bytecode::narrow(self.hops.data.len())?;
+        address.path_len = 0;
+        address.selector_base = crate::bytecode::narrow(self.selectors.data.len())?;
+        if self.items.data.len() < self.items.data.capacity() {
+            self.items.data.push(address);
+            return Ok(());
+        }
+        self.items.push(ctx, address)
+    }
+
+    #[inline]
+    pub fn discard(&mut self) -> Access<()> {
+        let address = self.items.pop()?;
+        self.hops.data.truncate(address.path_base as usize);
+        self.selectors.data.truncate(address.selector_base as usize);
+        Ok(())
+    }
+
+    #[inline]
+    pub fn pop_value(&mut self) -> Access<Value> {
+        let address = self.items.pop()?;
+        self.hops.data.truncate(address.path_base as usize);
+        self.selectors.data.truncate(address.selector_base as usize);
+        Ok(address.value)
+    }
+
+    pub fn pop_member_target(&mut self) -> Access<(Value, Value)> {
+        let address = self.items.pop()?;
+        let base = address.selector_base as usize;
+        let result = self.selectors.at_mut(base).map(std::mem::take);
+        self.hops.data.truncate(address.path_base as usize);
+        self.selectors.data.truncate(base);
+        Ok((address.value, result?))
+    }
+
+    pub fn replace_top(&mut self, mut address: Address) -> Access<()> {
+        let top = self.items.top_mut()?;
+        let path_base = top.path_base;
+        let selector_base = top.selector_base;
+        self.hops.data.truncate(path_base as usize);
+        self.selectors.data.truncate(selector_base as usize);
+        address.path_base = path_base;
+        address.path_len = 0;
+        address.selector_base = selector_base;
+        *top = address;
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub fn truncate(&mut self, len: usize) {
+        if self.items.data.len() > len {
+            self.truncate_slow(len);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn truncate_slow(&mut self, len: usize) {
+        if let Some(first) = self.items.data.get(len) {
+            let path_base = first.path_base as usize;
+            let selector_base = first.selector_base as usize;
+            self.hops.data.truncate(path_base);
+            self.selectors.data.truncate(selector_base);
+            self.items.data.truncate(len);
+        }
+    }
+
+    /// Fails when an index on the way to the top address found its element
+    /// missing, which a write through the address cannot create.
+    #[inline]
+    pub fn check_top_present(&self, ctx: &mut CallContext) -> Result<()> {
+        let top = self.items.top()?;
+        if top.is_missing() {
+            let last = top.path_base as usize + top.path_len as usize - 1;
+            return Err(self.hops.at(last)?.missing(ctx)?);
+        }
+        Ok(())
+    }
+
+    pub fn index_top(&mut self, ctx: &mut CallContext, args: &[Value]) -> Result<()> {
+        self.check_top_present(ctx)?;
+        let top = self.items.top_mut()?;
         let single_arg = match args {
             [key] => Some(key),
             _ => None,
         };
         let value = if let Some(key) = single_arg {
-            ops::index(ctx, &self.value, key)?
+            ops::index(ctx, &top.value, key)?
         } else {
-            ops::index_many(ctx, &self.value, args)?
+            ops::index_many(ctx, &top.value, args)?
         };
-        if let Kind::Hash(hash) = &self.value.0 {
+        if let Kind::Hash(hash) = &top.value.0 {
             if hash.tag.protected() {
-                self.protected = hash.tag;
+                top.protected = hash.tag;
             }
         }
         let single = single_arg.is_some_and(|key| !matches!(key.0, Kind::Range(_)));
         let nil = matches!(value.0, Kind::Nil);
-        let child = if let Some(key) = single_arg.filter(|_| self.root.is_some() || (nil && single))
+        let child = if let Some(key) = single_arg.filter(|_| top.root.is_some() || (nil && single))
         {
-            stored_child(ctx, &self.value, key)?
+            stored_child(ctx, &top.value, key)?
         } else {
             None
         };
-        if let Some(key) = single_arg.filter(|_| self.root.is_some() && child.is_some()) {
-            let key = captured_key(&self.value, key)?;
-            self.path.push(
-                ctx,
-                Hop {
-                    container: self.value.clone(),
-                    key,
-                },
-            )?;
+        let path_base = top.path_base as usize;
+        if let Some(key) = single_arg.filter(|_| top.root.is_some() && child.is_some()) {
+            let key = captured_key(&top.value, key)?;
+            // Drop any dead nil hops left behind by an earlier refresh invalidation.
+            self.hops.data.truncate(path_base + top.path_len as usize);
+            let hop = Hop {
+                container: top.value.clone(),
+                key,
+            };
+            self.hops.push(ctx, hop)?;
+            top.path_len = crate::bytecode::narrow(self.hops.data.len() - path_base)?;
         } else {
-            self.root = None;
-            self.path.data.clear();
+            top.root = None;
+            self.hops.data.truncate(path_base);
+            top.path_len = 0;
         }
         let missing = nil
             && single
             && child.is_none()
-            && matches!(self.value.0, Kind::Array(_) | Kind::Hash(_));
+            && matches!(top.value.0, Kind::Array(_) | Kind::Hash(_));
         if let Some(key) = single_arg.filter(|_| missing) {
-            let container = std::mem::take(&mut self.value);
-            self.path.push(
+            let container = std::mem::take(&mut top.value);
+            self.hops.push(
                 ctx,
                 Hop {
                     container,
                     key: key.clone(),
                 },
             )?;
-            self.missing = true;
+            top.path_len = crate::bytecode::narrow(self.hops.data.len() - path_base)?;
+            top.missing = true;
         }
-        self.value = value;
+        top.value = value;
         Ok(())
     }
 
-    /// Fails when an index on the way to this address found its element
-    /// missing, which a write through the address cannot create.
-    /// Whether [`Self::check_present`] would fail.
-    pub fn is_missing(&self) -> bool {
-        self.missing && !self.path.data.is_empty()
-    }
-
-    pub fn check_present(&self, ctx: &mut CallContext) -> Result<()> {
-        match self.path.data.last() {
-            Some(hop) if self.missing => Err(hop.missing(ctx)?),
-            _ => Ok(()),
+    #[inline]
+    fn ensure_selectors(&mut self, ctx: &mut CallContext, additional: usize) -> Result<()> {
+        let needed = self
+            .selectors
+            .data
+            .len()
+            .checked_add(additional)
+            .ok_or_else(|| Error::new(ErrorKind::Memory, "allocation size overflow"))?;
+        if needed <= self.selectors.data.capacity() {
+            return Ok(());
         }
+        self.grow_selectors(ctx, needed)
     }
 
-    pub fn read_target(&mut self, ctx: &mut CallContext) -> Result<Value> {
-        if let [key] = self.selectors.data.as_mut_slice() {
-            let value = ops::index(ctx, &self.value, key)?;
-            *key = captured_key(&self.value, key)?;
+    #[cold]
+    #[inline(never)]
+    fn grow_selectors(&mut self, ctx: &mut CallContext, needed: usize) -> Result<()> {
+        let cap = self.selectors.data.capacity();
+        let next = if cap == 0 {
+            needed
+        } else {
+            cap.checked_mul(2)
+                .ok_or_else(|| Error::new(ErrorKind::Memory, "allocation size overflow"))?
+                .max(needed)
+        };
+        self.selectors.ensure(ctx, next)
+    }
+
+    pub fn push_selector_top(&mut self, ctx: &mut CallContext, key: Value) -> Result<()> {
+        self.ensure_selectors(ctx, 1)?;
+        self.selectors.data.push(key);
+        Ok(())
+    }
+
+    pub fn take_selectors_top(
+        &mut self,
+        ctx: &mut CallContext,
+        stack: &mut Buffer<Value>,
+        count: usize,
+    ) -> Result<()> {
+        if count == 1 {
+            self.ensure_selectors(ctx, 1)?;
+            ctx.charge(1)?;
+            let key = stack.pop()?;
+            self.selectors.data.push(key);
+            return Ok(());
+        }
+        self.ensure_selectors(ctx, count)?;
+        let base = stack.data.len() - count;
+        for value in stack.data.drain(base..) {
+            ctx.charge(1)?;
+            self.selectors.data.push(value);
+        }
+        Ok(())
+    }
+
+    pub fn read_target_top(&mut self, ctx: &mut CallContext) -> Result<Value> {
+        let top = self.items.top()?;
+        let base = top.selector_base as usize;
+        let end = self.selectors.data.len();
+        let selectors = self.selectors.span_mut(base, end)?;
+        if let [key] = selectors {
+            let value = ops::index(ctx, &top.value, key)?;
+            if let Some(captured) = captured_array_key(&top.value, key)? {
+                *key = captured;
+            }
             Ok(value)
         } else {
-            ops::index_many(ctx, &self.value, &self.selectors.data)
+            ops::index_many(ctx, &top.value, selectors)
         }
     }
 
-    pub fn assign(
-        mut self,
+    pub fn assign_top(
+        &mut self,
         ctx: &mut CallContext,
         bindings: Bindings<'_>,
-        pending: &mut [Self],
         value: Value,
     ) -> Result<Value> {
-        let selectors = std::mem::replace(&mut self.selectors, Buffer::empty());
-        self.apply(ctx, bindings, pending, |ctx, receiver| {
-            let [key] = selectors.data.as_slice() else {
+        let address = self.items.pop()?;
+        let selector_base = address.selector_base as usize;
+        let single_key = if self.selectors.data.len() == selector_base + 1 {
+            self.selectors.data.pop()
+        } else {
+            None
+        };
+        self.selectors.data.truncate(selector_base);
+        self.apply_popped(address, ctx, bindings, |ctx, receiver| {
+            let Some(key) = single_key else {
                 return Err(match &receiver.0 {
                     Kind::Array(_) => Error::new(
                         ErrorKind::Argument,
@@ -257,50 +499,83 @@ impl Address {
                     return Err(hash.tag.mutation_error("index assignment"));
                 }
             }
-            let receiver = ops::set_index(ctx, receiver, key.clone(), value.clone())?;
+            let receiver = ops::set_index(ctx, receiver, key, value.clone())?;
             Ok((receiver, value))
         })
     }
 
-    pub fn apply(
-        self,
+    pub fn apply_top(
+        &mut self,
         ctx: &mut CallContext,
-        mut bindings: Bindings<'_>,
-        pending: &mut [Self],
+        bindings: Bindings<'_>,
         action: impl FnOnce(&mut CallContext, Value) -> Result<(Value, Value)>,
     ) -> Result<Value> {
-        self.check_writable()?;
-        let Self {
-            protected: _,
+        let address = self.items.pop()?;
+        self.selectors.data.truncate(address.selector_base as usize);
+        self.apply_popped(address, ctx, bindings, action)
+    }
+
+    fn apply_popped(
+        &mut self,
+        address: Address,
+        ctx: &mut CallContext,
+        mut bindings: Bindings<'_>,
+        action: impl FnOnce(&mut CallContext, Value) -> Result<(Value, Value)>,
+    ) -> Result<Value> {
+        let path_base = address.path_base as usize;
+        let path_len = address.path_len as usize;
+        let hops = HopGuard {
+            hops: &mut self.hops.data,
+            base: path_base,
+        };
+        hops.hops.truncate(path_base + path_len);
+        address.check_writable()?;
+        let Address {
             root,
-            mut path,
             value,
-            selectors: _,
+            target: _,
+            path_base: _,
+            path_len: _,
+            selector_base: _,
+            protected: _,
             member_target: _,
-            exported: _,
-            capability: _,
             missing: _,
             proven: _,
-        } = self;
+        } = address;
         let Some(root) = root else {
             return action(ctx, value).map(|(_, result)| result);
         };
         // A handler or type guard can observe a rejected update. Keep the binding
         // intact until publication; otherwise transfer ownership for in-place writes.
         if bindings.guard.is_none() && !bindings.recover {
+            if let Root::Local(slot) = root
+                && path_len == 0
+                && self.items.data.is_empty()
+            {
+                let binding = bindings.locals.at_mut(slot)?;
+                *binding = None;
+                let (updated, result) = action(ctx, value)?;
+                *binding = Some(updated);
+                return Ok(result);
+            }
             bindings.set(ctx, &root, None)?;
         }
+        let pending = &mut self.items.data;
         let forward = pending.iter().any(|a| a.root.as_ref() == Some(&root));
         let mut changes = Buffer::empty();
         if forward {
-            changes.ensure(ctx, path.data.len() + 1)?;
+            changes.ensure(ctx, path_len + 1)?;
         }
         let old = forward.then(|| value.clone());
         let (mut updated, result) = action(ctx, value)?;
         if let Some(old) = old {
             changes.data.push((old, updated.clone()));
         }
-        while let Some(hop) = path.data.pop() {
+        while hops.hops.len() > path_base {
+            let hop = hops
+                .hops
+                .pop()
+                .ok_or(crate::checked::violation("address hop must be present"))?;
             ctx.charge(1)?;
             let old = forward.then(|| hop.container.clone());
             updated = ops::set_index(ctx, hop.container, hop.key, updated)?;
@@ -323,35 +598,74 @@ impl Address {
             };
             updated = guard.normalize_with(ctx, updated, context)?;
         }
-        refresh(ctx, root.clone(), &updated, pending, &changes.data)?;
+        if !pending.is_empty() {
+            refresh_slice(
+                ctx,
+                root.clone(),
+                &updated,
+                pending,
+                hops.hops,
+                &changes.data,
+            )?;
+        }
         bindings.set(ctx, &root, Some(updated))?;
         Ok(result)
     }
 
-    /// Rejects a write whose path passes through a protected record. The
-    /// reference reports such a write-back as an assignment.
-    pub fn check_writable(&self) -> Result<()> {
-        if self.protected.protected() {
-            Err(self.protected.mutation_error("assignment"))
-        } else {
-            Ok(())
+    #[inline(always)]
+    pub fn refresh(
+        &mut self,
+        ctx: &mut CallContext,
+        root: impl Into<Root>,
+        updated: &Value,
+        changes: &[(Value, Value)],
+    ) -> Result<()> {
+        if !self.items.data.is_empty() {
+            self.refresh_slow(ctx, root.into(), updated, changes)?;
         }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refresh_slow(
+        &mut self,
+        ctx: &mut CallContext,
+        root: Root,
+        updated: &Value,
+        changes: &[(Value, Value)],
+    ) -> Result<()> {
+        refresh_slice(
+            ctx,
+            root,
+            updated,
+            &mut self.items.data,
+            &mut self.hops.data,
+            changes,
+        )
     }
 }
 
 // A selected array element keeps its position while arguments or blocks grow its parent.
-fn captured_key(value: &Value, key: &Value) -> Result<Value> {
+fn captured_array_key(value: &Value, key: &Value) -> Result<Option<Value>> {
     if let Kind::Array(array) = &value.0 {
         if !matches!(key.0, Kind::Range(_)) {
             let length = array.buffer.data.len();
             if let Some(index) = ops::normalized(crate::sequence::integer(key)?, length)
                 .filter(|&index| index < length)
             {
-                return Ok(Value::int(to_i64(index)));
+                return Ok(Some(Value::int(to_i64(index))));
             }
         }
     }
-    Ok(key.clone())
+    Ok(None)
+}
+
+fn captured_key(value: &Value, key: &Value) -> Result<Value> {
+    Ok(match captured_array_key(value, key)? {
+        Some(captured) => captured,
+        None => key.clone(),
+    })
 }
 
 fn stored_child(ctx: &mut CallContext, value: &Value, key: &Value) -> Result<Option<Value>> {
@@ -363,7 +677,7 @@ fn stored_child(ctx: &mut CallContext, value: &Value, key: &Value) -> Result<Opt
         .and_then(|i| h.buffer.data.get(i))
         .cloned()),
         Kind::Hash(h) => Ok(h
-            .find(ctx, key.hash_key()?)?
+            .find_key_bytes(ctx, key.hash_key_storage(None::<&str>)?)?
             .map(|i| h.buffer.at(i).map(|pair| pair.1.clone()))
             .transpose()?),
         _ => Ok(None),
@@ -386,14 +700,15 @@ fn same_storage(a: &Value, b: &Value) -> bool {
     }
 }
 
-pub(crate) fn refresh(
+#[inline(never)]
+fn refresh_slice(
     ctx: &mut CallContext,
-    root: impl Into<Root>,
+    root: Root,
     updated: &Value,
     pending: &mut [Address],
+    hops: &mut [Hop],
     changes: &[(Value, Value)],
 ) -> Result<()> {
-    let root = root.into();
     for address in pending {
         ctx.charge(1)?;
         if address.root.as_ref() != Some(&root) {
@@ -413,7 +728,9 @@ pub(crate) fn refresh(
         };
         let mut current = updated.clone();
         let mut valid = true;
-        for hop in &mut address.path.data {
+        let start = address.path_base as usize;
+        let end = start + address.path_len as usize;
+        for hop in hops.span_mut(start, end)? {
             ctx.charge(1)?;
             if !unchanged(ctx, &hop.container, &current)? {
                 valid = false;
@@ -430,7 +747,11 @@ pub(crate) fn refresh(
             address.value = current;
         } else {
             address.root = None;
-            address.path.data.clear();
+            for hop in hops.span_mut(start, end)? {
+                hop.container = Value::nil();
+                hop.key = Value::nil();
+            }
+            address.path_len = 0;
         }
     }
     Ok(())

@@ -146,6 +146,10 @@ jobs:
         run: python3 scripts/golden.py --no-build --observations .cache/ci-golden/portable.jsonl
       - name: Compare SIMD and portable accounting counters
         run: python3 scripts/check-golden-counters .cache/ci-golden/simd.jsonl .cache/ci-golden/portable.jsonl
+      # test_fuzz_checker.py is left to fuzz.yml, which already runs it.
+      - name: Test compare, golden and footprint scripts
+        working-directory: scripts
+        run: python3 -m unittest test_compare test_golden test_footprint
 
   wasi:
     name: WASI

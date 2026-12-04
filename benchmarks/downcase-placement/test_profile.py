@@ -131,8 +131,10 @@ class SampleTests(unittest.TestCase):
         self.assertEqual(profile.ring_bytes(ring, 3 * RING_SIZE + 16, 8), data[16:24])
 
     def test_samples_are_read_as_the_ring_wraps(self):
-        # Two and a bit times round the ring, with records profile.py skips.
-        ips = [profile.PIE_BASE + 0x1000 + 64 * (index % 50) for index in range(70000)]
+        # Two and a bit times round the ring, whatever the page size, with
+        # records profile.py skips.
+        count = 2 * RING_SIZE // len(sample_record(0)) + 2000
+        ips = [profile.PIE_BASE + 0x1000 + 64 * (index % 50) for index in range(count)]
         records = [sample_record(ip) for ip in ips]
         for index in range(9000, len(records), 9000):
             records.insert(index, throttle_record())

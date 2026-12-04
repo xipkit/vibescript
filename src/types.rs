@@ -22,7 +22,7 @@ pub(crate) fn binding_name_matches(
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Scalar {
     Any,
     Int,
@@ -112,14 +112,14 @@ pub(crate) fn builtin_name(name: &str) -> Option<BuiltinName> {
     })
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Type {
     pub name: String,
     pub kind: TypeKind,
     pub nullable: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum TypeKind {
     Scalar(Scalar),
     Array(Option<Box<Type>>),
@@ -133,7 +133,7 @@ pub(crate) enum TypeKind {
     Named,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Field {
     pub name: Vec<u8>,
     pub ty: Type,
@@ -271,6 +271,24 @@ impl Prepared<'_> {
             return Ok(value);
         }
         Err(diagnostics::mismatch(ctx, self.ty, &value, context)?)
+    }
+
+    pub fn check_with_subject(
+        &self,
+        ctx: &mut CallContext,
+        value: Value,
+        subject: impl FnOnce() -> String,
+    ) -> Result<()> {
+        if visit(ctx, self.ty, value.clone(), &self.names, 0, false)?.is_some() {
+            return Ok(());
+        }
+        let subject = subject();
+        Err(diagnostics::mismatch(
+            ctx,
+            self.ty,
+            &value,
+            Context::Subject(subject.as_bytes()),
+        )?)
     }
 }
 

@@ -413,6 +413,11 @@ pub(super) fn state(
         index
     } else {
         let index = storage.namespaces.data.len();
+        if index == 0 {
+            // Most calls open only a few namespaces. Their inline field
+            // tables should not determine how many slots the call reserves.
+            storage.namespaces.ensure(ctx, 4)?;
+        }
         storage.namespaces.push(ctx, value)?;
         index
     };
@@ -490,14 +495,20 @@ pub(super) fn set(
     let index = state(program, ctx, storage, module)?;
     if let Some(backing) = &storage.namespaces.at(index)?.backing {
         if let Some(field) = crate::objects::field_slot(ctx, backing, name)? {
-            address::refresh(
+            let backing = backing.clone();
+            storage.addresses.refresh(
                 ctx,
-                address::Root::Environment(backing.clone(), field),
+                address::Root::Environment(backing, field),
                 &value,
-                &mut storage.addresses.data,
                 &[],
             )?;
         }
+        let backing = storage
+            .namespaces
+            .at(index)?
+            .backing
+            .as_ref()
+            .ok_or(violation("namespace backing must be present"))?;
         return crate::objects::set(ctx, backing, name, &value);
     }
     if let Some(field) = storage
@@ -506,13 +517,9 @@ pub(super) fn set(
         .fields
         .find(ctx, name.as_bytes())?
     {
-        address::refresh(
-            ctx,
-            address::Root::Field(index, field),
-            &value,
-            &mut storage.addresses.data,
-            &[],
-        )?;
+        storage
+            .addresses
+            .refresh(ctx, address::Root::Field(index, field), &value, &[])?;
     }
     storage
         .namespaces
@@ -693,7 +700,7 @@ pub(super) fn ambient_slot(
 ) -> Result<Option<usize>> {
     let frame = frames.at(current)?;
     let in_namespace = match frame.function() {
-        Some(f) => frame.program.functions.at(f)?.namespace.is_some(),
+        Some(f) => frame.program.functions.at(f)?.namespace().is_some(),
         None => false,
     };
     if !in_namespace {
@@ -721,7 +728,7 @@ pub(super) fn ambient_slot(
                 .program
                 .functions
                 .at(function)?
-                .local_names
+                .local_names(&parent.program)?
                 .iter()
                 .enumerate()
             {

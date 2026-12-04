@@ -40,6 +40,10 @@ use tokio::{runtime::Handle, sync::Semaphore};
 /// ```
 pub struct AsyncHostCall<'a> {
     backend: &'a mut dyn Backend,
+    /// Whether the host's latest poll left it waiting on its block. A block
+    /// call sets it when its poll leaves the block pending and clears it when
+    /// it ends; the invocation clears it before each poll of the host.
+    waiting: &'a AtomicBool,
 }
 
 trait Backend: Send {
@@ -101,13 +105,23 @@ impl AsyncHostCall<'_> {
     /// Arguments are isolated and accounted before script execution. `break`
     /// and nonlocal `return` remain pending even if the host ignores the returned
     /// control-flow error. Cancellation, exhausted limits and internal errors
-    /// cannot be swallowed. A nested panic is rethrown after retiring the block
-    /// and restoring the context. Catching it leaves the invocation terminal;
-    /// an earlier quota or cancellation failure keeps priority.
+    /// cannot be swallowed. While the host waits on the block, an interruption
+    /// reaches it through the block's result rather than by dropping the host's
+    /// future. A nested panic is rethrown after retiring the block and
+    /// restoring the context. Catching it leaves the invocation terminal; an
+    /// earlier quota or cancellation failure keeps priority.
     pub async fn call_block(&mut self, args: Vec<Value>) -> Result<Value> {
         let cancellation = self.backend.start_block(args)?;
         let mut guard = RetireOnDrop(Some(cancellation));
-        let result = std::future::poll_fn(|cx| self.backend.poll_block(cx)).await;
+        let waiting = Waiting(self.waiting);
+        let result = std::future::poll_fn(|cx| {
+            let poll = self.backend.poll_block(cx);
+            if poll.is_pending() {
+                waiting.0.store(true, Ordering::Relaxed);
+            }
+            poll
+        })
+        .await;
         guard.0 = None;
         result
     }
@@ -250,6 +264,15 @@ impl Drop for RetireOnDrop {
         if let Some(token) = &self.0 {
             token.cancel();
         }
+    }
+}
+
+/// Clears a host's waiting flag when its block call ends, including when the
+/// host drops the call or the block's panic unwinds through it.
+struct Waiting<'a>(&'a AtomicBool);
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
     }
 }
 
@@ -665,8 +688,16 @@ async fn invoke<'a, E: Holder + 'a, L: Lane<E>>(
         }
         Err(error) => return Ok(HostResult::Returned(Err(error))),
     };
+    // A host waiting on its block is left to receive the interruption from
+    // that block, which runs under the same limits: dropping the host instead
+    // would lose the block's result, and a panic the host would have caught
+    // would escape the invocation.
+    let waiting = AtomicBool::new(false);
     let result = {
-        let mut handle = AsyncHostCall { backend: call };
+        let mut handle = AsyncHostCall {
+            backend: call,
+            waiting: &waiting,
+        };
         // Catch construction and polling before unwinding can poison the driver.
         // The block caller receives the panic only after its execution is restored.
         let future = async {
@@ -682,8 +713,9 @@ async fn invoke<'a, E: Holder + 'a, L: Lane<E>>(
         tokio::pin!(future);
         tokio::select! {
             biased;
-            _ = watch.wait() => HostResult::Returned(Err(retiring())),
+            _ = watch.wait(&waiting) => HostResult::Returned(Err(retiring())),
             result = std::future::poll_fn(|cx| {
+                waiting.store(false, Ordering::Relaxed);
                 match catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx))) {
                     Ok(Poll::Ready(result)) => Poll::Ready(HostResult::Returned(result)),
                     Ok(Poll::Pending) => Poll::Pending,
@@ -824,6 +856,9 @@ impl Driver<Worker> {
     }
 }
 
+/// How often a [`Watch`] looks for an interruption.
+pub(super) const WATCH_INTERVAL: Duration = Duration::from_millis(5);
+
 struct Watch {
     cancellation: CancellationToken,
     deadline: Option<Instant>,
@@ -839,17 +874,20 @@ impl Watch {
         }
     }
 
-    async fn wait(&self) {
+    /// Returns once the invocation is interrupted while its host is not
+    /// `waiting` on its block.
+    async fn wait(&self, waiting: &AtomicBool) {
         loop {
-            if self.cancellation.is_cancelled()
-                || self
-                    .deadline
-                    .is_some_and(|deadline| Instant::now() >= deadline)
-                || self.memory.interrupted.load(Ordering::Acquire)
+            if !waiting.load(Ordering::Relaxed)
+                && (self.cancellation.is_cancelled()
+                    || self
+                        .deadline
+                        .is_some_and(|deadline| Instant::now() >= deadline)
+                    || self.memory.interrupted.load(Ordering::Acquire))
             {
                 return;
             }
-            crate::asynchronous::pause(Duration::from_millis(5)).await;
+            crate::asynchronous::pause(WATCH_INTERVAL).await;
         }
     }
 }
@@ -1513,7 +1551,11 @@ mod tests {
             cancellation,
         };
         {
-            let mut handle = AsyncHostCall { backend: &mut call };
+            let waiting = AtomicBool::new(false);
+            let mut handle = AsyncHostCall {
+                backend: &mut call,
+                waiting: &waiting,
+            };
             let future = handle.call_block(vec![]);
             tokio::pin!(future);
             std::future::poll_fn(|cx| {
@@ -1538,12 +1580,119 @@ mod tests {
         assert_eq!(slots.available_permits(), 1);
     }
 
-    async fn caught_async_block_panics(bridge: bool) {
-        use std::{
-            future::poll_fn,
-            panic::{AssertUnwindSafe, catch_unwind},
-            sync::atomic::AtomicUsize,
+    async fn with_panic_label<T>(label: &str, future: impl Future<Output = T> + Send) -> T {
+        let result = {
+            let mut future = std::pin::pin!(future);
+            std::future::poll_fn(|cx| {
+                match catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx))) {
+                    Ok(Poll::Ready(value)) => Poll::Ready(Ok(value)),
+                    Ok(Poll::Pending) => Poll::Pending,
+                    Err(panic) => Poll::Ready(Err(panic)),
+                }
+            })
+            .await
         };
+        match result {
+            Ok(value) => value,
+            Err(panic) => {
+                let message = panic
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| panic.downcast_ref::<&str>().copied());
+                match message {
+                    Some(message) if message.contains(label) => resume_unwind(panic),
+                    Some(message) => panic!("{label}: {message}"),
+                    None => panic!("{label}: non-string panic payload"),
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[cfg_attr(not(panic = "unwind"), ignore = "catching a panic requires unwinding")]
+    async fn scenario_panic_wrapper_exposes_label_and_preserves_original_panic() {
+        let label = "bridge=false/nested=true/leaf=sync/prior=Some(Cancelled)";
+        assert_eq!(with_panic_label(label, async { 7 }).await, 7);
+
+        let catch = |future: Pin<Box<dyn Future<Output = ()> + Send>>| async move {
+            let mut future = future;
+            std::future::poll_fn(|cx| {
+                match catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx))) {
+                    Ok(Poll::Ready(())) => Poll::Ready(Ok(())),
+                    Ok(Poll::Pending) => Poll::Pending,
+                    Err(panic) => Poll::Ready(Err(panic)),
+                }
+            })
+            .await
+            .expect_err("expected panic to escape")
+        };
+
+        let escaped = catch(Box::pin(with_panic_label(label, async {
+            tokio::task::yield_now().await;
+            resume_unwind(Box::new("nested host panic"));
+        })))
+        .await;
+        assert_eq!(
+            escaped.downcast_ref::<String>().map(String::as_str),
+            Some("bridge=false/nested=true/leaf=sync/prior=Some(Cancelled): nested host panic")
+        );
+
+        let escaped = catch(Box::pin(with_panic_label(label, async {
+            panic!("assertion failed: {}", 42);
+        })))
+        .await;
+        assert_eq!(
+            escaped.downcast_ref::<String>().map(String::as_str),
+            Some("bridge=false/nested=true/leaf=sync/prior=Some(Cancelled): assertion failed: 42")
+        );
+
+        let escaped = catch(Box::pin(with_panic_label(label, async {
+            panic!("{label} was still pending after 3s");
+        })))
+        .await;
+        assert_eq!(
+            escaped.downcast_ref::<String>().map(String::as_str),
+            Some(
+                "bridge=false/nested=true/leaf=sync/prior=Some(Cancelled) was still pending after 3s"
+            )
+        );
+
+        let escaped = catch(Box::pin(with_panic_label(label, async {
+            std::panic::panic_any(99usize);
+        })))
+        .await;
+        assert_eq!(
+            escaped.downcast_ref::<String>().map(String::as_str),
+            Some(
+                "bridge=false/nested=true/leaf=sync/prior=Some(Cancelled): non-string panic payload"
+            )
+        );
+    }
+
+    async fn caught_async_block_panics(bridge: bool) {
+        for nested in [false, true] {
+            for leaf in ["async", "construct", "sync", "sync_method"] {
+                for prior in [None, Some(ErrorKind::Memory), Some(ErrorKind::Cancelled)] {
+                    let label =
+                        format!("bridge={bridge}/nested={nested}/leaf={leaf}/prior={prior:?}");
+                    with_panic_label(
+                        &label,
+                        caught_async_block_panic_scenario(bridge, nested, leaf, prior, &label),
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+
+    async fn caught_async_block_panic_scenario(
+        bridge: bool,
+        nested: bool,
+        leaf: &'static str,
+        prior: Option<ErrorKind>,
+        label: &str,
+    ) {
+        use std::{future::poll_fn, sync::atomic::AtomicUsize};
 
         struct Dropped(Arc<AtomicUsize>);
         impl Drop for Dropped {
@@ -1552,218 +1701,204 @@ mod tests {
             }
         }
 
-        for nested in [false, true] {
-            for leaf in ["async", "construct", "sync", "sync_method"] {
-                for prior in [None, Some(ErrorKind::Memory), Some(ErrorKind::Cancelled)] {
-                    let label =
-                        format!("bridge={bridge}/nested={nested}/leaf={leaf}/prior={prior:?}");
-                    let expected = prior.unwrap_or(ErrorKind::Internal);
-                    let finished = Arc::new(AtomicUsize::new(0));
-                    let caught = Arc::new(AtomicUsize::new(0));
-                    let handlers = Arc::new(AtomicUsize::new(0));
-                    let dropped = Arc::new(AtomicUsize::new(0));
-                    let memory = Arc::new(crate::actor::Actor::new(None));
-                    let heap = Arc::new(crate::actor::Actor::new(
-                        crate::objects::HeapWatch::default(),
-                    ));
-                    let mut engine = crate::Engine::new();
-                    let (observed, retired) = (caught.clone(), dropped.clone());
-                    engine.register_method(
-                        "inspect",
-                        crate::HostMethod::new_async("inspect", move |call, _, _| {
-                            let (observed, retired) = (observed.clone(), retired.clone());
-                            Box::pin(async move {
-                                let before = std::ptr::from_mut(call.context()?).addr();
-                                let caught = {
-                                    let future = call.call_block(vec![]);
-                                    tokio::pin!(future);
-                                    poll_fn(|cx| {
-                                        match catch_unwind(AssertUnwindSafe(|| {
-                                            future.as_mut().poll(cx)
-                                        })) {
-                                            Ok(Poll::Pending) => Poll::Pending,
-                                            result => Poll::Ready(result),
-                                        }
-                                    })
-                                    .await
-                                };
-                                let panic = caught
-                                    .expect_err("the block must propagate the original panic");
-                                assert_eq!(
-                                    panic.downcast_ref::<&str>(),
-                                    Some(&"nested host panic")
-                                );
-                                let seen = observed.fetch_add(1, Ordering::SeqCst) + 1;
-                                assert_eq!(retired.load(Ordering::SeqCst), seen);
-                                assert_eq!(std::ptr::from_mut(call.context()?).addr(), before);
-                                let error = call.context()?.checkpoint().unwrap_err();
-                                assert_eq!(error.kind, expected);
-                                assert_eq!(call.receiver().unwrap_err().kind, expected);
-                                assert_eq!(
-                                    call.set_receiver_field(b"x", &Value::int(1))
-                                        .unwrap_err()
-                                        .kind,
-                                    expected
-                                );
-                                for _ in 0..2 {
-                                    let again = call.call_block(vec![]).await.unwrap_err();
-                                    assert_eq!(again.kind, expected);
-                                    assert_eq!(again.message, error.message);
-                                }
-                                Ok(Value::int(999))
-                            })
-                        }),
-                    );
-                    engine.register_method(
-                        "bridge",
-                        crate::HostMethod::new_with_block("bridge", |call, _, _| {
-                            call.call_block(&[])
-                        }),
-                    );
-                    engine.register_method(
-                        "relay",
-                        crate::HostMethod::new_async("relay", |call, _, _| {
-                            Box::pin(async move { call.call_block(vec![]).await })
-                        }),
-                    );
-                    let (saved_memory, saved_heap) = (memory.clone(), heap.clone());
-                    let fail = move |ctx: &mut CallContext| -> Result<Value> {
-                        saved_memory.with(|memory| *memory = Some(ctx.identity()));
-                        saved_heap.with(|heap| *heap = crate::objects::watch_heap(ctx));
-                        match prior {
-                            Some(ErrorKind::Memory) => {
-                                let _ignored = ctx.bytes(&[0; 65_536]);
+        let expected = prior.unwrap_or(ErrorKind::Internal);
+        let finished = Arc::new(AtomicUsize::new(0));
+        let caught = Arc::new(AtomicUsize::new(0));
+        let handlers = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let memory = Arc::new(crate::actor::Actor::new(None));
+        let heap = Arc::new(crate::actor::Actor::new(
+            crate::objects::HeapWatch::default(),
+        ));
+        let mut engine = crate::Engine::new();
+        let (observed, retired) = (caught.clone(), dropped.clone());
+        engine.register_method(
+            "inspect",
+            crate::HostMethod::new_async("inspect", move |call, _, _| {
+                let (observed, retired) = (observed.clone(), retired.clone());
+                Box::pin(async move {
+                    let before = std::ptr::from_mut(call.context()?).addr();
+                    let caught = {
+                        let future = call.call_block(vec![]);
+                        tokio::pin!(future);
+                        poll_fn(|cx| {
+                            match catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx))) {
+                                Ok(Poll::Pending) => Poll::Pending,
+                                result => Poll::Ready(result),
                             }
-                            Some(ErrorKind::Cancelled) => {
-                                ctx.cancellation().cancel();
-                                let _ignored = ctx.checkpoint();
-                            }
-                            _ => (),
-                        }
-                        panic!("nested host panic");
+                        })
+                        .await
                     };
-                    let fail = Arc::new(fail);
-                    let retired = dropped.clone();
-                    if leaf == "sync" {
-                        engine.register("leaf", move |ctx, _| {
-                            let _guard = Dropped(retired.clone());
-                            fail(ctx)
-                        });
-                    } else if leaf == "sync_method" {
-                        engine.register_method(
-                            "leaf",
-                            crate::HostMethod::new_with_block("leaf", move |call, _, _| {
-                                let _guard = Dropped(retired.clone());
-                                fail(call.context())
-                            }),
-                        );
-                    } else {
-                        engine.register_method(
-                            "leaf",
-                            crate::HostMethod::new_async("leaf", move |call, _, _| {
-                                let fail = fail.clone();
-                                let guard = Dropped(retired.clone());
-                                if leaf == "construct" {
-                                    return Box::pin(std::future::ready(fail(
-                                        call.context().unwrap(),
-                                    )));
-                                }
-                                Box::pin(async move {
-                                    let _guard = guard;
-                                    tokio::task::yield_now().await;
-                                    fail(call.context()?)
-                                })
-                            }),
-                        );
-                    }
-                    let marked = handlers.clone();
-                    engine.register("mark", move |_, _| {
-                        marked.fetch_add(1, Ordering::SeqCst);
-                        Ok(Value::nil())
-                    });
-                    let leaf = if nested {
-                        "relay { leaf(b) }"
-                    } else {
-                        "leaf(b)"
-                    };
-                    let body = format!(
-                        "inspect {{ begin; b=Item.new; b.child=b; {leaf}; rescue; mark(); ensure; mark(); end }}"
-                    );
-                    let body = if bridge {
-                        format!("bridge {{ {body} }}")
-                    } else {
-                        body
-                    };
-                    let script = engine.compile(&format!("class Item; property child: Item?; end; def run -> any; begin; {body}; mark(); rescue; mark(); ensure; mark(); end; end")).unwrap();
-                    let done = finished.clone();
-                    let slots = Arc::new(Semaphore::new(1));
-                    let pool = slots.clone();
-                    let executor = std::thread::current().id();
-                    let mut work = work(
-                        &script,
-                        Arc::new(move || {
-                            assert_ne!(std::thread::current().id(), executor);
-                            assert_eq!(pool.available_permits(), 0);
-                            done.fetch_add(1, Ordering::SeqCst);
-                        }),
-                    );
-                    work.execution.execution.context.options.limits.memory_bytes = Some(32_768);
-                    let driver = Driver {
-                        slots: slots.clone(),
-                        handle: Handle::current(),
-                        _lane: Worker,
-                    };
-                    let outcome = within(
-                        Duration::from_secs(3),
-                        &label,
-                        driver.drive::<Result<Outcome>>(work),
-                    )
-                    .await
-                    .unwrap()
-                    .unwrap_err();
-                    assert_eq!(outcome.kind, expected, "{label}: {}", outcome.message);
-                    if prior.is_none() {
-                        assert!(
-                            outcome
-                                .message
-                                .ends_with("block was abandoned before completion"),
-                            "{label}: {}",
-                            outcome.message
-                        );
-                    }
-                    assert_eq!(caught.load(Ordering::SeqCst), 1, "{label}");
-                    assert_eq!(handlers.load(Ordering::SeqCst), 0, "{label}");
-                    assert_eq!(finished.load(Ordering::SeqCst), 1, "{label}");
-                    assert_eq!(slots.available_permits(), 1, "{label}");
-                    let runner = crate::asynchronous::Runner::new(1).unwrap();
-                    let options = CallOptions {
-                        limits: crate::Limits {
-                            memory_bytes: Some(32_768),
-                            ..crate::Limits::default()
-                        },
-                        ..CallOptions::default()
-                    };
-                    let error = within(
-                        Duration::from_secs(3),
-                        &label,
-                        runner.call(script, "run".into(), vec![], options),
-                    )
-                    .await
-                    .unwrap_err();
-                    assert_eq!(error.kind, expected, "{label}: {}", error.message);
-                    assert_eq!(caught.load(Ordering::SeqCst), 2, "{label}");
-                    assert_eq!(dropped.load(Ordering::SeqCst), 2, "{label}");
-                    assert_eq!(handlers.load(Ordering::SeqCst), 0, "{label}");
-                    assert_eq!(runner.available_slots(), 1, "{label}");
-                    assert!(heap.read(crate::objects::HeapWatch::gone), "{label}");
+                    let panic = caught.expect_err("the block must propagate the original panic");
+                    assert_eq!(panic.downcast_ref::<&str>(), Some(&"nested host panic"));
+                    let seen = observed.fetch_add(1, Ordering::SeqCst) + 1;
+                    assert_eq!(retired.load(Ordering::SeqCst), seen);
+                    assert_eq!(std::ptr::from_mut(call.context()?).addr(), before);
+                    let error = call.context()?.checkpoint().unwrap_err();
+                    assert_eq!(error.kind, expected);
+                    assert_eq!(call.receiver().unwrap_err().kind, expected);
                     assert_eq!(
-                        memory.read(|memory| memory.as_ref().map(Arc::strong_count)),
-                        Some(1),
-                        "{label}"
+                        call.set_receiver_field(b"x", &Value::int(1))
+                            .unwrap_err()
+                            .kind,
+                        expected
                     );
+                    for _ in 0..2 {
+                        let again = call.call_block(vec![]).await.unwrap_err();
+                        assert_eq!(again.kind, expected);
+                        assert_eq!(again.message, error.message);
+                    }
+                    Ok(Value::int(999))
+                })
+            }),
+        );
+        engine.register_method(
+            "bridge",
+            crate::HostMethod::new_with_block("bridge", |call, _, _| call.call_block(&[])),
+        );
+        engine.register_method(
+            "relay",
+            crate::HostMethod::new_async("relay", |call, _, _| {
+                Box::pin(async move { call.call_block(vec![]).await })
+            }),
+        );
+        let (saved_memory, saved_heap) = (memory.clone(), heap.clone());
+        let fail = move |ctx: &mut CallContext| -> Result<Value> {
+            saved_memory.with(|memory| *memory = Some(ctx.identity()));
+            saved_heap.with(|heap| *heap = crate::objects::watch_heap(ctx));
+            match prior {
+                Some(ErrorKind::Memory) => {
+                    let _ignored = ctx.bytes(&[0; 65_536]);
                 }
+                Some(ErrorKind::Cancelled) => {
+                    ctx.cancellation().cancel();
+                    let _ignored = ctx.checkpoint();
+                }
+                _ => (),
             }
+            panic!("nested host panic");
+        };
+        let fail = Arc::new(fail);
+        let retired = dropped.clone();
+        if leaf == "sync" {
+            engine.register("leaf", move |ctx, _| {
+                let _guard = Dropped(retired.clone());
+                fail(ctx)
+            });
+        } else if leaf == "sync_method" {
+            engine.register_method(
+                "leaf",
+                crate::HostMethod::new_with_block("leaf", move |call, _, _| {
+                    let _guard = Dropped(retired.clone());
+                    fail(call.context())
+                }),
+            );
+        } else {
+            engine.register_method(
+                "leaf",
+                crate::HostMethod::new_async("leaf", move |call, _, _| {
+                    let fail = fail.clone();
+                    let guard = Dropped(retired.clone());
+                    if leaf == "construct" {
+                        return Box::pin(std::future::ready(fail(call.context().unwrap())));
+                    }
+                    Box::pin(async move {
+                        let _guard = guard;
+                        tokio::task::yield_now().await;
+                        fail(call.context()?)
+                    })
+                }),
+            );
         }
+        let marked = handlers.clone();
+        engine.register("mark", move |_, _| {
+            marked.fetch_add(1, Ordering::SeqCst);
+            Ok(Value::nil())
+        });
+        let leaf = if nested {
+            "relay { leaf(b) }"
+        } else {
+            "leaf(b)"
+        };
+        let body = format!(
+            "inspect {{ begin; b=Item.new; b.child=b; {leaf}; rescue; mark(); ensure; mark(); end }}"
+        );
+        let body = if bridge {
+            format!("bridge {{ {body} }}")
+        } else {
+            body
+        };
+        let script = engine
+            .compile(&format!(
+                "class Item; property child: Item?; end; def run -> any; begin; {body}; mark(); rescue; mark(); ensure; mark(); end; end"
+            ))
+            .unwrap();
+        let done = finished.clone();
+        let slots = Arc::new(Semaphore::new(1));
+        let pool = slots.clone();
+        let executor = std::thread::current().id();
+        let mut work = work(
+            &script,
+            Arc::new(move || {
+                assert_ne!(std::thread::current().id(), executor);
+                assert_eq!(pool.available_permits(), 0);
+                done.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        work.execution.execution.context.options.limits.memory_bytes = Some(32_768);
+        let driver = Driver {
+            slots: slots.clone(),
+            handle: Handle::current(),
+            _lane: Worker,
+        };
+        let outcome = within(
+            Duration::from_secs(3),
+            label,
+            driver.drive::<Result<Outcome>>(work),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(outcome.kind, expected, "{label}: {}", outcome.message);
+        if prior.is_none() {
+            assert!(
+                outcome
+                    .message
+                    .ends_with("block was abandoned before completion"),
+                "{label}: {}",
+                outcome.message
+            );
+        }
+        assert_eq!(caught.load(Ordering::SeqCst), 1, "{label}");
+        assert_eq!(handlers.load(Ordering::SeqCst), 0, "{label}");
+        assert_eq!(finished.load(Ordering::SeqCst), 1, "{label}");
+        assert_eq!(slots.available_permits(), 1, "{label}");
+        let runner = crate::asynchronous::Runner::new(1).unwrap();
+        let options = CallOptions {
+            limits: crate::Limits {
+                memory_bytes: Some(32_768),
+                ..crate::Limits::default()
+            },
+            ..CallOptions::default()
+        };
+        let error = within(
+            Duration::from_secs(3),
+            label,
+            runner.call(script, "run".into(), vec![], options),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind, expected, "{label}: {}", error.message);
+        assert_eq!(caught.load(Ordering::SeqCst), 2, "{label}");
+        assert_eq!(dropped.load(Ordering::SeqCst), 2, "{label}");
+        assert_eq!(handlers.load(Ordering::SeqCst), 0, "{label}");
+        assert_eq!(runner.available_slots(), 1, "{label}");
+        assert!(heap.read(crate::objects::HeapWatch::gone), "{label}");
+        assert_eq!(
+            memory.read(|memory| memory.as_ref().map(Arc::strong_count)),
+            Some(1),
+            "{label}"
+        );
     }
 
     #[tokio::test]
@@ -1830,8 +1965,10 @@ mod tests {
                             failure: None,
                             cancellation,
                         };
+                        let waiting = AtomicBool::new(false);
                         let mut call = AsyncHostCall {
                             backend: &mut invocation,
+                            waiting: &waiting,
                         };
                         match access {
                             "receiver" => call.receiver().map(|_| ()),
@@ -1855,8 +1992,10 @@ mod tests {
                             failure: None,
                             cancellation,
                         };
+                        let waiting = AtomicBool::new(false);
                         let mut call = AsyncHostCall {
                             backend: &mut invocation,
+                            waiting: &waiting,
                         };
                         let result = match access {
                             "receiver" => call.receiver().map(|_| ()),

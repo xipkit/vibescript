@@ -68,7 +68,9 @@ A shape's runtime value, a record, is an ordinary hash. It keeps insertion order
 
 Field positions are not fixed at compile time. Shape types are structural and order-free, so the checker interns their fields sorted by name, while a record's insertion order is observable and depends on how it was built: a literal's order, a JSON document's, or a host's. A lookup with a literal key compares the record's keys in order, and with shared keys the comparisons are short.
 
-Literal string reads use `IndexLiteral`: a plain hash borrows the key's compiled bytes, avoiding the shared-literal import, temporary operand and separate instruction. Lookup still respects the actual record's order. Instances, tagged hashes and host objects keep general indexing, and results whose types can contain callables keep the export check.
+Literal string reads use `IndexLiteral`: a plain hash borrows the key's compiled bytes, avoiding the shared-literal import, temporary operand and separate instruction. Lookup still respects the actual record's order, using inline fixed-width slot comparisons for short keys and a pointer-equality fast path in `bytes_equal` for shared heap keys while preserving `work_bytes` accounting. Instances, tagged hashes and host objects keep general indexing, and results whose types can contain callables keep the export check.
+
+Hash literals whose compile-time keys are all distinct and below the 16-entry index threshold emit `Extended::Hash(n, true)` and run via an outlined helper from `simple::run`, collecting entries directly into an exact-capacity buffer without duplicate-key scans while keeping per-entry charges and depth checks. Duplicate-key and wider literals keep `Hash::insert`.
 
 Records a host passes in share their keys as well. An import keeps the keys it copies from small hashes, under 16 entries, in a table of 64 slots by a hash of their bytes, and the records after the first reuse them; a JSON-shaped argument of 256 records of four fields held 1,024 key copies, half of the call's tracked memory. Dictionaries do not use the table, since their keys do not repeat.
 
@@ -114,6 +116,28 @@ do not acquire spare capacity. Only the removed element-copy work and array
 header allocation disappear; the append and loop instructions keep their charges.
 Loops whose last result is returned keep that result and the original update.
 
+## Copy-on-write string appends
+
+String concatenation (`+` and `AddStore`) reuses its left operand's buffer in
+place when it is a uniquely-owned, unshared runtime string charged to the
+current call (`Arc::get_mut` succeeds, `shared` is uninitialized, and the
+call owns its charge). Unlike array loop tails, which use exact-capacity
+reallocation (`push_exact`), in-place string append uses amortized doubling
+(`new_len.max(old_cap * 2)`) so repeated `s += ...` loops avoid O(N²)
+reallocation volume while one-shot concatenations continue to allocate exact
+capacity. Growth clamps to exact `new_len` whenever doubling would exceed the
+call's remaining memory headroom, so a program that fits under exact growth
+does not fail under amortized growth.
+
+Calls that grow a string past exact capacity record a flag on `CallContext` and
+shrink uniquely-owned over-provisioned strings back to exact capacity on call
+completion (and before escaping into host callbacks or object cleanup). Returned
+strings therefore keep exact retained capacity rather than retaining growth
+history, while calls that never grow a string pay no completion walk. If a call
+completes near its memory limit so the temporary shrink reservation does not
+fit, shrinking is skipped without failing the call, leaving that string's
+retained capacity at its grown size.
+
 ## Typed arithmetic
 
 The checker records when both operands have the same numeric type. Binary operations and fused addition stores carry that proof and skip the dynamic operator-overload probe. Unions and unchecked expressions retain the probe. The arithmetic implementation stays shared: compact integers and floats run inline, while big integers, overflow promotion and other operands use the general operator. Storage tags still matter because an `int` can use either compact or big storage. Scalar three-way comparisons retain their comparison charge and use the existing float total order, including NaN and signed zero.
@@ -122,7 +146,9 @@ The simple loop consumes a boolean comparison directly in a following conditiona
 
 ## Dispatch layout
 
-Addressed updates use one `Extended` opcode and a separate payload table. A small outlined dispatcher selects a separate non-inlined helper for each update. Their large temporaries stay outside the selector and the hot loop. Decoding these payloads for the general interpreter also stays out of line, so another outlined operation does not add a hot dispatch tag or expand either interpreter's opcode match. The frequent local-address setup stays inline: outlining it added a call on every array update and regressed push loops. Rare local-value reads and abandoned loop-builder cleanup also run outside that frame. Scalar constants retain their import charge while copying directly. There is no additional unsafe code or architecture-specific dispatch.
+Addressed updates use one `Extended` opcode and a separate payload table. A small outlined dispatcher selects a separate non-inlined helper for each update. Their large temporaries stay outside the selector and the hot loop. Decoding these payloads for the general interpreter also stays out of line, so another outlined operation does not add a hot dispatch tag or expand either interpreter's opcode match. The frequent local-address setup stays inline: outlining it added a call on every array update and regressed push loops. Rare local-value reads and abandoned loop-builder cleanup also run outside that frame. Scalar constants retain their import charge while copying directly. The dispatcher uses safe Rust on every architecture.
+
+When importing an array, the value layer charges each run of plain scalars before copying it into reserved space. A single unsafe block performs the bulk copy after checking that the values have no owning payloads and the destination has room.
 
 Machine-code placement can still affect timing. [Round 6](../benchmarks/vm-round-6.md) measures native code size and stack reservation on both architectures, and adds and removes an unused outlined opcode as an M4 layout control. Future changes still need paired measurements; source-level separation alone is not a performance guarantee.
 
@@ -137,5 +163,6 @@ Steps and tracked bytes stay exact and deterministic, and the portable and SIMD 
 - Active iteration drivers replace capacity reserved for inactive drivers; nested collection iteration also uses less memory.
 - Declared instance fields skip name searches and per-instance key copies. Slot links preserve first-write order and distinguish absent fields from assigned nil.
 - Literal record reads remove the key-push instruction and its import work, with no change to lookup order or dynamic-boundary checks.
+- Distinct-key hash literals below 16 entries remove duplicate-key scans while retaining per-entry charges, depth checks and exact buffer/header reservations.
 
 The golden README's counter log records each re-recording.

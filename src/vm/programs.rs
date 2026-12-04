@@ -169,6 +169,7 @@ pub(super) fn load(
         if let Some((base, len)) = shared {
             storage.shared.span_mut(base, base + len)?.fill(None);
         }
+        ctx.regex_literals.clear_program(index);
         ctx.charge(global_len as u64)?;
         storage
             .globals
@@ -427,14 +428,13 @@ pub(super) fn receiver(
     }
 }
 
-pub(super) fn address(
+pub(super) fn address_object(
     ctx: &mut CallContext,
     storage: &mut Storage,
-    address: &Address,
+    instance: Option<&Arc<crate::objects::Instance>>,
 ) -> Result<Option<Arc<Program>>> {
-    address
-        .object_binding()
-        .map(|(instance, _)| namespace(ctx, storage, instance.class()))
+    instance
+        .map(|instance| namespace(ctx, storage, instance.class()))
         .transpose()
 }
 

@@ -20,6 +20,19 @@ def sample_size(iterations: int) -> int:
     return min(500, max(WARMUP, iterations // 4))
 
 
+def retired(binary: str, fixture: pathlib.Path, report: pathlib.Path) -> int:
+    """Run `binary` on `fixture` under `/usr/bin/time -l` and return the instructions it retired.
+
+    time writes its report to `report`, so compare's own messages reach stderr.
+    """
+    subprocess.run(['/usr/bin/time', '-l', '-o', str(report), binary, str(fixture), '0', 'timing'],
+                   stdout=subprocess.DEVNULL, check=True)
+    match = re.search(r'(\d+)\s+instructions retired', report.read_text())
+    if not match:
+        raise RuntimeError('macOS did not report retired instructions')
+    return int(match[1])
+
+
 def count(fixtures: pathlib.Path, binaries: dict[str, str], output: pathlib.Path,
           runs: int, calls: int | None = None) -> None:
     """Capture N/3N process counts with identical warmups and retain every estimate."""
@@ -29,6 +42,7 @@ def count(fixtures: pathlib.Path, binaries: dict[str, str], output: pathlib.Path
     results = []
     with tempfile.TemporaryDirectory(dir=output.parent, prefix='counts-') as temporary:
         fixture = pathlib.Path(temporary) / 'case.json'
+        report = pathlib.Path(temporary) / 'time.txt'
         for case in cases:
             n = sample_size(case['iterations']) if calls is None else calls
             for label, binary in binaries.items():
@@ -36,12 +50,7 @@ def count(fixtures: pathlib.Path, binaries: dict[str, str], output: pathlib.Path
                     counts = {}
                     for iterations in ([n, 3 * n] if repeat % 2 == 0 else [3 * n, n]):
                         fixture.write_text(json.dumps([dict(case, iterations=iterations)]) + '\n')
-                        run = subprocess.run(['/usr/bin/time', '-l', binary, str(fixture), '0', 'timing'],
-                                             capture_output=True, text=True, check=True)
-                        match = re.search(r'(\d+)\s+instructions retired', run.stderr)
-                        if not match:
-                            raise RuntimeError('macOS did not report retired instructions')
-                        counts[iterations] = int(match[1])
+                        counts[iterations] = retired(binary, fixture, report)
                     results.append({'case': case['name'], 'binary': label, 'repeat': repeat,
                                     'n': n, 'counts': counts,
                                     'instructions_per_call': (counts[3 * n] - counts[n]) / (2 * n)})

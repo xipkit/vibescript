@@ -4,19 +4,19 @@
 //! also works when the final owner drops a value after quota exhaustion.
 
 use super::{Heap, Kind, Value};
-use crate::budget::Buffer;
+use crate::budget::ContainerBuffer;
 use crate::hash::Hash;
 use std::{mem, sync::Arc};
 
 pub(crate) const SHALLOW: usize = 8;
 
-pub(crate) fn values(mut buffer: Buffer<Value>) {
+pub(crate) fn values(mut buffer: ContainerBuffer<Value>) {
     while let Some(value) = buffer.data.pop() {
         discard(value);
     }
 }
 
-pub(crate) fn pairs(mut buffer: Buffer<(Value, Value)>) {
+pub(crate) fn pairs(mut buffer: ContainerBuffer<(Value, Value)>) {
     while let Some((key, value)) = buffer.data.pop() {
         discard(key);
         discard(value);

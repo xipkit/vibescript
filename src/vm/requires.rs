@@ -29,28 +29,27 @@ pub(super) fn get(
     storage: &mut Storage,
     name: &str,
 ) -> Result<Option<Value>> {
-    if let Some(value) = storage
-        .bindings
-        .as_ref()
-        .map(|bindings| crate::objects::field(ctx, bindings, name))
-        .transpose()
-        .map(Option::flatten)?
-    {
+    if !storage.bindings.buffer.data.is_empty() {
+        if let Some(index) = storage.bindings.find(ctx, name.as_bytes())? {
+            return Ok(Some(storage.bindings.buffer.at(index)?.1.clone()));
+        }
+    }
+    if let Some(value) = globals::import(ctx, name)? {
+        programs::imported(ctx, storage, &value)?;
+        set(ctx, storage, name, &value)?;
         return Ok(Some(value));
     }
-    let Some(value) = globals::import(ctx, name)? else {
-        return Ok(None);
-    };
-    programs::imported(ctx, storage, &value)?;
-    set(ctx, storage, name, &value)?;
-    Ok(Some(value))
+    if storage.deferred_capabilities {
+        return capabilities::materialize(ctx, storage, name);
+    }
+    Ok(None)
 }
 
 pub(super) fn contains(ctx: &mut CallContext, storage: &Storage, name: &str) -> Result<bool> {
-    if let Some(bindings) = &storage.bindings {
-        if crate::objects::field_slot(ctx, bindings, name)?.is_some() {
-            return Ok(true);
-        }
+    if !storage.bindings.buffer.data.is_empty()
+        && storage.bindings.find(ctx, name.as_bytes())?.is_some()
+    {
+        return Ok(true);
     }
     globals::contains(ctx, name)
 }
@@ -61,23 +60,34 @@ pub(super) fn set(
     name: &str,
     value: &Value,
 ) -> Result<()> {
-    if storage.bindings.is_none() {
-        storage.bindings = Some(crate::objects::environment(ctx)?);
+    if let Some(field) = storage.bindings.find(ctx, name.as_bytes())? {
+        storage
+            .addresses
+            .refresh(ctx, address::Root::Binding(field), value, &[])?;
     }
-    let bindings = storage
+    storage
         .bindings
-        .as_ref()
-        .ok_or(violation("root bindings must be present"))?;
-    if let Some(field) = crate::objects::field_slot(ctx, bindings, name)? {
-        address::refresh(
-            ctx,
-            address::Root::Environment(bindings.clone(), field),
-            value,
-            &mut storage.addresses.data,
-            &[],
-        )?;
-    }
-    crate::objects::set(ctx, bindings, name, value)
+        .insert_named_field(ctx, name.as_bytes(), value.clone())
+}
+
+pub(super) fn binding_address(
+    ctx: &mut CallContext,
+    storage: &mut Storage,
+    name: &str,
+) -> Result<Address> {
+    let field = if let Some(field) = storage.bindings.find(ctx, name.as_bytes())? {
+        field
+    } else {
+        storage
+            .bindings
+            .insert_named_field(ctx, name.as_bytes(), Value::nil())?;
+        storage
+            .bindings
+            .find(ctx, name.as_bytes())?
+            .ok_or(violation("root binding must be present"))?
+    };
+    let value = storage.bindings.buffer.at(field)?.1.clone();
+    Ok(Address::binding(field, value))
 }
 
 pub(super) fn root_bound(ctx: &mut CallContext, storage: &Storage, name: &str) -> Result<bool> {
@@ -99,7 +109,9 @@ pub(super) fn local(
     absolute: usize,
 ) -> Result<bool> {
     // Without root bindings or host globals no name can shadow a local.
-    if (storage.bindings.is_none() && ctx.options.globals.is_empty())
+    if (storage.bindings.buffer.data.is_empty()
+        && ctx.options.globals.is_empty()
+        && ctx.options.capabilities.is_empty())
         || frames.at(current)?.program.file
         || storage.locals.at(absolute)?.is_some()
     {
@@ -116,13 +128,17 @@ fn unbound_local(
     relative: usize,
 ) -> Result<bool> {
     let function = frame.program.functions.at(frame.required_function()?)?;
-    for param in &function.params {
+    for param in function.params(&frame.program)? {
         ctx.charge(1)?;
         if param.slot == relative {
             return Ok(false);
         }
     }
-    contains(ctx, storage, function.local_names.at(relative)?)
+    contains(
+        ctx,
+        storage,
+        function.local_names(&frame.program)?.at(relative)?,
+    )
 }
 
 pub(super) fn address(
@@ -139,7 +155,7 @@ pub(super) fn address(
     let function = program
         .functions
         .at(frames.at(current)?.required_function()?)?;
-    if namespaces::constant(program, ctx, storage, function.namespace, name)?.is_some()
+    if namespaces::constant(program, ctx, storage, function.namespace(), name)?.is_some()
         || namespaces::ambient_slot(ctx, frames, storage, current, name)?.is_some()
     {
         return Ok(None);
@@ -149,13 +165,7 @@ pub(super) fn address(
     if matches!(get(ctx, storage, name)?, Some(Value(Kind::Function(_)))) {
         return Ok(None);
     }
-    let bindings = storage
-        .bindings
-        .as_ref()
-        .ok_or(violation("root bindings must be present"))?;
-    crate::objects::address(ctx, bindings, name)
-        .and_then(|address| Ok(address.in_environment()?))
-        .map(Some)
+    binding_address(ctx, storage, name).map(Some)
 }
 
 fn alias(ctx: &mut CallContext, args: &Arguments) -> Result<Option<Value>> {
@@ -239,7 +249,11 @@ fn check_alias(
     }
     if let Some(frame) = frames.data.last() {
         let function = frame.program.functions.at(frame.required_function()?)?;
-        if let Some(slot) = function.local_names.iter().position(|n| n == name) {
+        if let Some(slot) = function
+            .local_names(&frame.program)?
+            .iter()
+            .position(|n| n == name)
+        {
             let slot = resolve_slot(ctx, frames, storage, frames.data.len() - 1, slot, false)?;
             if let Some(value) = storage.locals.at(slot)? {
                 if !same(ctx, value)? {
@@ -259,7 +273,7 @@ fn check_alias(
             }
         }
         if let Some(value) =
-            namespaces::constant(&frame.program, ctx, storage, function.namespace, name)?
+            namespaces::constant(&frame.program, ctx, storage, function.namespace(), name)?
         {
             if !same(ctx, &value)? {
                 return Err(Error::new(

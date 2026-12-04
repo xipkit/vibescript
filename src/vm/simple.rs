@@ -24,11 +24,14 @@ pub(super) fn run(
     if program.file {
         return Ok(());
     }
+    let instructions = function.instructions(program)?;
     // Root bindings, such as a capability's name, and host globals take the
     // place of a local that no slot binds, which the general loop resolves.
-    let shadowed = storage.bindings.is_some() || !ctx.options.globals.is_empty();
+    let shadowed = !storage.bindings.buffer.data.is_empty()
+        || !ctx.options.globals.is_empty()
+        || !ctx.options.capabilities.is_empty();
     loop {
-        match *function.code.at(frame.ip)? {
+        match *instructions.at(frame.ip)? {
             Op::Nil => {
                 step(ctx, frame)?;
                 push(ctx, stack, Value::nil())?;
@@ -122,7 +125,7 @@ pub(super) fn run(
                     return Ok(());
                 };
                 let value = stack.top()?;
-                address::refresh(ctx, slot, value, &mut storage.addresses.data, &[])?;
+                storage.addresses.refresh(ctx, slot, value, &[])?;
                 store(storage, slot, copy(value))?;
             }
             Op::AddStore(n, number) => {
@@ -146,9 +149,7 @@ pub(super) fn run(
                         ops::binary(ctx, "+", a, b)?
                     }
                 };
-                if !storage.addresses.data.is_empty() {
-                    address::refresh(ctx, slot, &value, &mut storage.addresses.data, &[])?;
-                }
+                storage.addresses.refresh(ctx, slot, &value, &[])?;
                 store(storage, slot, copy(&value))?;
                 push(ctx, stack, value)?;
             }
@@ -168,14 +169,14 @@ pub(super) fn run(
                     None => ops::binary(ctx, op.name(), a, b)?,
                 };
                 if let Kind::Bool(value) = value.0 {
-                    match *function.code.at(frame.ip)? {
+                    match *instructions.at(frame.ip)? {
                         Op::Dup => {
                             if let [
                                 Op::Dup,
                                 branch @ (Op::JumpFalse(_) | Op::JumpTrue(_)),
                                 Op::Pop,
                                 ..,
-                            ] = function.code.tail(frame.ip)?
+                            ] = instructions.tail(frame.ip)?
                             {
                                 let (target, taken) = match *branch {
                                     Op::JumpFalse(target) => (target, !value),
@@ -231,12 +232,12 @@ pub(super) fn run(
                 if matches!(
                     stack.at(stack.data.len() - n as usize - 1)?.0,
                     Kind::Instance(_)
-                ) || (ctx.has_exports && !function.plain_values.contains(frame.ip))
+                ) || (ctx.has_exports && !function.plain_value(program, frame.ip))
                 {
                     return Ok(());
                 }
                 step(ctx, frame)?;
-                index(ctx, function, frame, storage, stack, n as usize)?;
+                index(ctx, instructions, frame, storage, stack, n as usize)?;
             }
             Op::IndexLiteral(slot) => {
                 if !index_literal(ctx, program, function, frame, stack, slot as usize)? {
@@ -251,8 +252,8 @@ pub(super) fn run(
                 // Exported values need their arguments and result checked,
                 // unless the checker proved them plain.
                 let checked = ctx.has_exports
-                    && !(function.plain_values.contains(frame.ip)
-                        && function.plain_inputs.contains(frame.ip));
+                    && !(function.plain_value(program, frame.ip)
+                        && function.plain_input(program, frame.ip));
                 if checked || !direct(ctx, program, frame, stack, site, n as usize)? {
                     return Ok(());
                 }
@@ -282,7 +283,7 @@ pub(super) fn run(
             Op::PrepareMember(_, preparation) => {
                 let mutating = preparation == Preparation::Update;
                 let receiver = if mutating {
-                    storage.addresses.data.last().map(|address| &address.value)
+                    storage.addresses.last().map(|address| &address.value)
                 } else {
                     stack.data.last()
                 };
@@ -295,7 +296,7 @@ pub(super) fn run(
                 }
                 step(ctx, frame)?;
                 if mutating {
-                    storage.addresses.top()?.check_present(ctx)?;
+                    storage.addresses.check_top_present(ctx)?;
                 }
             }
             Op::Shadow(slot) => {
@@ -305,7 +306,7 @@ pub(super) fn run(
             Op::BlockArg(index, autosplat) => {
                 // Exported values need their depth checked when read, unless
                 // the checker proved the block's parameters plain.
-                if ctx.has_exports && !function.plain_values.contains(frame.ip) {
+                if ctx.has_exports && !function.plain_value(program, frame.ip) {
                     return Ok(());
                 }
                 step(ctx, frame)?;
@@ -314,11 +315,11 @@ pub(super) fn run(
                 // Plain block parameters already have their own shadowed slot.
                 // Keep each instruction's charge and location, while avoiding
                 // the temporary operand and the Store/Pop dispatches.
-                if let [Op::Store(slot), Op::Pop, ..] = function.code.tail(frame.ip)? {
+                if let [Op::Store(slot), Op::Pop, ..] = instructions.tail(frame.ip)? {
                     let slot = frame.local_base() + *slot as usize;
                     if storage.locals.at(slot)?.is_some() {
                         step(ctx, frame)?;
-                        address::refresh(ctx, slot, &value, &mut storage.addresses.data, &[])?;
+                        storage.addresses.refresh(ctx, slot, &value, &[])?;
                         store(storage, slot, value)?;
                         step(ctx, frame)?;
                         continue;
@@ -327,7 +328,7 @@ pub(super) fn run(
                 push(ctx, stack, value)?;
             }
             Op::IterNext => {
-                let plain = !ctx.has_exports || function.plain_values.contains(frame.ip);
+                let plain = !ctx.has_exports || function.plain_value(program, frame.ip);
                 step(ctx, frame)?;
                 iterate(ctx, frame, storage, stack, plain)?;
             }
@@ -362,12 +363,20 @@ pub(super) fn run(
             Op::LoopBody => {
                 step(ctx, frame)?;
                 let state = storage.loops.top_mut()?;
-                discard(std::mem::replace(&mut state.last, stack.pop()?));
+                let value = stack.pop()?;
+                if state.unused && matches!(value.0, Kind::Bytes(_)) {
+                    discard(value);
+                    if !matches!(state.last.0, Kind::Nil) {
+                        discard(std::mem::take(&mut state.last));
+                    }
+                } else {
+                    discard(std::mem::replace(&mut state.last, value));
+                }
                 frame.ip = state.next;
                 if stack.data.len() > state.base
-                    || storage.addresses.data.len() > state.address_base
+                    || storage.addresses.len() > state.address_base
                     || storage.bypasses.data.len() > state.bypass_base
-                    || storage.texts.data.len() > state.text_base
+                    || storage.texts.len() > state.text_base
                     || storage.arguments.data.len() > state.argument_base
                 {
                     clean_loop(storage, stack)?;
@@ -376,7 +385,7 @@ pub(super) fn run(
             Op::RootCall(_, expanded) => {
                 // Without host bindings a resolved call needs no pending target.
                 if expanded
-                    || !ctx.capability_names.data.is_empty()
+                    || !ctx.options.capabilities.is_empty()
                     || !ctx.options.globals.is_empty()
                 {
                     return Ok(());
@@ -434,7 +443,7 @@ fn finish_pooled(
         discard(value);
         value = Value::nil();
     }
-    if ctx.has_exports && !function.plain_values.contains(frame.ip - 1) {
+    if ctx.has_exports && !function.plain_value(&frame.program, frame.ip - 1) {
         crate::exports::check(ctx, &value)?;
     }
     while stack.data.len() > frame.base() {
@@ -451,9 +460,9 @@ fn finish_pooled(
     if storage.loops.data.len() > frame.loop_base()
         || storage.arguments.data.len() > frame.argument_base()
         || storage.iterations.data.len() > frame.iteration_base()
-        || storage.addresses.data.len() > frame.address_base()
+        || storage.addresses.len() > frame.address_base()
         || storage.bypasses.data.len() > frame.bypass_base()
-        || storage.texts.data.len() > frame.text_base()
+        || storage.texts.len() > frame.text_base()
     {
         clean_pooled_frame(frame, storage);
     }
@@ -501,9 +510,46 @@ fn clean_pooled_frame(frame: &Frame, storage: &mut Storage) {
     storage.loops.data.truncate(frame.loop_base());
     storage.arguments.data.truncate(frame.argument_base());
     storage.iterations.data.truncate(frame.iteration_base());
-    storage.addresses.data.truncate(frame.address_base());
+    storage.addresses.truncate(frame.address_base());
     storage.bypasses.data.truncate(frame.bypass_base());
-    storage.texts.data.truncate(frame.text_base());
+    storage.texts.truncate(frame.text_base());
+}
+
+#[inline(never)]
+fn text_start(ctx: &mut CallContext, frame: &mut Frame, storage: &mut Storage) -> Result<bool> {
+    step(ctx, frame)?;
+    storage.texts.start(ctx)?;
+    Ok(true)
+}
+
+#[inline(never)]
+fn text_part(
+    ctx: &mut CallContext,
+    frame: &mut Frame,
+    storage: &mut Storage,
+    stack: &mut Buffer<Value>,
+) -> Result<bool> {
+    if matches!(stack.top()?.0, Kind::Instance(_)) {
+        return Ok(false);
+    }
+    step(ctx, frame)?;
+    let value = stack.pop()?;
+    crate::text::append(ctx, &value, storage.texts.top_mut()?)?;
+    Ok(true)
+}
+
+#[inline(never)]
+fn text_end(
+    ctx: &mut CallContext,
+    frame: &mut Frame,
+    storage: &mut Storage,
+    stack: &mut Buffer<Value>,
+    symbol: bool,
+) -> Result<bool> {
+    step(ctx, frame)?;
+    let value = storage.texts.finish(ctx, symbol)?;
+    push(ctx, stack, value)?;
+    Ok(true)
 }
 
 #[inline(never)]
@@ -525,7 +571,7 @@ fn special_value(ctx: &mut CallContext, value: &Value) -> Result<Value> {
 
 #[inline]
 fn instruction(program: &Program, function: &Function, frame: &Frame) -> Access<Extended> {
-    let Op::Extended(index) = *function.code.at(frame.ip)? else {
+    let Op::Extended(index) = *function.instructions(program)?.at(frame.ip)? else {
         return Err(violation("outlined instruction expected"));
     };
     Ok(*program.extended.at(index)?)
@@ -547,7 +593,25 @@ fn addressed(
         Extended::Shovel(..) => shovel(ctx, program, function, frame, storage, stack),
         Extended::AddressTarget(n, read) => address_target(ctx, frame, storage, stack, n, read),
         Extended::AddressStore => address_store(ctx, frame, storage, stack),
+        Extended::TextStart => text_start(ctx, frame, storage),
+        Extended::TextPart => text_part(ctx, frame, storage, stack),
+        Extended::TextEnd(symbol) => text_end(ctx, frame, storage, stack, symbol),
+        Extended::Hash(n, distinct) => hash(ctx, frame, stack, n, distinct),
     }
+}
+
+/// Executes an outlined hash literal instruction.
+#[inline(never)]
+fn hash(
+    ctx: &mut CallContext,
+    frame: &mut Frame,
+    stack: &mut Buffer<Value>,
+    n: u32,
+    distinct: bool,
+) -> Result<bool> {
+    step(ctx, frame)?;
+    build_hash(ctx, stack, n as usize, distinct)?;
+    Ok(true)
 }
 
 /// Executes an outlined mutate instruction when its receiver is plain.
@@ -567,16 +631,15 @@ fn mutate(
     };
     // Only direct array updates, which need no scan of their
     // result, run here.
-    let direct = !(ctx.has_exports && !function.plain_values.contains(frame.ip))
+    let direct = !(ctx.has_exports && !function.plain_value(program, frame.ip))
         && updatable(storage.addresses.top()?, site, false);
     if !direct {
         return Ok(false);
     }
     step(ctx, frame)?;
-    let address = storage.addresses.pop()?;
     let base = stack.data.len() - n as usize;
     let name = program.members.at(site.name as usize)?;
-    let value = update(ctx, storage, address, site, name, stack.tail(base)?)?;
+    let value = update(ctx, storage, site, name, stack.tail(base)?)?;
     stack.data.truncate(base);
     push(ctx, stack, value)?;
     Ok(true)
@@ -602,12 +665,11 @@ fn shovel(
     }
     step(ctx, frame)?;
     let value = stack.pop()?;
-    let address = storage.addresses.pop()?;
     let args = std::slice::from_ref(&value);
     let result = if last {
-        append_loop_tail(ctx, storage, address, site, args)?
+        append_loop_tail(ctx, storage, site, args)?
     } else {
-        update(ctx, storage, address, site, "push", args)?
+        update(ctx, storage, site, "push", args)?
     };
     push(ctx, stack, result)?;
     Ok(true)
@@ -624,20 +686,16 @@ fn address_target(
     read: bool,
 ) -> Result<bool> {
     // An instance reads its element through its own `[]`.
-    let address = storage.addresses.top_mut()?;
-    if read && matches!(address.value.0, Kind::Instance(_)) {
+    if read && matches!(storage.addresses.top()?.value.0, Kind::Instance(_)) {
         return Ok(false);
     }
     step(ctx, frame)?;
-    address.check_present(ctx)?;
-    address.selectors.ensure(ctx, n as usize)?;
-    let base = stack.data.len() - n as usize;
-    for value in stack.data.drain(base..) {
-        ctx.charge(1)?;
-        address.selectors.data.push(value);
-    }
+    storage.addresses.check_top_present(ctx)?;
+    storage
+        .addresses
+        .take_selectors_top(ctx, stack, n as usize)?;
     if read {
-        let value = address.read_target(ctx)?;
+        let value = storage.addresses.read_target_top(ctx)?;
         push(ctx, stack, value)?;
     }
     Ok(true)
@@ -661,9 +719,8 @@ fn address_store(
         return Ok(false);
     }
     step(ctx, frame)?;
-    let address = storage.addresses.pop()?;
     let value = stack.pop()?;
-    let value = assign(ctx, storage, address, value)?;
+    let value = assign(ctx, storage, value)?;
     push(ctx, stack, value)?;
     Ok(true)
 }
@@ -675,9 +732,9 @@ fn address_store(
 fn clean_loop(storage: &mut Storage, stack: &mut Buffer<Value>) -> Access<()> {
     let state = storage.loops.top()?;
     stack.data.truncate(state.base);
-    storage.addresses.data.truncate(state.address_base);
+    storage.addresses.truncate(state.address_base);
     storage.bypasses.data.truncate(state.bypass_base);
-    storage.texts.data.truncate(state.text_base);
+    storage.texts.truncate(state.text_base);
     storage.arguments.data.truncate(state.argument_base);
     Ok(())
 }
@@ -698,17 +755,15 @@ fn index_literal(
     };
     if hash.object
         || hash.tag != crate::hash::Tag::None
-        || (ctx.has_exports && !function.plain_values.contains(frame.ip))
+        || (ctx.has_exports && !function.plain_value(program, frame.ip))
     {
         return Ok(false);
     }
     step(ctx, frame)?;
-    let key = program
-        .constants
-        .at(*program.shared.at(slot)?)?
-        .as_bytes()
-        .ok_or(violation("literal key must be bytes"))?;
-    let value = match hash.find(ctx, key)? {
+    let Kind::Bytes(key) = &program.constants.at(*program.shared.at(slot)?)?.0 else {
+        return Err(violation("literal key must be bytes").into());
+    };
+    let value = match hash.find_key_bytes(ctx, key)? {
         Some(index) => hash.buffer.at(index)?.1.clone(),
         None => Value::default(),
     };
@@ -720,7 +775,7 @@ fn index_literal(
 #[inline(never)]
 fn index(
     ctx: &mut CallContext,
-    function: &Function,
+    instructions: &[Op],
     frame: &mut Frame,
     storage: &mut Storage,
     stack: &mut Buffer<Value>,
@@ -736,7 +791,7 @@ fn index(
     };
     if matches!(value.0, Kind::Host(_))
         && matches!(root.0, Kind::Hash(_))
-        && matches!(function.code.get(frame.ip), Some(Op::CallValue))
+        && matches!(instructions.get(frame.ip), Some(Op::CallValue))
     {
         // `receiver[:name](...)` keeps its root for the host method.
         let receiver = root.clone();
@@ -782,8 +837,7 @@ fn direct(
 /// when `shovel`.
 fn updatable(address: &Address, site: crate::bytecode::CallSite, shovel: bool) -> bool {
     matches!(address.value.0, Kind::Array(_))
-        && address.capability.is_none()
-        && address.exported.is_none()
+        && matches!(address.target, address::Target::None)
         && address.object_binding().is_none()
         && !address.is_missing()
         && (shovel
@@ -793,27 +847,26 @@ fn updatable(address: &Address, site: crate::bytecode::CallSite, shovel: bool) -
             ))
 }
 
-/// Updates the array `address` reaches by `name` with `args`, as the general
+/// Updates the array the top address reaches by `name` with `args`, as the general
 /// loop's update does, returning the call's result.
 #[inline(never)]
 fn update(
     ctx: &mut CallContext,
     storage: &mut Storage,
-    address: Address,
     site: crate::bytecode::CallSite,
     name: &str,
     args: &[Value],
 ) -> Result<Value> {
-    address.apply(
+    storage.addresses.apply_top(
         ctx,
         address::Bindings {
             recover: !storage.handlers.data.is_empty(),
             guard: None,
             locals: &mut storage.locals.data,
             globals: &mut storage.globals.data,
+            bindings: &mut storage.bindings.buffer.data,
             namespaces: &mut storage.namespaces.data,
         },
-        &mut storage.addresses.data,
         |ctx, receiver| match members::direct::update(ctx, site.method, name, receiver, args) {
             Ok(result) => result,
             Err(_) => Err(crate::checked::internal(
@@ -828,23 +881,22 @@ fn update(
 fn append_loop_tail(
     ctx: &mut CallContext,
     storage: &mut Storage,
-    address: Address,
     site: crate::bytecode::CallSite,
     args: &[Value],
 ) -> Result<Value> {
-    if !take_loop_alias(storage, &address.value)? {
-        return update(ctx, storage, address, site, "push", args);
+    if !take_loop_alias(&mut storage.loops, &storage.addresses.top()?.value)? {
+        return update(ctx, storage, site, "push", args);
     }
-    address.apply(
+    storage.addresses.apply_top(
         ctx,
         address::Bindings {
             recover: !storage.handlers.data.is_empty(),
             guard: None,
             locals: &mut storage.locals.data,
             globals: &mut storage.globals.data,
+            bindings: &mut storage.bindings.buffer.data,
             namespaces: &mut storage.namespaces.data,
         },
-        &mut storage.addresses.data,
         |ctx, receiver| {
             let result = receiver.push_exact(ctx, args)?;
             Ok((result.clone(), result))
@@ -852,25 +904,20 @@ fn append_loop_tail(
     )
 }
 
-/// Assigns `value` through `address`, as the general loop's store does for
+/// Assigns `value` through the top address, as the general loop's store does for
 /// a root that needs no type guard.
 #[inline(never)]
-fn assign(
-    ctx: &mut CallContext,
-    storage: &mut Storage,
-    address: Address,
-    value: Value,
-) -> Result<Value> {
-    address.assign(
+fn assign(ctx: &mut CallContext, storage: &mut Storage, value: Value) -> Result<Value> {
+    storage.addresses.assign_top(
         ctx,
         address::Bindings {
             recover: !storage.handlers.data.is_empty(),
             guard: None,
             locals: &mut storage.locals.data,
             globals: &mut storage.globals.data,
+            bindings: &mut storage.bindings.buffer.data,
             namespaces: &mut storage.namespaces.data,
         },
-        &mut storage.addresses.data,
         value,
     )
 }
@@ -1015,7 +1062,7 @@ fn target(
     if function.initializer {
         return Ok(None);
     }
-    Ok(match function.captures.get(local).copied().flatten() {
+    Ok(match function.capture(&frame.program, local) {
         None => Some((own, 0)),
         Some(capture) => Some(captured(outer, frame, storage, own, capture)?),
     })
@@ -1035,18 +1082,18 @@ fn captured(
     let mut hops = 0;
     let mut current = frame;
     loop {
-        for _ in 0..=capture.depth {
+        for _ in 0..capture.hops() {
             hops += 1;
             current = outer.at(current
                 .parent()
                 .ok_or(violation("capture must have a parent frame"))?)?;
         }
-        let slot = current.local_base() + capture.slot;
+        let slot = current.local_base() + capture.slot();
         if storage.locals.at(slot)?.is_some() {
             return Ok((slot, hops));
         }
         let function = current.program.functions.at(current.required_function()?)?;
-        match function.captures.get(capture.slot).copied().flatten() {
+        match function.capture(&current.program, capture.slot()) {
             Some(next) => capture = next,
             None => return Ok((own, hops)),
         }

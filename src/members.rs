@@ -121,28 +121,14 @@ fn dispatch_keywords(
     )? {
         return Ok((receiver, result));
     }
-    if let Some(result) = crate::regex::substitute::member(
+    if let Some(result) = crate::regex::member(
         ctx,
         name,
         &receiver,
         &args.positional.data,
         &args.keywords.buffer.data,
+        block,
     )? {
-        return Ok((receiver, result));
-    }
-    if let Some(result) =
-        crate::regex::value::member(ctx, name, &receiver, &args.positional.data, keywords, block)?
-    {
-        return Ok((receiver, result));
-    }
-    if let Some(result) =
-        crate::regex::operations::member(ctx, name, &receiver, &args.positional.data, keywords)?
-    {
-        return Ok((receiver, result));
-    }
-    if let Some(result) =
-        crate::regex::member(ctx, name, &receiver, &args.positional.data, keywords)?
-    {
         return Ok((receiver, result));
     }
     if let Some(result) = crate::sets::call(ctx, name, &receiver, &args.positional.data, keywords)?
@@ -275,16 +261,7 @@ fn dispatch(
     if let Some(result) = crate::text::template::call(ctx, name, &receiver, args, &[])? {
         return Ok((receiver, result));
     }
-    if let Some(result) = crate::regex::substitute::member(ctx, name, &receiver, args, &[])? {
-        return Ok((receiver, result));
-    }
-    if let Some(result) = crate::regex::value::member(ctx, name, &receiver, args, false, false)? {
-        return Ok((receiver, result));
-    }
-    if let Some(result) = crate::regex::operations::member(ctx, name, &receiver, args, false)? {
-        return Ok((receiver, result));
-    }
-    if let Some(result) = crate::regex::member(ctx, name, &receiver, args, false)? {
+    if let Some(result) = crate::regex::member(ctx, name, &receiver, args, &[], false)? {
         return Ok((receiver, result));
     }
     if let Some(result) = crate::text::case::call(ctx, name, &receiver, args)? {

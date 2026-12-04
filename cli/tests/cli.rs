@@ -1522,3 +1522,82 @@ fn inline_source_honors_quotas_deadlines_and_stats() {
     assert_eq!(run.stdout, "ran\n2\n");
     assert_stats_line(run.stderr.trim_end_matches('\n'));
 }
+
+#[test]
+fn flat_form_no_accounting_reports_zero_counters_and_preserves_guards() {
+    let program = "s = \"\"\ni = 0\nwhile i < 50\n  s = s + i.to_s\n  i += 1\nend\ns.length\n";
+    let stock = vibes(&["--steps", "0", "--memory", "0", "--stats", "-e", program]);
+    assert_eq!(stock.status, Some(0), "{}", stock.stderr);
+    assert_stats_line(stock.stderr.trim_end_matches('\n'));
+    assert_ne!(
+        stock.stderr.trim_end_matches('\n'),
+        "steps=0 peak_bytes=0 retained_bytes=0"
+    );
+
+    let no_acc = vibes(&[
+        "--no-accounting",
+        "--steps",
+        "0",
+        "--memory",
+        "0",
+        "--stats",
+        "-e",
+        program,
+    ]);
+    no_acc.expect(0, &stock.stdout, "steps=0 peak_bytes=0 retained_bytes=0\n");
+
+    // Flat form defaults to finite low quotas; --no-accounting requires both to be unlimited.
+    for args in [
+        vec!["--no-accounting", "-e", "1 + 1"],
+        vec!["--no-accounting", "--steps", "0", "-e", "1 + 1"],
+        vec!["--no-accounting", "--memory", "0", "-e", "1 + 1"],
+    ] {
+        vibes(&args).expect(
+            2,
+            "",
+            "--no-accounting requires unlimited step and memory quotas (--steps 0 --memory 0)\n",
+        );
+    }
+
+    // Deadlines and recursion limits remain enforced.
+    let timed_out = vibes(&[
+        "--no-accounting",
+        "--steps",
+        "0",
+        "--memory",
+        "0",
+        "--timeout-ms",
+        "30",
+        "-e",
+        "while true\nend\n",
+    ]);
+    assert_eq!(timed_out.status, Some(1));
+    assert_eq!(timed_out.stdout, "");
+    assert!(
+        timed_out
+            .stderr
+            .starts_with("execution deadline exceeded\n"),
+        "{}",
+        timed_out.stderr
+    );
+
+    let rec = vibes(&[
+        "--no-accounting",
+        "--steps",
+        "0",
+        "--memory",
+        "0",
+        "--recursion",
+        "3",
+        "-e",
+        "def f(n: int) -> int\n  f(n + 1)\nend\nf(0)\n",
+    ]);
+    assert_eq!(rec.status, Some(1));
+    assert_eq!(rec.stdout, "");
+    assert!(
+        rec.stderr
+            .starts_with("recursion depth exceeded (limit 3)\n"),
+        "{}",
+        rec.stderr
+    );
+}

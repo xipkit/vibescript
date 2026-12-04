@@ -17,7 +17,7 @@ pub(super) fn identifier(
     let name = program.members.at(index)?;
     let frame = frames.at(current)?;
     let namespace = match frame.function() {
-        Some(f) => frame.program.functions.at(f)?.namespace,
+        Some(f) => frame.program.functions.at(f)?.namespace(),
         None => None,
     };
     if let Some(Some(value)) = storage.locals.data.get(slot) {
@@ -123,7 +123,7 @@ pub(super) fn member(
         if !site.scope && names::universal(name) {
             return Ok(Target::Member(Value::nil(), site.name as usize));
         }
-        if !site.scope && matches!(name.as_str(), "to_s" | "inspect") {
+        if !site.scope && matches!(name, "to_s" | "inspect") {
             return Ok(Target::Member(Value::nil(), site.name as usize));
         }
         if let Some(value) = crate::enums::call(
@@ -145,7 +145,7 @@ pub(super) fn member(
             return Err(hash.tag.mutation_error(name));
         }
     }
-    if matches!(receiver.0, Kind::Range(_)) && matches!(name.as_str(), "to_s" | "inspect") {
+    if matches!(receiver.0, Kind::Range(_)) && matches!(name, "to_s" | "inspect") {
         return Ok(Target::Member(Value::nil(), site.name as usize));
     }
     if let Some(kind) = names::typed(&receiver, name) {
@@ -158,10 +158,7 @@ pub(super) fn member(
         return Ok(Target::Member(Value::nil(), site.name as usize));
     }
     if matches!(receiver.0, Kind::Int(_) | Kind::Big(_))
-        && matches!(
-            name.as_str(),
-            "seconds" | "minutes" | "hours" | "days" | "weeks"
-        )
+        && matches!(name, "seconds" | "minutes" | "hours" | "days" | "weeks")
     {
         let (_, value) = members::call(ctx, CallSite { auto: true, ..site }, name, receiver, &[])?;
         return Ok(value_invocation(&value));
@@ -171,7 +168,7 @@ pub(super) fn member(
         Kind::Money(_) | Kind::Duration(_) | Kind::Time(_) | Kind::Zoned(_)
     ) {
         if names::temporal_method(&receiver, name) {
-            if matches!(name.as_str(), "to_s" | "inspect" | "between?") {
+            if matches!(name, "to_s" | "inspect" | "between?") {
                 return Ok(Target::Member(Value::nil(), site.name as usize));
             }
             return Ok(Target::Member(receiver, site.name as usize));

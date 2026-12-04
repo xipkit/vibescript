@@ -184,6 +184,101 @@ The [differential tests](../../docs/checker-diff.md), extended to hosts, nested 
 
 ## Counter log
 
+- Compact array and hash headers (2026-12-03, `VIBE-216`). With Arc counters,
+  the 64-bit array header falls from 104 to 80 bytes and the hash from 120 to
+  88 bytes. Each container holds one charge for its header and backing storage.
+  Deep key transforms and namespace tables start with four slots to keep their
+  initial allocations small as their inline hashes shrink. Across 233,906
+  paired engine and parser cases against `9cc23027`, 135,000 calls have lower
+  peaks and 84,981 retain fewer bytes. Every call that succeeds in both builds
+  keeps its step count. Of the memory-limited replay cases, 219 now succeed and
+  75 hit their quota at a different point. Measured deltas update the existing
+  counters while preserving the observation files, four pre-existing variable
+  replay records, and platform or checkout-path offsets.
+  [Paired counter audit](../../benchmarks/results/container-headers/counter-audit.jsonl.gz)
+- With `VIBE-218`, a call keeps one imported regex value per evaluated literal
+  and reuses its single-search buffers.
+  Matches without group captures keep the two span offsets inline. The memory
+  quota can reclaim idle search and capture buffers and imported literals.
+  Each search takes a buffer of the size it would otherwise allocate at that
+  point, leaving unused buffers available for reclamation. In
+  233,902 paired engine and parser cases against `74bb1cdf`, the same
+  observations and quota outcomes hold across the stable cases. Portable and
+  SIMD counters agree for 148,384 stable successful cases. Applied only peak-byte deltas to 6
+  conformance, 15,685 language, 4 compatibility and 2,335 replay cases. Peak
+  bytes fall in 5,445 cases and rise in 12,585 because cached values and buffers
+  can overlap later work. A separate sweep at the original tracked peaks kept
+  all 11,518 previously passing probes successful. All five benchmark targets
+  complete at their baseline's minimum memory quota. `regex_loop/metered`
+  peaks at 5,899 instead of 6,251 bytes, and `regex_record_fields/metered`
+  peaks at 43,979 instead of 42,020 bytes.
+
+- Shared address hop and selector stacks (2026-12-02, `VIBE-217`): pending
+  write addresses keep their `path` hops and `selectors` on shared stacks in
+  `Storage::addresses` instead of per-`Address` `Buffer`s, shrinking `Address`
+  from 160 to 80 bytes and reusing the selector and hop buffers across indexed
+  writes. Retaining the shared selector buffer (16 B on single-key writes) and
+  hop buffer (256 B on nested writes) until call exit adds +16 B or +256 B to
+  later peaks in 459 cases, while exact selector growth on member targets
+  (-112 B) and sharing hops across nested addresses (-256 B) lower peaks in 44
+  cases. A paired same-checkout sweep of 197,937 cases against `22f564d0`
+  isolates 503 peak-byte changes with zero step, retained-byte, observation or
+  quota-outcome changes (aside from the four clock-dependent replay cases), and
+  SIMD and portable accounting match on all 148,384 stable cases. Recorded only
+  32 conformance, 178 language, 11 compatibility and 282 replay cases via
+  `--cases`; every unselected counter and all observations are preserved.
+- Copy-on-write in-place string append and interpolation scratch reuse (2026-12-02):
+  uniquely-owned, unshared, budget-owned `Bytes::Owned` operands append in place
+  with amortized doubling (clamped to remaining memory headroom) and shrink back
+  to exact capacity on call completion and before host callbacks; inline
+  concatenations (≤14 bytes) assemble without a temporary heap buffer; top-level
+  interpolations reuse a call-scoped scratch buffer capped at 128 bytes when idle
+  (copying short over-provisioned heap results into exact buffers) and run
+  through `Extended` with direct `text::append` fast paths for scalars; unused
+  loops drop dead string `LoopState.last` aliases and isolated own-local `+`
+  chains fuse inner `AddStore` operations. Across 233,902 paired engine/parser
+  cases against `a50cff9a`, SIMD and portable counters match on all 148,384
+  stable successful cases with zero non-quota observation changes, zero step
+  increases, zero retained-memory increases, and zero newly failing quota cases
+  (seven memory-limited replay calls now succeed). Re-recorded only affected
+  counters via `--cases` (36 conformance, 5,354 language, 3 compatibility, 227
+  replay): 590 step counts drop, 80 retained counts drop, 5,494 peak counts
+  drop, and 86 peak counts rise transiently from amortized 2× slack. All
+  observation files are preserved unchanged. `loop_string_build/metered` drops
+  from 38,087 to 15,647 steps and 12,567 to 12,196 peak bytes (retained 2,964
+  unchanged); `string_concat/metered` from 12,691 to 8,554 steps and 3,718 to
+  3,144 peak bytes; `string_build/metered` from 15,100 to 14,600 steps and
+  19,968 to 19,658 peak bytes; `99_bottles_of_beer.vibe` from 35,889 to 16,489
+  steps and 38,450 to 28,380 peak bytes (retained 11,996 unchanged).
+- Root capability and global bindings now live in a flat `Hash` on `Storage`
+  instead of allocating an `objects::Heap` environment instance, `CallContext`
+  no longer allocates a separate `capability_names` buffer, and pure,
+  export-safe `Capability::from_value` grants matching their `Engine::declare_capability`
+  template defer import until first access. Across 197,937 paired engine cases
+  against `a50cff9a`, 629 stable cases (550 `conformance`, 30 `compatibility`,
+  49 `replay`) drop in steps, 527 also drop in tracked peak bytes (by ~1.7–2.1 KiB
+  per call that binds capabilities or globals), and none rise in steps, peak or
+  retained bytes; all observations and quota outcomes stay unchanged aside from
+  the four pre-existing clock- and UUID-dependent replay cases. Only those 629
+  counter deltas were applied.
+- Distinct-key hash literals (2026-12-02): hash literals whose compile-time
+  keys are all distinct and below `INDEX_THRESHOLD` (`16`) now emit
+  `Extended::Hash(n, true)` and run through an outlined helper from
+  `simple::run`, skipping the `O(K²)` duplicate-key scans while keeping the
+  per-entry charge, depth checks and exact buffer/header reservations. Shared
+  heap keys also short-circuit byte comparisons on pointer equality while
+  preserving `work_bytes` accounting. Across 233,902 paired engine and parser
+  cases against `7692ddbc`, 1,738 successful calls take fewer steps (1,735
+  recorded counters updated: 199 conformance, 659 language, 5 compatibility and
+  872 replay, excluding three clock-dependent varying replays). Zero cases
+  increase steps or change peak or retained bytes. Seven step-limited replay
+  calls reach their step quota at a different point, and four existing
+  clock- and UUID-dependent observations vary. `record_build` falls from 58,043
+  to 54,043 steps, `records_retained` from 19,996 to 18,460, `record_update`
+  from 43,050 to 43,048, and `glue_orders` from 27,802 to 27,418. Only these
+  step deltas were applied to existing records, preserving all observations and
+  pre-existing path/platform offsets. See the
+  [paired audit](../../benchmarks/results/distinct-hash-literals/counter-audit.json.gz).
 - Strings and symbols up to 14 bytes now fit in the Value slot. Across
   233,902 paired engine and parser cases, 113,840 successful calls use a lower
   tracked peak and 58,382 retain fewer bytes. Every call that succeeded in both
@@ -192,7 +287,6 @@ The [differential tests](../../docs/checker-diff.md), extended to hosts, nested 
   clock- and UUID-dependent observations vary. The
   [paired audit](../../benchmarks/results/inline-strings/counter-audit.json.gz)
   records every counter and quota delta against `20247675`.
-
 - Cheap eager match data (2026-11-06): fixed field keys and empty values are
   immutable process constants, and captures are built without a temporary
   whole-match vector. Dynamic fields, offsets, buffers and hash headers remain
