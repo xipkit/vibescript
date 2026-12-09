@@ -167,18 +167,27 @@ jobs:
           target: wasm32-wasip1
       - name: Fetch locked WASI witness dependencies
         run: ./scripts/cargo fetch --locked --manifest-path tests/platforms/wasi/Cargo.toml
-      - name: Install Wasmtime 48.0.2
-        run: |
-          archive=wasmtime-v48.0.2-x86_64-linux.tar.xz
-          mkdir -p .cache/wasmtime
-          curl --fail --location --retry 3 "https://github.com/bytecodealliance/wasmtime/releases/download/v48.0.2/$archive" --output ".cache/wasmtime/$archive"
-          echo "f2b0ad1ce9253f2f9a38793c2c42cd1cba4e90b27dc40d685eaf723dc8438d94  .cache/wasmtime/$archive" | sha256sum --check
-          tar -xJf ".cache/wasmtime/$archive" -C .cache/wasmtime
-          echo "$GITHUB_WORKSPACE/.cache/wasmtime/wasmtime-v48.0.2-x86_64-linux" >> "$GITHUB_PATH"
-      - name: Print Wasmtime version
-        run: wasmtime --version
+      - name: Set up Wasmtime
+        uses: ./.github/actions/setup-wasmtime
       - name: Check WASI Clippy, tests, CLI and filesystem witness
         run: python3 scripts/check-wasi
+
+  wasi-playground:
+    name: WASI playground
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Set up Rust and Cargo
+        uses: ./.github/actions/setup
+        with:
+          cache-key: wasi-playground
+          target: wasm32-wasip1
+      - name: Set up Wasmtime
+        uses: ./.github/actions/setup-wasmtime
       - name: Check playground under Wasmtime and Node
         run: |
           node --version
