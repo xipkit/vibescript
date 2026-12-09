@@ -1,0 +1,17 @@
+name: Set up Wasmtime
+description: Install the pinned Wasmtime release for Linux x86_64
+runs:
+  using: composite
+  steps:
+    - name: Install Wasmtime 48.0.2
+      shell: bash
+      run: |
+        install_dir="$GITHUB_WORKSPACE/.cache/wasmtime"
+        distribution=wasmtime-v48.0.2-x86_64-linux
+        archive="$install_dir/$distribution.tar.xz"
+        mkdir -p "$install_dir"
+        curl --fail --location --retry 3 "https://github.com/bytecodealliance/wasmtime/releases/download/v48.0.2/$distribution.tar.xz" --output "$archive"
+        echo "f2b0ad1ce9253f2f9a38793c2c42cd1cba4e90b27dc40d685eaf723dc8438d94  $archive" | sha256sum --check
+        tar -xJf "$archive" -C "$install_dir"
+        "$install_dir/$distribution/wasmtime" --version
+        echo "$install_dir/$distribution" >> "$GITHUB_PATH"
