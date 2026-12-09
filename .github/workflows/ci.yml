@@ -179,3 +179,7 @@ jobs:
         run: wasmtime --version
       - name: Check WASI Clippy, tests, CLI and filesystem witness
         run: python3 scripts/check-wasi
+      - name: Check playground under Wasmtime and Node
+        run: |
+          node --version
+          python3 scripts/check-playground
