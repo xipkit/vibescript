@@ -517,10 +517,8 @@ fn case_for(seed: u64, source: &str) -> std::io::Result<Case> {
         "mixed" => seed % 5 == 4,
         _ => false,
     };
-    if edit {
-        if let Some(case) = mutate::program(seed) {
-            return Ok(case);
-        }
+    if edit && let Some(case) = mutate::program(seed) {
+        return Ok(case);
     }
     generate::program(seed)
 }

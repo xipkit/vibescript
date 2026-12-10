@@ -2,7 +2,7 @@
 name = "vibescript-tools"
 version = "0.101.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 description = "Formatter, analyzer, fixer, test runner, REPL session and language server for Vibescript"
 license = "MIT AND BSD-3-Clause"
 publish = false

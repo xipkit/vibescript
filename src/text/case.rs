@@ -31,13 +31,14 @@ impl Transform {
     }
 
     fn changes_ascii(self, mut bytes: &[u8], first: bool) -> bool {
-        if matches!(self, Self::Capitalize) && first {
-            if let Some((&head, tail)) = bytes.split_first() {
-                if head.is_ascii_lowercase() {
-                    return true;
-                }
-                bytes = tail;
+        if matches!(self, Self::Capitalize)
+            && first
+            && let Some((&head, tail)) = bytes.split_first()
+        {
+            if head.is_ascii_lowercase() {
+                return true;
             }
+            bytes = tail;
         }
         // A reduction, rather than a byte-at-a-time early exit, lets LLVM
         // vectorize long unchanged runs as well as the copying pass.
@@ -55,11 +56,12 @@ impl Transform {
     }
 
     fn append_ascii(self, mut bytes: &[u8], first: bool, output: &mut Vec<u8>) {
-        if matches!(self, Self::Capitalize) && first {
-            if let Some((&head, tail)) = bytes.split_first() {
-                output.push(head.to_ascii_uppercase());
-                bytes = tail;
-            }
+        if matches!(self, Self::Capitalize)
+            && first
+            && let Some((&head, tail)) = bytes.split_first()
+        {
+            output.push(head.to_ascii_uppercase());
+            bytes = tail;
         }
         match self {
             Self::Upper => output.extend(bytes.iter().map(u8::to_ascii_uppercase)),
@@ -89,12 +91,12 @@ static LATIN: [u16; 0x180] = {
     let mut point = 0;
     let mut index = 1;
     while let Some((slot, tail)) = slots.split_first_mut() {
-        if let Some((entry, rest)) = mappings.split_first() {
-            if entry.0 == point {
-                *slot = index;
-                index += 1;
-                mappings = rest;
-            }
+        if let Some((entry, rest)) = mappings.split_first()
+            && entry.0 == point
+        {
+            *slot = index;
+            index += 1;
+            mappings = rest;
         }
         point += 1;
         slots = tail;

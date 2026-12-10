@@ -83,10 +83,11 @@ fn normalize(input: &[u8], output: &mut Vec<u8>) {
         return;
     }
     let base = output.rsplit(|&b| b == b'/').next().unwrap_or_default();
-    if let Some(stem) = base.strip_suffix(b".vibe") {
-        if !stem.is_empty() && !stem.contains(&b'.') {
-            output.truncate(output.len() - 5);
-        }
+    if let Some(stem) = base.strip_suffix(b".vibe")
+        && !stem.is_empty()
+        && !stem.contains(&b'.')
+    {
+        output.truncate(output.len() - 5);
     }
 }
 
@@ -185,11 +186,11 @@ impl Pattern {
             }
             loop {
                 ctx.charge(1)?;
-                if let Some(next) = self.chunk(ctx, start..end, input, position)? {
-                    if end < self.tokens.len() || next == input.len() {
-                        position = next;
-                        break;
-                    }
+                if let Some(next) = self.chunk(ctx, start..end, input, position)?
+                    && (end < self.tokens.len() || next == input.len())
+                {
+                    position = next;
+                    break;
                 }
                 if !star || input.get(position).is_none_or(|&byte| byte == b'/') {
                     return Ok(false);
@@ -281,11 +282,13 @@ mod tests {
 
     fn decode_hex(value: &serde_json::Value) -> Vec<u8> {
         let text = value.as_str().unwrap().as_bytes();
-        assert_eq!(text.len() % 2, 0);
-        text.chunks_exact(2)
-            .map(|pair| {
+        assert!(text.len().is_multiple_of(2));
+        text.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[high, low]| {
                 let digit = |b: u8| u8::try_from((b as char).to_digit(16).unwrap()).unwrap();
-                digit(pair[0]) * 16 + digit(pair[1])
+                digit(high) * 16 + digit(low)
             })
             .collect()
     }

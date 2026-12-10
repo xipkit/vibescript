@@ -63,10 +63,10 @@ impl<M: super::recovery::Mode> Parsing<'_, M> {
             };
             let rescue_body = self.block(&["rescue", "else", "ensure", "end"]).await?;
             let mut p = self.p();
-            if let Some(name) = &binding {
-                if !existed {
-                    p.locals.remove(work, name)?;
-                }
+            if let Some(name) = &binding
+                && !existed
+            {
+                p.locals.remove(work, name)?;
             }
             if binding.as_deref() == Some("it") {
                 p.declared_it = declared_it;

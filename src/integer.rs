@@ -178,7 +178,7 @@ fn parts(value: &Value) -> crate::checked::Access<(bool, Magnitude<'_>)> {
 }
 
 fn work(ctx: &mut CallContext, index: usize, length: usize) -> Result<()> {
-    if index % CHUNK == 0 {
+    if index.is_multiple_of(CHUNK) {
         ctx.work_bytes((length - index).min(CHUNK) * size_of::<u32>())?;
     }
     Ok(())
@@ -496,7 +496,7 @@ fn add_into(ctx: &mut CallContext, out: &mut [u32], value: &[u32]) -> Result<()>
     // A carry ripples through words that were all ones, at the same rate.
     let mut i = value.len();
     while carry != 0 {
-        if (i - value.len()) % 16 == 0 {
+        if (i - value.len()).is_multiple_of(16) {
             ctx.charge(1)?;
         }
         let slot = out.at_mut(i)?;

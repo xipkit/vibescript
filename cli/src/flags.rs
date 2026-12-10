@@ -246,10 +246,10 @@ fn flag_names(flag: &Flag) -> String {
         format!("{dashes}{name}{placeholder}")
     };
     let mut names: Vec<String> = flag.names.iter().map(|name| spell(name)).collect();
-    if flag.kind == Kind::Strings {
-        if let Some(name) = names.first_mut() {
-            *name = format!("{name} [ {name} ]");
-        }
+    if flag.kind == Kind::Strings
+        && let Some(name) = names.first_mut()
+    {
+        *name = format!("{name} [ {name} ]");
     }
     names.join(", ")
 }

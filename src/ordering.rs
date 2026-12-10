@@ -127,10 +127,10 @@ impl Compare {
                 let shared = ops::shared_pair(a, b);
                 // A remembered order stands in for its walk only where that
                 // walk could not reach the nesting limit from this depth.
-                if let Some((left, right)) = shared.filter(|_| reach <= MAX_VALUE_DEPTH) {
-                    if let Some(order) = self.pairs.get(left, right) {
-                        return Ok(Step::Done(order));
-                    }
+                if let Some((left, right)) = shared.filter(|_| reach <= MAX_VALUE_DEPTH)
+                    && let Some(order) = self.pairs.get(left, right)
+                {
+                    return Ok(Step::Done(order));
                 }
                 return Ok(Step::Enter(Frame {
                     shared,

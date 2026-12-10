@@ -43,7 +43,7 @@ fn contains(ranges: &[(u32, u32, u32)], c: char) -> bool {
     let index = ranges.partition_point(|&(_, high, _)| high < point);
     ranges
         .get(index)
-        .is_some_and(|&(low, _, stride)| point >= low && (point - low) % stride == 0)
+        .is_some_and(|&(low, _, stride)| point >= low && (point - low).is_multiple_of(stride))
 }
 
 const L: &[(u32, u32, u32)] = &[

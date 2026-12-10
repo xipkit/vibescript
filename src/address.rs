@@ -342,10 +342,10 @@ impl Addresses {
         } else {
             ops::index_many(ctx, &top.value, args)?
         };
-        if let Kind::Hash(hash) = &top.value.0 {
-            if hash.tag.protected() {
-                top.protected = hash.tag;
-            }
+        if let Kind::Hash(hash) = &top.value.0
+            && hash.tag.protected()
+        {
+            top.protected = hash.tag;
         }
         let single = single_arg.is_some_and(|key| !matches!(key.0, Kind::Range(_)));
         let nil = matches!(value.0, Kind::Nil);
@@ -494,10 +494,10 @@ impl Addresses {
                     _ => ops::cannot_index(&receiver),
                 });
             };
-            if let Kind::Hash(hash) = &receiver.0 {
-                if hash.tag.protected() {
-                    return Err(hash.tag.mutation_error("index assignment"));
-                }
+            if let Kind::Hash(hash) = &receiver.0
+                && hash.tag.protected()
+            {
+                return Err(hash.tag.mutation_error("index assignment"));
             }
             let receiver = ops::set_index(ctx, receiver, key, value.clone())?;
             Ok((receiver, value))
@@ -648,14 +648,14 @@ impl Addresses {
 
 // A selected array element keeps its position while arguments or blocks grow its parent.
 fn captured_array_key(value: &Value, key: &Value) -> Result<Option<Value>> {
-    if let Kind::Array(array) = &value.0 {
-        if !matches!(key.0, Kind::Range(_)) {
-            let length = array.buffer.data.len();
-            if let Some(index) = ops::normalized(crate::sequence::integer(key)?, length)
-                .filter(|&index| index < length)
-            {
-                return Ok(Some(Value::int(to_i64(index))));
-            }
+    if let Kind::Array(array) = &value.0
+        && !matches!(key.0, Kind::Range(_))
+    {
+        let length = array.buffer.data.len();
+        if let Some(index) =
+            ops::normalized(crate::sequence::integer(key)?, length).filter(|&index| index < length)
+        {
+            return Ok(Some(Value::int(to_i64(index))));
         }
     }
     Ok(None)

@@ -2490,10 +2490,11 @@ impl Gen {
         if !names.is_empty() && self.rng.chance(if depth == 0 { 60 } else { 30 }) {
             return Ok(self.rng.pick(&names)?.clone());
         }
-        if depth > 0 && self.rng.chance(30) {
-            if let Some(call) = self.call_of(env, ty, depth) {
-                return Ok(call);
-            }
+        if depth > 0
+            && self.rng.chance(30)
+            && let Some(call) = self.call_of(env, ty, depth)
+        {
+            return Ok(call);
         }
         if depth > 0 && self.rng.chance(10) {
             let condition = self.expr(env, &Ty::Bool, depth - 1, false)?;
@@ -3150,15 +3151,15 @@ impl Gen {
     /// A call of a declared function, method, accessor or namespace
     /// function whose result is assignable to `ty`.
     fn call_of(&mut self, env: &mut Env, ty: &Ty, depth: usize) -> Option<String> {
-        if self.rng.chance(20) {
-            if let Some(call) = self.host_call(env, ty, depth) {
-                return Some(call);
-            }
+        if self.rng.chance(20)
+            && let Some(call) = self.host_call(env, ty, depth)
+        {
+            return Some(call);
         }
-        if self.rng.chance(25) {
-            if let Some(call) = self.class_expr(env, ty, depth) {
-                return Some(call);
-            }
+        if self.rng.chance(25)
+            && let Some(call) = self.class_expr(env, ty, depth)
+        {
+            return Some(call);
         }
         let fits = |result: &Option<Ty>| {
             result

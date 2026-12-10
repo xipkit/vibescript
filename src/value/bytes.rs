@@ -420,18 +420,18 @@ impl Bytes {
         {
             let old_cap = owned.data.original.capacity();
             let len = owned.data.original.len();
-            if old_cap > len {
-                if let Some(temporary) = ctx.reserve_cleanup(len) {
-                    owned.data.original.shrink_to_fit();
-                    let new_cap = owned.data.original.capacity();
-                    if let Some(charge) = &mut owned.charge
-                        && let Some(freed) = old_cap.checked_sub(new_cap)
-                        && freed > 0
-                    {
-                        charge.release(freed);
-                    }
-                    drop(temporary);
+            if old_cap > len
+                && let Some(temporary) = ctx.reserve_cleanup(len)
+            {
+                owned.data.original.shrink_to_fit();
+                let new_cap = owned.data.original.capacity();
+                if let Some(charge) = &mut owned.charge
+                    && let Some(freed) = old_cap.checked_sub(new_cap)
+                    && freed > 0
+                {
+                    charge.release(freed);
                 }
+                drop(temporary);
             }
         }
         self.0 = Repr::Owned(PackedArc::from_arc(arc));

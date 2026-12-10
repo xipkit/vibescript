@@ -29,10 +29,10 @@ pub(super) fn get(
     storage: &mut Storage,
     name: &str,
 ) -> Result<Option<Value>> {
-    if !storage.bindings.buffer.data.is_empty() {
-        if let Some(index) = storage.bindings.find(ctx, name.as_bytes())? {
-            return Ok(Some(storage.bindings.buffer.at(index)?.1.clone()));
-        }
+    if !storage.bindings.buffer.data.is_empty()
+        && let Some(index) = storage.bindings.find(ctx, name.as_bytes())?
+    {
+        return Ok(Some(storage.bindings.buffer.at(index)?.1.clone()));
     }
     if let Some(value) = globals::import(ctx, name)? {
         programs::imported(ctx, storage, &value)?;
@@ -255,32 +255,31 @@ fn check_alias(
             .position(|n| n == name)
         {
             let slot = resolve_slot(ctx, frames, storage, frames.data.len() - 1, slot, false)?;
-            if let Some(value) = storage.locals.at(slot)? {
-                if !same(ctx, value)? {
-                    return Err(Error::new(
-                        ErrorKind::Argument,
-                        "require: alias already defined",
-                    ));
-                }
-            }
-        }
-        if let Some(value) = file_bindings::get(&frame.program, ctx, name)? {
-            if !same(ctx, &value)? {
+            if let Some(value) = storage.locals.at(slot)?
+                && !same(ctx, value)?
+            {
                 return Err(Error::new(
                     ErrorKind::Argument,
                     "require: alias already defined",
                 ));
             }
+        }
+        if let Some(value) = file_bindings::get(&frame.program, ctx, name)?
+            && !same(ctx, &value)?
+        {
+            return Err(Error::new(
+                ErrorKind::Argument,
+                "require: alias already defined",
+            ));
         }
         if let Some(value) =
             namespaces::constant(&frame.program, ctx, storage, function.namespace(), name)?
+            && !same(ctx, &value)?
         {
-            if !same(ctx, &value)? {
-                return Err(Error::new(
-                    ErrorKind::Argument,
-                    "require: alias already defined",
-                ));
-            }
+            return Err(Error::new(
+                ErrorKind::Argument,
+                "require: alias already defined",
+            ));
         }
     }
     Ok(())

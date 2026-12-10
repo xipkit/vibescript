@@ -29,14 +29,13 @@ pub(super) fn constant(
     module: Option<usize>,
     name: &str,
 ) -> Result<Option<Value>> {
-    if let Some(module) = module {
-        if name
+    if let Some(module) = module
+        && name
             .chars()
             .next()
             .is_some_and(crate::syntax::unicode::upper)
-        {
-            return field(program, ctx, storage, module, name);
-        }
+    {
+        return field(program, ctx, storage, module, name);
     }
     Ok(None)
 }
@@ -631,15 +630,16 @@ pub(super) fn member(
             crate::namespace::Namespace::import(ctx, namespace)?,
         ))));
     }
-    if instance.is_none() && name == "new" {
-        if let Some((function, accepts_arguments)) = definition.constructor {
-            return Ok(Member::Function(crate::namespace::Call {
-                function,
-                receiver: Some(receiver.clone()),
-                constructor: true,
-                ignore_arguments: !accepts_arguments,
-            }));
-        }
+    if instance.is_none()
+        && name == "new"
+        && let Some((function, accepts_arguments)) = definition.constructor
+    {
+        return Ok(Member::Function(crate::namespace::Call {
+            function,
+            receiver: Some(receiver.clone()),
+            constructor: true,
+            ignore_arguments: !accepts_arguments,
+        }));
     }
     let methods = if instance.is_some() {
         &definition.instance_methods

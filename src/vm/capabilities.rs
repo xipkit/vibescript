@@ -254,10 +254,11 @@ pub(super) fn member(
     if let Kind::Host(method) = &receiver.0 {
         return Ok(Some(method.clone()));
     }
-    if ctx.has_exports && matches!(receiver.0, Kind::Hash(_)) {
-        if let Some(Value(Kind::Host(method))) = members::prepare(ctx, site, name, receiver)? {
-            return Ok(Some(method));
-        }
+    if ctx.has_exports
+        && matches!(receiver.0, Kind::Hash(_))
+        && let Some(Value(Kind::Host(method))) = members::prepare(ctx, site, name, receiver)?
+    {
+        return Ok(Some(method));
     }
     Ok(None)
 }

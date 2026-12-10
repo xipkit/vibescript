@@ -60,20 +60,20 @@ pub(super) fn resume(
             };
             kind.write(ctx, rendered)?;
         } else {
-            if kind != Output::Inspect {
-                if let Some(call) = operators::string(ctx, &original)? {
-                    enter_arguments(
-                        program,
-                        ctx,
-                        frames,
-                        storage,
-                        call,
-                        Arguments::empty(),
-                        stack.data.len(),
-                    )?;
-                    frames.top_mut()?.return_to = ReturnTo::Output;
-                    return Ok(());
-                }
+            if kind != Output::Inspect
+                && let Some(call) = operators::string(ctx, &original)?
+            {
+                enter_arguments(
+                    program,
+                    ctx,
+                    frames,
+                    storage,
+                    call,
+                    Arguments::empty(),
+                    stack.data.len(),
+                )?;
+                frames.top_mut()?.return_to = ReturnTo::Output;
+                return Ok(());
             }
             kind.write(ctx, &original)?;
         }

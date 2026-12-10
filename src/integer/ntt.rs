@@ -293,10 +293,9 @@ fn spread(
     scale: u64,
 ) -> Result<()> {
     meter.spend(ctx, data.len())?;
-    for (pair, &word) in data.chunks_exact_mut(2).zip(words) {
-        let (low, high) = pair.split_at_mut(1);
-        low.fill((word & 0xffff) as u64);
-        high.fill((word >> 16) as u64);
+    for ([low, high], &word) in data.as_chunks_mut::<2>().0.iter_mut().zip(words) {
+        *low = (word & 0xffff) as u64;
+        *high = (word >> 16) as u64;
     }
     if scale != 1 {
         meter.spend(ctx, 2 * words.len())?;
@@ -321,19 +320,14 @@ fn accumulate(
 ) -> Result<()> {
     meter.spend(ctx, length)?;
     let mut carry = 0u128;
-    for (word, pair) in out.iter_mut().zip(data.chunks_exact(2)).take(length) {
-        let [low, high] = pair else {
-            return Err(crate::checked::internal(
-                "transform coefficient pair is incomplete",
-            ));
-        };
-        carry += *low as u128 + ((*high as u128) << 16) + *word as u128;
+    for (word, &[low, high]) in out.iter_mut().zip(data.as_chunks::<2>().0).take(length) {
+        carry += low as u128 + ((high as u128) << 16) + *word as u128;
         *word = crate::numeric::low_u32(carry);
         carry >>= 32;
     }
     let mut index = length;
     while carry != 0 {
-        if (index - length) % 16 == 0 {
+        if (index - length).is_multiple_of(16) {
             meter.spend(ctx, 16)?;
         }
         carry += *out.at(index)? as u128;
@@ -416,13 +410,8 @@ pub(super) fn multiply_cyclic(
     let mut out = Buffer::with_capacity(ctx, words)?;
     meter.spend(ctx, words)?;
     let mut carry = 0u128;
-    for pair in data.data.chunks_exact(2) {
-        let [low, high] = pair else {
-            return Err(crate::checked::internal(
-                "transform coefficient pair is incomplete",
-            ));
-        };
-        carry += *low as u128 + ((*high as u128) << 16);
+    for &[low, high] in data.data.as_chunks::<2>().0 {
+        carry += low as u128 + ((high as u128) << 16);
         out.data.push(crate::numeric::low_u32(carry));
         carry >>= 32;
     }

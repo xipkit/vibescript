@@ -42,14 +42,14 @@ pub(super) fn contains(group: usize, point: u32) -> bool {
     index
         .checked_sub(1)
         .and_then(|i| ranges.get(i))
-        .is_some_and(|&(low, high, stride)| point <= high && (point - low) % stride == 0)
+        .is_some_and(|&(low, high, stride)| point <= high && (point - low).is_multiple_of(stride))
 }
 
 pub(super) fn fold(point: u32) -> u32 {
-    if let Ok(index) = data::ORBIT.binary_search_by_key(&point, |&(from, _)| from) {
-        if let Some(&(_, next)) = data::ORBIT.get(index) {
-            return next;
-        }
+    if let Ok(index) = data::ORBIT.binary_search_by_key(&point, |&(from, _)| from)
+        && let Some(&(_, next)) = data::ORBIT.get(index)
+    {
+        return next;
     }
     let Some(rune) = char::from_u32(point) else {
         return point;

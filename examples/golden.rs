@@ -121,10 +121,10 @@ fn observe(case: &Json) -> Json {
     let mut record = execute(case, &stdout, &stderr);
     for (name, written) in [("stdout", stdout_written), ("stderr", stderr_written)] {
         let bytes = streams::collect(&written);
-        if !bytes.is_empty() {
-            if let Some(fields) = record.as_object_mut() {
-                fields.insert(name.into(), Json::String(hex(&bytes)));
-            }
+        if !bytes.is_empty()
+            && let Some(fields) = record.as_object_mut()
+        {
+            fields.insert(name.into(), Json::String(hex(&bytes)));
         }
     }
     record
@@ -268,16 +268,16 @@ fn compile_failure(source: &str, error: &Error) -> Json {
                 "file": diagnostic.file.as_deref().map(String::from_utf8_lossy),
                 "message": diagnostic.message,
             });
-            if diagnostic.code.area() == Some(vibescript::diagnostic::Area::Syntax) {
-                if let Some(fields) = item.as_object_mut() {
-                    fields.insert("span".into(), json!([diagnostic.span.start, diagnostic.span.end]));
-                    let fixes: Vec<_> = diagnostic.fixes.iter().map(|fix| json!({
-                        "message": fix.message,
-                        "applicability": format!("{:?}", fix.applicability),
-                        "edits": fix.edits.iter().map(|edit| json!({"span": [edit.span.start, edit.span.end], "replacement": edit.replacement})).collect::<Vec<_>>(),
-                    })).collect();
-                    fields.insert("fixes".into(), json!(fixes));
-                }
+            if diagnostic.code.area() == Some(vibescript::diagnostic::Area::Syntax)
+                && let Some(fields) = item.as_object_mut()
+            {
+                fields.insert("span".into(), json!([diagnostic.span.start, diagnostic.span.end]));
+                let fixes: Vec<_> = diagnostic.fixes.iter().map(|fix| json!({
+                    "message": fix.message,
+                    "applicability": format!("{:?}", fix.applicability),
+                    "edits": fix.edits.iter().map(|edit| json!({"span": [edit.span.start, edit.span.end], "replacement": edit.replacement})).collect::<Vec<_>>(),
+                })).collect();
+                fields.insert("fixes".into(), json!(fixes));
             }
             item
         })
@@ -381,13 +381,13 @@ fn failure(phase: &str, error: &Error) -> Json {
             }
         }
     }
-    if let Some(diagnostic) = &error.diagnostic {
-        if let Some(fields) = detail.as_object_mut() {
-            fields.insert(
-                "at".into(),
-                json!([diagnostic.position.line, diagnostic.position.column]),
-            );
-        }
+    if let Some(diagnostic) = &error.diagnostic
+        && let Some(fields) = detail.as_object_mut()
+    {
+        fields.insert(
+            "at".into(),
+            json!([diagnostic.position.line, diagnostic.position.column]),
+        );
     }
     json!({"phase": phase, "error": detail})
 }
@@ -607,11 +607,13 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn unhex(text: &str) -> Result<Vec<u8>, String> {
-    if text.len() % 2 != 0 {
+    if !text.len().is_multiple_of(2) {
         return Err("odd hex length".into());
     }
     text.as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| {
             let pair = std::str::from_utf8(pair).map_err(|e| e.to_string())?;
             u8::from_str_radix(pair, 16).map_err(|e| e.to_string())

@@ -300,10 +300,10 @@ impl<'a> Checker<'a> {
             if names.push(lossy(path, &self.meter)).is_err() {
                 return;
             }
-            if let Some(alias) = alias {
-                if names.push(lossy(alias, &self.meter)).is_err() {
-                    return;
-                }
+            if let Some(alias) = alias
+                && names.push(lossy(alias, &self.meter)).is_err()
+            {
+                return;
             }
             let Some(path) = names.first() else {
                 return;
@@ -427,11 +427,11 @@ impl<'a> Checker<'a> {
         let Some(result_held) = self.hold(result.as_ref().err().map_or(0, String::capacity)) else {
             return Err("the check ran out of its budget".into());
         };
-        if let Err(reason) = &result {
-            if self.grow(reason.len()) {
-                self.release(result_held);
-                return Err("the check ran out of its budget".into());
-            }
+        if let Err(reason) = &result
+            && self.grow(reason.len())
+        {
+            self.release(result_held);
+            return Err("the check ran out of its budget".into());
         }
         // The placeholder gives back what it owned once the result takes
         // its place.
@@ -1442,10 +1442,10 @@ fn visit<'x>(expr: &'x Expr, walk: &mut Walk<'x, '_>, out: &mut ScratchVec<Reque
                         }
                     }
                 }
-                if let Some(path) = path {
-                    if out.push((path, alias, expr.offset as usize)).is_err() {
-                        return true;
-                    }
+                if let Some(path) = path
+                    && out.push((path, alias, expr.offset as usize)).is_err()
+                {
+                    return true;
                 }
             }
             walk.push(Next::Arguments(args.iter()), ());

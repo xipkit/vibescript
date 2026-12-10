@@ -38,10 +38,10 @@ pub(super) fn identifier(
     if let Some(value) = file_bindings::get(program, ctx, name)? {
         return Ok(value_invocation(&value));
     }
-    if !program.file {
-        if let Some(value) = globals::get(ctx, storage, name)? {
-            return Ok(value_invocation(&value));
-        }
+    if !program.file
+        && let Some(value) = globals::get(ctx, storage, name)?
+    {
+        return Ok(value_invocation(&value));
     }
     if program.declaration_names.contains_key(name) {
         return Ok(Target::Plain(Invocation::NonCallable));
@@ -140,10 +140,11 @@ pub(super) fn member(
     } else if let Some(value) = members::field(ctx, site, name, &receiver)? {
         return Ok(value_invocation(&value));
     }
-    if let Kind::Hash(hash) = &receiver.0 {
-        if hash.tag.protected() && crate::bytecode::mutating_member(name) {
-            return Err(hash.tag.mutation_error(name));
-        }
+    if let Kind::Hash(hash) = &receiver.0
+        && hash.tag.protected()
+        && crate::bytecode::mutating_member(name)
+    {
+        return Err(hash.tag.mutation_error(name));
     }
     if matches!(receiver.0, Kind::Range(_)) && matches!(name, "to_s" | "inspect") {
         return Ok(Target::Member(Value::nil(), site.name as usize));

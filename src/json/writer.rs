@@ -320,10 +320,10 @@ fn write_value_with<const BATCH: bool>(
                 Frame::Array { items, next } => {
                     let items: &[Value] = items;
                     if let Some(item) = items.get(*next) {
-                        if *next > 0 {
-                            if let Err(error) = out.push(ctx, b',') {
-                                break 'failed (error, Site::Next);
-                            }
+                        if *next > 0
+                            && let Err(error) = out.push(ctx, b',')
+                        {
+                            break 'failed (error, Site::Next);
                         }
                         *next += 1;
                         current = item;
@@ -337,10 +337,10 @@ fn write_value_with<const BATCH: bool>(
                 Frame::Hash { entries, next } => {
                     let entries: &[(Value, Value)] = entries;
                     if let Some((key, value)) = entries.get(*next) {
-                        if *next > 0 {
-                            if let Err(error) = out.push(ctx, b',') {
-                                break 'failed (error, Site::Next);
-                            }
+                        if *next > 0
+                            && let Err(error) = out.push(ctx, b',')
+                        {
+                            break 'failed (error, Site::Next);
                         }
                         if let Err(error) = write_string(ctx, key.require_bytes()?, out, open) {
                             break 'failed (error, Site::Container);

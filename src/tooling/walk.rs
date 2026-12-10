@@ -325,10 +325,11 @@ fn locals(body: &[Stmt]) -> Vec<String> {
             },
             Visit::Target(target) => match target {
                 Target::Value(expr) => {
-                    if let Node::Var(name) = &expr.node {
-                        if !name.starts_with('@') && seen.insert(name.to_string()) {
-                            names.push(name.to_string());
-                        }
+                    if let Node::Var(name) = &expr.node
+                        && !name.starts_with('@')
+                        && seen.insert(name.to_string())
+                    {
+                        names.push(name.to_string());
                     }
                 }
                 Target::Tuple(parts) => {
@@ -486,16 +487,15 @@ fn rescues(body: &[Stmt], at: &impl Fn(u32) -> Position) -> Vec<Rescue> {
             node: Node::Try(attempt),
             ..
         }) = &stmt.node
+            && !attempt.modifier
         {
-            if !attempt.modifier {
-                for rescue in attempt.rescues.iter() {
-                    if let Some(binding) = &rescue.binding {
-                        out.push(Rescue {
-                            binding: binding.to_string(),
-                            position: at(rescue.offset),
-                            last_statement: last_statement(&rescue.body).map(at),
-                        });
-                    }
+            for rescue in attempt.rescues.iter() {
+                if let Some(binding) = &rescue.binding {
+                    out.push(Rescue {
+                        binding: binding.to_string(),
+                        position: at(rescue.offset),
+                        last_statement: last_statement(&rescue.body).map(at),
+                    });
                 }
             }
         }

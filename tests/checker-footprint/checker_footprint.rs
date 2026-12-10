@@ -68,12 +68,12 @@ fn added(bytes: usize) {
     ALLOCATED.fetch_add(bytes, Relaxed);
     if count == CANCEL_AT.load(Relaxed) {
         // Cancelling stores a flag and allocates nothing.
-        if let Ok(token) = CANCEL.try_lock() {
-            if let Some(token) = &*token {
-                token.cancel();
-                CANCELLED_ALLOCATIONS.store(count, Relaxed);
-                CANCELLED_ALLOCATED.store(ALLOCATED.load(Relaxed), Relaxed);
-            }
+        if let Ok(token) = CANCEL.try_lock()
+            && let Some(token) = &*token
+        {
+            token.cancel();
+            CANCELLED_ALLOCATIONS.store(count, Relaxed);
+            CANCELLED_ALLOCATED.store(ALLOCATED.load(Relaxed), Relaxed);
         }
     }
 }
@@ -2048,13 +2048,13 @@ fn a_retained_declarations_aliases_are_written_within_the_budget() {
     let mut failures = Vec::new();
     for divisor in [2u64, 4, 8, 16] {
         let options = limited(Some(cost / divisor), None);
-        if let (Some((allocations, bytes)), _) = after_trip(&engine, &source, &options) {
-            if allocations > AFTER_TRIP_ALLOCATIONS || bytes > AFTER_TRIP_BYTES {
-                failures.push(format!(
-                    "{allocations} allocations of {bytes} bytes after {} steps stopped it",
-                    cost / divisor
-                ));
-            }
+        if let (Some((allocations, bytes)), _) = after_trip(&engine, &source, &options)
+            && (allocations > AFTER_TRIP_ALLOCATIONS || bytes > AFTER_TRIP_BYTES)
+        {
+            failures.push(format!(
+                "{allocations} allocations of {bytes} bytes after {} steps stopped it",
+                cost / divisor
+            ));
         }
     }
     for percent in [25, 50, 75] {

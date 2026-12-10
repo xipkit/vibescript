@@ -186,8 +186,8 @@ fn classify(input: &[u8], portable: bool) -> Masks {
     let remaining = input;
     #[cfg(all(feature = "simd", any(target_arch = "aarch64", target_arch = "x86_64")))]
     let remaining = if !portable {
-        let mut chunks = remaining.chunks_exact(16);
-        for chunk in chunks.by_ref() {
+        let (chunks, remainder) = remaining.as_chunks::<16>();
+        for chunk in chunks {
             // SAFETY: this slice has 16 accessible bytes; NEON and SSE2 are
             // baseline features of aarch64 and x86_64 respectively.
             let lane = unsafe { vector(chunk) };
@@ -200,7 +200,7 @@ fn classify(input: &[u8], portable: bool) -> Masks {
             masks.digit |= lane.digit << at;
             at += 16;
         }
-        chunks.remainder()
+        remainder
     } else {
         remaining
     };

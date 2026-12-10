@@ -31,10 +31,11 @@ fn visit<'a>(
     if depth >= 64 {
         return None;
     }
-    if let Some((known, steps)) = saved {
-        if std::ptr::eq(known, ty) && depth <= 1 {
-            return Some(steps);
-        }
+    if let Some((known, steps)) = saved
+        && std::ptr::eq(known, ty)
+        && depth <= 1
+    {
+        return Some(steps);
     }
     if ty.nullable && matches!(value.0, Kind::Nil) {
         return Some(1);

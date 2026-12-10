@@ -135,10 +135,10 @@ pub(crate) fn call(
                 return Err(argument("hash.replace expects a single hash argument"));
             }
             let mut value = value.clone();
-            if let Kind::Hash(hash) = &mut value.0 {
-                if hash.object != original.object {
-                    Hash::make_mut(ctx, hash)?.object = original.object;
-                }
+            if let Kind::Hash(hash) = &mut value.0
+                && hash.object != original.object
+            {
+                Hash::make_mut(ctx, hash)?.object = original.object;
             }
             Ok((value.clone(), value))
         }

@@ -108,15 +108,15 @@ fn open<'a>(
             Ok(())
         }
         (Kind::Hash(hash), _) => {
-            if matches!(mode, Mode::Display) && hash.tag.protected() {
-                if let Some((_, value)) = hash
+            if matches!(mode, Mode::Display)
+                && hash.tag.protected()
+                && let Some((_, value)) = hash
                     .buffer
                     .data
                     .iter()
                     .find(|(key, _)| key.as_bytes() == Some(b"to_s"))
-                {
-                    return Ok(Some(value));
-                }
+            {
+                return Ok(Some(value));
             }
             let (prefix, close) = match mode {
                 Mode::Display if hash.object => return f.write_str("<object>").map(|()| None),

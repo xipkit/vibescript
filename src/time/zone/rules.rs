@@ -51,7 +51,7 @@ impl Parser<'_> {
         let bracket = self.eat(b'<');
         let start = self.pos;
         while let Some(b) = self.byte() {
-            if (self.pos - start) % 1024 == 0 {
+            if (self.pos - start).is_multiple_of(1024) {
                 self.ctx.charge(1)?;
                 self.ctx.checkpoint()?;
             }
@@ -71,7 +71,7 @@ impl Parser<'_> {
         let start = self.pos;
         let mut n = 0;
         while let Some(b @ b'0'..=b'9') = self.byte() {
-            if (self.pos - start) % 1024 == 0 {
+            if (self.pos - start).is_multiple_of(1024) {
                 self.ctx.charge(1)?;
                 self.ctx.checkpoint()?;
             }

@@ -64,13 +64,12 @@ fn discard(value: Value) {
             }
         };
         if let Some(child) = child {
-            if child.depth() > SHALLOW {
-                if let Some(mut child) = unique(child) {
-                    if let Some(parent) = parent(&mut child) {
-                        *parent = Some(current.into_value());
-                        current = child;
-                    }
-                }
+            if child.depth() > SHALLOW
+                && let Some(mut child) = unique(child)
+                && let Some(parent) = parent(&mut child)
+            {
+                *parent = Some(current.into_value());
+                current = child;
             }
         } else {
             let previous = parent(&mut current).and_then(Option::take);

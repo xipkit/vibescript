@@ -145,31 +145,31 @@ impl Constructor {
             }
         }
         let mut nanos = 0;
-        if let Some(micros) = args.get(6) {
-            if !matches!(micros.0, Kind::Nil) {
-                let out_of_range = || {
-                    argument(
-                        "Time constructor microsecond argument out of range (must be within one second)",
-                    )
-                };
-                if micros.as_float().is_some_and(|n| n < 0.0) {
-                    return Err(out_of_range());
-                }
-                let scaled = scaled(micros, 1000).map_err(|error| match error {
-                    Subsecond::NotNumeric => {
-                        argument("Time constructor microsecond argument must be numeric")
-                    }
-                    Subsecond::NotFinite | Subsecond::OutOfRange => {
-                        let mut error = out_of_range();
-                        error.kind = ErrorKind::Arithmetic;
-                        error
-                    }
-                })?;
-                nanos = u32::try_from(scaled)
-                    .ok()
-                    .filter(|nanos| i64::from(*nanos) < NANOS)
-                    .ok_or_else(out_of_range)?;
+        if let Some(micros) = args.get(6)
+            && !matches!(micros.0, Kind::Nil)
+        {
+            let out_of_range = || {
+                argument(
+                    "Time constructor microsecond argument out of range (must be within one second)",
+                )
+            };
+            if micros.as_float().is_some_and(|n| n < 0.0) {
+                return Err(out_of_range());
             }
+            let scaled = scaled(micros, 1000).map_err(|error| match error {
+                Subsecond::NotNumeric => {
+                    argument("Time constructor microsecond argument must be numeric")
+                }
+                Subsecond::NotFinite | Subsecond::OutOfRange => {
+                    let mut error = out_of_range();
+                    error.kind = ErrorKind::Arithmetic;
+                    error
+                }
+            })?;
+            nanos = u32::try_from(scaled)
+                .ok()
+                .filter(|nanos| i64::from(*nanos) < NANOS)
+                .ok_or_else(out_of_range)?;
         }
         let selected = if self == Self::Local {
             location(ctx, zone_input, true)?

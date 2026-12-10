@@ -34,10 +34,10 @@ impl Work for Fault {
     }
 
     fn checkpoint(&self) -> Result<()> {
-        if self.charges.load(Ordering::Relaxed) > self.at {
-            if let Some(kind) = self.quota {
-                return Err(Error::new(kind, "caller quota exhausted"));
-            }
+        if self.charges.load(Ordering::Relaxed) > self.at
+            && let Some(kind) = self.quota
+        {
+            return Err(Error::new(kind, "caller quota exhausted"));
         }
         Ok(())
     }

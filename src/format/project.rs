@@ -65,10 +65,10 @@ pub(super) fn field(ctx: &mut CallContext, value: &Value, verb: u8, field: Field
         b'v' if string_like(value) => string_bytes(ctx, value, precision)?,
         _ => string_bytes(ctx, value, None)?.saturating_add(32),
     };
-    if matches!(verb, b'f' | b'F' | b'e' | b'E' | b'g' | b'G') {
-        if let Some(precision) = precision {
-            bytes = bytes.max(precision.saturating_add(16));
-        }
+    if matches!(verb, b'f' | b'F' | b'e' | b'E' | b'g' | b'G')
+        && let Some(precision) = precision
+    {
+        bytes = bytes.max(precision.saturating_add(16));
     }
     if let Some(width) = field.width {
         if verb == b's' || (verb == b'v' && !field.flag(SHARP) && string_like(value)) {

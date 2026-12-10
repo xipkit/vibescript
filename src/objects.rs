@@ -926,20 +926,20 @@ pub(crate) fn import(ctx: &mut CallContext, instance: &Arc<Instance>) -> Result<
 }
 
 pub(crate) fn finish(ctx: &mut CallContext) -> Result<()> {
-    if let Some(heap) = ctx.objects.take() {
-        if Arc::strong_count(&heap) != 1 {
-            if let Err(error) = collect(ctx, &heap, true) {
-                ctx.objects = Some(heap);
-                return Err(error);
-            }
-            if ctx.has_grown_strings() {
-                heap.with(|data| {
-                    for entry in &mut data.entries.data {
-                        entry.fields.shrink_grown_strings(ctx);
-                    }
-                    Ok(())
-                })?;
-            }
+    if let Some(heap) = ctx.objects.take()
+        && Arc::strong_count(&heap) != 1
+    {
+        if let Err(error) = collect(ctx, &heap, true) {
+            ctx.objects = Some(heap);
+            return Err(error);
+        }
+        if ctx.has_grown_strings() {
+            heap.with(|data| {
+                for entry in &mut data.entries.data {
+                    entry.fields.shrink_grown_strings(ctx);
+                }
+                Ok(())
+            })?;
         }
     }
     Ok(())
@@ -947,31 +947,31 @@ pub(crate) fn finish(ctx: &mut CallContext) -> Result<()> {
 
 pub(crate) fn cleanup(ctx: &mut CallContext) {
     ctx.pending_objects = Buffer::empty();
-    if let Some(heap) = ctx.objects.take() {
-        if Arc::strong_count(&heap) != 1 {
-            let limit = ctx.options.limits.memory_bytes;
-            let reclaimed = heap.with(|data| {
-                let depth = reclaim(data, &mut || Ok(())).ok();
-                data.imports = Buffer::empty();
-                data.pending = Buffer::empty();
-                if depth == Some(0) {
-                    data.scratch = Buffer::empty();
-                }
-                prune_classes(data)?;
-                data.classes.shrink_after_failure(limit);
-                data.entries.shrink_after_failure(limit);
-                data.pending.shrink_after_failure(limit);
-                if ctx.has_grown_strings() {
-                    for entry in &mut data.entries.data {
-                        entry.fields.shrink_grown_strings(ctx);
-                    }
-                }
-                Ok(())
-            });
-            // A poisoned heap may be inconsistent, so it is not reclaimed.
-            if let Err(error) = reclaimed {
-                let _latched = ctx.latch_internal::<()>(Err(error));
+    if let Some(heap) = ctx.objects.take()
+        && Arc::strong_count(&heap) != 1
+    {
+        let limit = ctx.options.limits.memory_bytes;
+        let reclaimed = heap.with(|data| {
+            let depth = reclaim(data, &mut || Ok(())).ok();
+            data.imports = Buffer::empty();
+            data.pending = Buffer::empty();
+            if depth == Some(0) {
+                data.scratch = Buffer::empty();
             }
+            prune_classes(data)?;
+            data.classes.shrink_after_failure(limit);
+            data.entries.shrink_after_failure(limit);
+            data.pending.shrink_after_failure(limit);
+            if ctx.has_grown_strings() {
+                for entry in &mut data.entries.data {
+                    entry.fields.shrink_grown_strings(ctx);
+                }
+            }
+            Ok(())
+        });
+        // A poisoned heap may be inconsistent, so it is not reclaimed.
+        if let Err(error) = reclaimed {
+            let _latched = ctx.latch_internal::<()>(Err(error));
         }
     }
 }

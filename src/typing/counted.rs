@@ -1117,11 +1117,11 @@ impl<K: Eq + Hash, V> CountedMap<K, V> {
         ledger.open()?;
         // A table with room takes it, new or not, without growing, and a
         // key it has already is counted as if it were new.
-        if self.0.len() >= self.0.capacity() {
-            if let Some(slot) = self.0.get_mut(&key) {
-                ledger.keep(value.owned())?;
-                return Ok(Some(std::mem::replace(slot, value)));
-            }
+        if self.0.len() >= self.0.capacity()
+            && let Some(slot) = self.0.get_mut(&key)
+        {
+            ledger.keep(value.owned())?;
+            return Ok(Some(std::mem::replace(slot, value)));
         }
         self.room(ledger, 1, key.owned() + value.owned())?;
         Ok(self.0.insert(key, value))

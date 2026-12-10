@@ -230,10 +230,10 @@ impl Facts {
         call: &crate::syntax::Expr,
         base: Option<crate::members::direct::Base>,
     ) {
-        if let Ok(recorded) = self.bases.get_or_insert_with(tables, key(call), || base) {
-            if *recorded != base {
-                *recorded = None;
-            }
+        if let Ok(recorded) = self.bases.get_or_insert_with(tables, key(call), || base)
+            && *recorded != base
+        {
+            *recorded = None;
         }
     }
 
@@ -811,13 +811,12 @@ fn surface_setup(
         }
         // A string that labels a hash pair is copied again as the pair's
         // name, beside the token's copy.
-        if let TokenKind::String(bytes) = &token.kind {
-            if tokens
+        if let TokenKind::String(bytes) = &token.kind
+            && tokens
                 .get(at + 1)
                 .is_some_and(|next| next.kind == TokenKind::Punct(':'))
-            {
-                totals.bytes += bytes.len();
-            }
+        {
+            totals.bytes += bytes.len();
         }
         totals.tokens += 1;
         // One token's entries, which this loop paces.

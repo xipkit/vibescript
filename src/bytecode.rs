@@ -1308,10 +1308,10 @@ impl Program {
         let mut getter = None;
         let mut setter = None;
         for method in methods {
-            if let Some(field) = method.name.strip_suffix('=') {
-                if same_name(work, field, name)? {
-                    setter = Some(method.function);
-                }
+            if let Some(field) = method.name.strip_suffix('=')
+                && same_name(work, field, name)?
+            {
+                setter = Some(method.function);
             }
             if same_name(work, &method.name, name)? {
                 getter = Some(method.function);
@@ -1900,10 +1900,10 @@ impl Compiler<'_> {
         let mut slots = Buffer::new();
         for name in names {
             self.work.bytes(name.len())?;
-            if seen.insert(self.work, name.clone(), ())?.is_none() {
-                if let Some(slot) = self.declaration_slot(name)? {
-                    slots.push(self.work, slot)?;
-                }
+            if seen.insert(self.work, name.clone(), ())?.is_none()
+                && let Some(slot) = self.declaration_slot(name)?
+            {
+                slots.push(self.work, slot)?;
             }
         }
         Ok(slots)
@@ -2453,11 +2453,11 @@ impl<'a, 'x> Compiling<'a, 'x> {
                 let end = c.instructions.code.len();
                 c.patch(bind, end)?;
             }
-            if c.instance {
-                if let Some(name) = &param.ivar {
-                    let name = c.call_site(name, false)?.name;
-                    c.emit(Op::BindIvar(name, narrow(slot)?));
-                }
+            if c.instance
+                && let Some(name) = &param.ivar
+            {
+                let name = c.call_site(name, false)?.name;
+                c.emit(Op::BindIvar(name, narrow(slot)?));
             }
             c.parameters.insert(work, param.name.clone(), ())?;
             c.program.params.push(Parameter {
@@ -2587,10 +2587,11 @@ impl<'a, 'x> Compiling<'a, 'x> {
         let mut seen = Table::new();
         let mut slots = Buffer::new();
         for name in names {
-            if let Some(&slot) = c.locals.get(work, name)? {
-                if calls.contains(work, name)? && seen.insert(work, name.clone(), ())?.is_none() {
-                    slots.push(work, slot)?;
-                }
+            if let Some(&slot) = c.locals.get(work, name)?
+                && calls.contains(work, name)?
+                && seen.insert(work, name.clone(), ())?.is_none()
+            {
+                slots.push(work, slot)?;
             }
         }
         drop(calls);
@@ -2882,30 +2883,30 @@ impl<'a, 'x> Compiling<'a, 'x> {
                 // A typed local checks each value before storing it, so it
                 // cannot take the fused add-and-store.
                 let fused = !self.c().program.file && !typed;
-                if binary.is_none() && fused {
-                    if let Node::Binary("+", left, right) = &rhs.node {
-                        let chain = self.c().chained_add_store(name, rhs, left)?;
-                        if let Some((leaf, steps)) = chain {
-                            let slots =
-                                self.begin_assignment_rhs(binding_target, &[left, right])?;
-                            self.expr(leaf).await?;
-                            for step in steps {
-                                self.expr(step.right).await?;
-                                let mut c = self.c();
-                                let instruction = c.number_store(slot, step.left, step.right)?;
-                                *c.instructions.locations.at_mut(instruction)? = step.add.offset;
-                            }
-                            if slots != 0 {
-                                self.c().emit(Op::BypassEnd(narrow(slots)?));
-                            }
-                            return Ok(());
+                if binary.is_none()
+                    && fused
+                    && let Node::Binary("+", left, right) = &rhs.node
+                {
+                    let chain = self.c().chained_add_store(name, rhs, left)?;
+                    if let Some((leaf, steps)) = chain {
+                        let slots = self.begin_assignment_rhs(binding_target, &[left, right])?;
+                        self.expr(leaf).await?;
+                        for step in steps {
+                            self.expr(step.right).await?;
+                            let mut c = self.c();
+                            let instruction = c.number_store(slot, step.left, step.right)?;
+                            *c.instructions.locations.at_mut(instruction)? = step.add.offset;
                         }
-                        self.assignment_rhs(binding_target, &[left, right]).await?;
-                        let mut c = self.c();
-                        let instruction = c.number_store(slot, left, right)?;
-                        *c.instructions.locations.at_mut(instruction)? = rhs.offset;
+                        if slots != 0 {
+                            self.c().emit(Op::BypassEnd(narrow(slots)?));
+                        }
                         return Ok(());
                     }
+                    self.assignment_rhs(binding_target, &[left, right]).await?;
+                    let mut c = self.c();
+                    let instruction = c.number_store(slot, left, right)?;
+                    *c.instructions.locations.at_mut(instruction)? = rhs.offset;
+                    return Ok(());
                 }
                 if binary.is_some() {
                     self.expr(target).await?;
@@ -3580,14 +3581,12 @@ impl<'a, 'x> Compiling<'a, 'x> {
                 self.expr(&arg.value).await?;
             }
             let mut c = self.c();
-            if !mutating {
-                if let Some((function, class)) = c.method_of(whole, name)? {
-                    c.emit(Op::MethodOf(
-                        narrow(function)?,
-                        narrow(class)?,
-                        narrow(args.len())?,
-                    ));
-                }
+            if !mutating && let Some((function, class)) = c.method_of(whole, name)? {
+                c.emit(Op::MethodOf(
+                    narrow(function)?,
+                    narrow(class)?,
+                    narrow(args.len())?,
+                ));
             }
             let ip = c.emit(if mutating {
                 Op::Mutate(site, narrow(args.len())?)

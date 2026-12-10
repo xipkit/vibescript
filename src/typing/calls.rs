@@ -246,19 +246,19 @@ impl<'a> Checker<'a> {
         }
         if let Some(rename) = builtins::rename("global", name) {
             // A removed spelling: the surface diagnostics report it.
-            if let Some((None, canonical)) = rename.canonical() {
-                if let Some(functions) = builtins::functions(canonical) {
-                    let candidates: Vec<Candidate> = functions
-                        .iter()
-                        .map(|function| {
-                            (
-                                self.converter.convert(&mut self.types, function, None),
-                                Vec::new(),
-                            )
-                        })
-                        .collect();
-                    return self.call_sigs(&call, &candidates);
-                }
+            if let Some((None, canonical)) = rename.canonical()
+                && let Some(functions) = builtins::functions(canonical)
+            {
+                let candidates: Vec<Candidate> = functions
+                    .iter()
+                    .map(|function| {
+                        (
+                            self.converter.convert(&mut self.types, function, None),
+                            Vec::new(),
+                        )
+                    })
+                    .collect();
+                return self.call_sigs(&call, &candidates);
             }
             self.loose_args(&call);
             return Ty::ERROR;
@@ -317,18 +317,18 @@ impl<'a> Checker<'a> {
             let span = self.spans.expr(&arg.value);
             let is_alias =
                 matches!(&arg.kind, ArgumentKind::Keyword(name) if name.as_str() == "as");
-            if let ArgumentKind::Keyword(name) = &arg.kind {
-                if !is_alias {
-                    self.report(Diagnostic::error(
-                        Code::UNKNOWN_KEYWORD,
-                        span,
-                        text!(
-                            self,
-                            "`require` has no keyword `{name}`; its only keyword is `as`"
-                        ),
-                    ));
-                    continue;
-                }
+            if let ArgumentKind::Keyword(name) = &arg.kind
+                && !is_alias
+            {
+                self.report(Diagnostic::error(
+                    Code::UNKNOWN_KEYWORD,
+                    span,
+                    text!(
+                        self,
+                        "`require` has no keyword `{name}`; its only keyword is `as`"
+                    ),
+                ));
+                continue;
             }
             let literal = match &arg.value.node {
                 Node::Literal(value) => value
@@ -528,51 +528,52 @@ impl<'a> Checker<'a> {
             self.facts.record_class(self.meter.tables(), expr, class);
         }
         let name_span = self.spans.member(receiver, name);
-        if let Some(span) = name_span {
-            if ty != Ty::ERROR {
-                let called = if safe { self.types.without_nil(ty) } else { ty };
-                let Some(bases) = self.types.bases(called) else {
-                    return Ty::ERROR;
-                };
-                let display = self.types.display(called);
-                if self.halted() {
-                    return Ty::ERROR;
-                }
-                let mut receiver_type = ReceiverType::new(display, bases.into_vec());
-                receiver_type.user_method = self.types.members(called).iter().all(|&ty| match self
-                    .types
-                    .kind(ty)
-                {
-                    Kind::Instance(ns) => {
-                        name != "initialize"
-                            && self
-                                .program
-                                .namespace(*ns)
-                                .is_some_and(|ns| ns.methods.contains_key(name))
-                    }
-                    Kind::Namespace(ns) => self
-                        .program
-                        .namespace(*ns)
-                        .is_some_and(|ns| ns.statics.contains_key(name)),
-                    Kind::Exports(id) => self
-                        .meter
-                        .found(self.modules.loaded.at(*id as usize))
-                        .is_some_and(|exports| exports.functions.contains_key(name)),
-                    _ => false,
-                });
-                // A check that counting it stops keeps no more receivers;
-                // one it keeps is counted, with what it owns, as it is kept,
-                // and by the measures after.
-                let bytes = super::meter::Heap::heap(&receiver_type);
-                if self
-                    .calls
-                    .push(self.meter.tables(), (span.start, receiver_type))
-                    .is_err()
-                {
-                    return Ty::ERROR;
-                }
-                self.grown += bytes;
+        if let Some(span) = name_span
+            && ty != Ty::ERROR
+        {
+            let called = if safe { self.types.without_nil(ty) } else { ty };
+            let Some(bases) = self.types.bases(called) else {
+                return Ty::ERROR;
+            };
+            let display = self.types.display(called);
+            if self.halted() {
+                return Ty::ERROR;
             }
+            let mut receiver_type = ReceiverType::new(display, bases.into_vec());
+            receiver_type.user_method =
+                self.types
+                    .members(called)
+                    .iter()
+                    .all(|&ty| match self.types.kind(ty) {
+                        Kind::Instance(ns) => {
+                            name != "initialize"
+                                && self
+                                    .program
+                                    .namespace(*ns)
+                                    .is_some_and(|ns| ns.methods.contains_key(name))
+                        }
+                        Kind::Namespace(ns) => self
+                            .program
+                            .namespace(*ns)
+                            .is_some_and(|ns| ns.statics.contains_key(name)),
+                        Kind::Exports(id) => self
+                            .meter
+                            .found(self.modules.loaded.at(*id as usize))
+                            .is_some_and(|exports| exports.functions.contains_key(name)),
+                        _ => false,
+                    });
+            // A check that counting it stops keeps no more receivers;
+            // one it keeps is counted, with what it owns, as it is kept,
+            // and by the measures after.
+            let bytes = super::meter::Heap::heap(&receiver_type);
+            if self
+                .calls
+                .push(self.meter.tables(), (span.start, receiver_type))
+                .is_err()
+            {
+                return Ty::ERROR;
+            }
+            self.grown += bytes;
         }
         let call = Call {
             name,
@@ -957,20 +958,20 @@ impl<'a> Checker<'a> {
                 call.name
             ),
         );
-        if let Node::Var(name) = &receiver.node {
-            if let Some(id) = self.local(name) {
-                let Some(local) = self.frame.local(id) else {
-                    return;
-                };
-                if let (Some(value), false) = (local.dictionary, local.annotated) {
-                    let value_text = self.types.display(value);
-                    let name_span = self.spans.token(local.offset);
-                    diagnostic = diagnostic.with_fix(Fix::insert(
-                        text!(self, "declare `{name}: hash<string, {value_text}>`"),
-                        name_span.end,
-                        text!(self, ": hash<string, {value_text}>"),
-                    ));
-                }
+        if let Node::Var(name) = &receiver.node
+            && let Some(id) = self.local(name)
+        {
+            let Some(local) = self.frame.local(id) else {
+                return;
+            };
+            if let (Some(value), false) = (local.dictionary, local.annotated) {
+                let value_text = self.types.display(value);
+                let name_span = self.spans.token(local.offset);
+                diagnostic = diagnostic.with_fix(Fix::insert(
+                    text!(self, "declare `{name}: hash<string, {value_text}>`"),
+                    name_span.end,
+                    text!(self, ": hash<string, {value_text}>"),
+                ));
             }
         }
         self.report(diagnostic);
@@ -1203,20 +1204,18 @@ impl<'a> Checker<'a> {
     fn table_member(&mut self, call: &Call<'a, '_>, ty: Ty) -> Ty {
         if call.empty() {
             for base in sigs::bases(&self.types, ty) {
-                if let Some(rename) = builtins::rename(base, call.name) {
-                    if !rename.pattern.contains('(') {
-                        if let Some((None, canonical)) = rename.canonical() {
-                            if canonical != call.name {
-                                let renamed = Call {
-                                    name: canonical,
-                                    ..*call
-                                };
-                                let result = self.table_member(&renamed, ty);
-                                self.removed_rename(call, canonical);
-                                return result;
-                            }
-                        }
-                    }
+                if let Some(rename) = builtins::rename(base, call.name)
+                    && !rename.pattern.contains('(')
+                    && let Some((None, canonical)) = rename.canonical()
+                    && canonical != call.name
+                {
+                    let renamed = Call {
+                        name: canonical,
+                        ..*call
+                    };
+                    let result = self.table_member(&renamed, ty);
+                    self.removed_rename(call, canonical);
+                    return result;
                 }
             }
         }
@@ -1243,18 +1242,18 @@ impl<'a> Checker<'a> {
         // the call as its replacement when that is a plain rename.
         for base in sigs::bases(&self.types, ty) {
             if let Some(rename) = builtins::rename(base, call.name) {
-                if let Some((None, canonical)) = rename.canonical() {
-                    if canonical != call.name {
-                        let renamed = Call {
-                            name: canonical,
-                            ..*call
-                        };
-                        self.mute += 1;
-                        let result = self.table_member(&renamed, ty);
-                        self.mute -= 1;
-                        self.removed_rename(call, canonical);
-                        return result;
-                    }
+                if let Some((None, canonical)) = rename.canonical()
+                    && canonical != call.name
+                {
+                    let renamed = Call {
+                        name: canonical,
+                        ..*call
+                    };
+                    self.mute += 1;
+                    let result = self.table_member(&renamed, ty);
+                    self.mute -= 1;
+                    self.removed_rename(call, canonical);
+                    return result;
                 }
                 if *base == "string" && call.name == "replace" {
                     self.report(Diagnostic::error(
@@ -1618,11 +1617,11 @@ impl<'a> Checker<'a> {
                 let Some(sig) = self.program.signature(id) else {
                     return Ty::ERROR;
                 };
-                if let Some(param) = sig.params.first() {
-                    if !self.types.assignable(value_ty, param.ty) {
-                        let span = self.spans.expr(value);
-                        self.mismatch(span, param.ty, value_ty, &Purpose::Operand);
-                    }
+                if let Some(param) = sig.params.first()
+                    && !self.types.assignable(value_ty, param.ty)
+                {
+                    let span = self.spans.expr(value);
+                    self.mismatch(span, param.ty, value_ty, &Purpose::Operand);
                 }
             }
             return value_ty;
@@ -2285,28 +2284,25 @@ impl<'a> Checker<'a> {
                                 ));
                             }
                         }
-                    } else if let Some(element) = self.types.hash_value(ty) {
-                        if ty != Ty::EMPTY_HASH {
-                            if let Some(rest) = sig.keyword_rest() {
-                                // A dictionary of unknown keys spreads over
-                                // every keyword parameter, a step each.
-                                if self.meter.charge(sig.params.len() as u64) {
-                                    return;
-                                }
-                                let expected = self.types.hash_value(rest.ty).unwrap_or(Ty::ANY);
-                                self.spread_argument(
-                                    &arg.value, element, expected, bindings, function,
-                                );
-                                for param in
-                                    sig.params.iter().filter(|p| p.kind == ParamKind::Keyword)
-                                {
-                                    self.spread_argument(
-                                        &arg.value, element, param.ty, bindings, function,
-                                    );
-                                }
-                            } else {
-                                self.report(Diagnostic::error(Code::UNKNOWN_KEYWORD, self.spans.expr(&arg.value), text!(self, "a dictionary splat has unknown keys; `{function}` needs a keyword rest parameter")));
+                    } else if let Some(element) = self.types.hash_value(ty)
+                        && ty != Ty::EMPTY_HASH
+                    {
+                        if let Some(rest) = sig.keyword_rest() {
+                            // A dictionary of unknown keys spreads over
+                            // every keyword parameter, a step each.
+                            if self.meter.charge(sig.params.len() as u64) {
+                                return;
                             }
+                            let expected = self.types.hash_value(rest.ty).unwrap_or(Ty::ANY);
+                            self.spread_argument(&arg.value, element, expected, bindings, function);
+                            for param in sig.params.iter().filter(|p| p.kind == ParamKind::Keyword)
+                            {
+                                self.spread_argument(
+                                    &arg.value, element, param.ty, bindings, function,
+                                );
+                            }
+                        } else {
+                            self.report(Diagnostic::error(Code::UNKNOWN_KEYWORD, self.spans.expr(&arg.value), text!(self, "a dictionary splat has unknown keys; `{function}` needs a keyword rest parameter")));
                         }
                     }
                     if self.operand(&arg.value, ty) && self.types.hash_value(ty).is_none() {
@@ -2362,12 +2358,10 @@ impl<'a> Checker<'a> {
         // `fetch` of a field a shape declares gives that field's type.
         if let (Kind::Shape(fields, _), "fetch", Some(first)) =
             (&*self.types.shared(receiver), call.name, call.args.first())
+            && let Some(key) = super::expr::string_literal(&first.value)
+            && let Some(field) = self.types.field(fields, key.as_bytes())
         {
-            if let Some(key) = super::expr::string_literal(&first.value) {
-                if let Some(field) = self.types.field(fields, key.as_bytes()) {
-                    return field.ty;
-                }
-            }
+            return field.ty;
         }
         // Renaming nested keys leaves no shape inside with its fields.
         if call.name == "deep_transform_keys" && result != Ty::ERROR {
@@ -2833,10 +2827,11 @@ impl<'a> Checker<'a> {
         let targets = &block.params;
         if block.implicit {
             let first = params.first().copied().unwrap_or(Ty::NIL);
-            if block.infer_it && !span.assigns_implicit("it") {
-                if let Some(id) = self.declare("it", first, block.offset as usize, false) {
-                    self.assign_local(id, first);
-                }
+            if block.infer_it
+                && !span.assigns_implicit("it")
+                && let Some(id) = self.declare("it", first, block.offset as usize, false)
+            {
+                self.assign_local(id, first);
             }
             for index in 0..9 {
                 let name = text!(self, "_{}", index + 1);
@@ -2893,11 +2888,11 @@ impl<'a> Checker<'a> {
         } else {
             Ty::ERROR
         };
-        if let (Want::Check(expected), true) = (want, block.body.is_empty()) {
-            if !self.types.assignable(Ty::NIL, expected) {
-                let span = self.spans.token(block.offset as usize);
-                self.mismatch(span, expected, Ty::NIL, &Purpose::BlockResult);
-            }
+        if let (Want::Check(expected), true) = (want, block.body.is_empty())
+            && !self.types.assignable(Ty::NIL, expected)
+        {
+            let span = self.spans.token(block.offset as usize);
+            self.mismatch(span, expected, Ty::NIL, &Purpose::BlockResult);
         }
         let live = self.frame.flow.live;
         let Some(mut context) = self.meter.found(
@@ -2965,14 +2960,14 @@ impl<'a> Checker<'a> {
             ));
             return Ty::ERROR;
         };
-        if let Some(given) = self.frame.block_given {
-            if !self.frame.flow.get(given).assigned {
-                self.report(Diagnostic::error(
-                    Code::UNGUARDED_YIELD,
-                    span,
-                    "the block is optional, so `yield` must be guarded by `block_given?`",
-                ));
-            }
+        if let Some(given) = self.frame.block_given
+            && !self.frame.flow.get(given).assigned
+        {
+            self.report(Diagnostic::error(
+                Code::UNGUARDED_YIELD,
+                span,
+                "the block is optional, so `yield` must be guarded by `block_given?`",
+            ));
         }
         for (index, arg) in args.iter().enumerate() {
             if self.halted() {

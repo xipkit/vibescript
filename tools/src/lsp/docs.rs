@@ -534,16 +534,16 @@ fn trim_separators(text: &str) -> String {
     loop {
         let mut trimmed = text.trim_start_matches([' ', '\t', '/', ',']);
         for word in ["and ", "or "] {
-            if let Some(rest) = trimmed.strip_prefix(word) {
-                if rest.trim_start_matches(' ').starts_with('`') {
-                    trimmed = rest;
-                }
-            }
-        }
-        if trimmed.starts_with('(') {
-            if let Some(rest) = cut_balanced_parens(trimmed) {
+            if let Some(rest) = trimmed.strip_prefix(word)
+                && rest.trim_start_matches(' ').starts_with('`')
+            {
                 trimmed = rest;
             }
+        }
+        if trimmed.starts_with('(')
+            && let Some(rest) = cut_balanced_parens(trimmed)
+        {
+            trimmed = rest;
         }
         if trimmed == text {
             return text;

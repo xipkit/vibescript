@@ -241,10 +241,10 @@ fn count(pattern: &[u8], offset: &mut usize) -> Option<usize> {
 fn star(args: &[Argument], argument: &mut usize) -> Option<i64> {
     let arg = args.get(*argument)?;
     *argument += 1;
-    if arg.text.is_none() {
-        if let Kind::Int(value @ -1_000_000..=1_000_000) = arg.value.0 {
-            return Some(value);
-        }
+    if arg.text.is_none()
+        && let Kind::Int(value @ -1_000_000..=1_000_000) = arg.value.0
+    {
+        return Some(value);
     }
     None
 }

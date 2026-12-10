@@ -947,10 +947,9 @@ impl<'a, 'r, C: super::accounting::Context> Parser<'a, 'r, C> {
                     .records
                     .as_mut()
                     .filter(|records| RECORDS && !records.ready(self.record_depth))
+                    && let Some(slot) = records.slot(&mut self.ctx, self.record_depth, bytes)?
                 {
-                    if let Some(slot) = records.slot(&mut self.ctx, self.record_depth, bytes)? {
-                        records.remember(self.record_depth, slot, hit)?;
-                    }
+                    records.remember(self.record_depth, slot, hit)?;
                 }
                 return Ok(hit.clone());
             }

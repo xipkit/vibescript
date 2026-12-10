@@ -93,10 +93,10 @@ impl<'a> Output<'a> {
                 },
             );
         }
-        if let Destination::Buffer(buffer) = &mut self.destination {
-            if end > buffer.data.capacity() {
-                buffer.ensure(ctx, end.max(buffer.data.capacity().saturating_mul(2)))?;
-            }
+        if let Destination::Buffer(buffer) = &mut self.destination
+            && end > buffer.data.capacity()
+        {
+            buffer.ensure(ctx, end.max(buffer.data.capacity().saturating_mul(2)))?;
         }
         Ok(())
     }

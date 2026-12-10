@@ -131,16 +131,14 @@ pub(crate) fn slice(
     byte_slice: bool,
     member: Option<&Selectors>,
 ) -> Result<Value> {
-    if !byte_slice {
-        if let Some(array) = value.as_array() {
-            let Some((start, end, single)) = window(args, array.len(), member)? else {
-                return Ok(Value::nil());
-            };
-            if single {
-                return Ok(array.at(start)?.clone());
-            }
-            return ctx.array(array.span(start, end)?);
+    if !byte_slice && let Some(array) = value.as_array() {
+        let Some((start, end, single)) = window(args, array.len(), member)? else {
+            return Ok(Value::nil());
+        };
+        if single {
+            return Ok(array.at(start)?.clone());
         }
+        return ctx.array(array.span(start, end)?);
     }
     let Kind::Bytes(bytes) = &value.0 else {
         return Err(Error::new(
@@ -149,16 +147,17 @@ pub(crate) fn slice(
         ));
     };
     let bytes = bytes.data();
-    if let [substring] = args {
-        if !byte_slice && matches!(substring.0, Kind::Bytes(_)) {
-            return Ok(
-                if ops::find(ctx, bytes, substring.require_bytes()?, false)?.is_some() {
-                    substring.clone()
-                } else {
-                    Value::nil()
-                },
-            );
-        }
+    if let [substring] = args
+        && !byte_slice
+        && matches!(substring.0, Kind::Bytes(_))
+    {
+        return Ok(
+            if ops::find(ctx, bytes, substring.require_bytes()?, false)?.is_some() {
+                substring.clone()
+            } else {
+                Value::nil()
+            },
+        );
     }
     let length = if byte_slice {
         bytes.len()

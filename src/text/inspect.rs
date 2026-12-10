@@ -277,13 +277,13 @@ fn leaf(ctx: &mut CallContext, value: &Value, out: &mut Output) -> Result<()> {
                 };
                 return out.add_size(ctx, bytes);
             }
-            if let Output::Bounded { length, limit, .. } = out {
-                if matches!(value.0, Kind::Big(_)) {
-                    let bits = crate::integer::bits(value)?;
-                    let minimum = (bits.saturating_sub(1) as u128 * 301029 / 1_000_000) + 1;
-                    if minimum > (*limit - *length) as u128 {
-                        return ctx.guard(ErrorKind::OutputLimit, "inspect output exceeds limit");
-                    }
+            if let Output::Bounded { length, limit, .. } = out
+                && matches!(value.0, Kind::Big(_))
+            {
+                let bits = crate::integer::bits(value)?;
+                let minimum = (bits.saturating_sub(1) as u128 * 301029 / 1_000_000) + 1;
+                if minimum > (*limit - *length) as u128 {
+                    return ctx.guard(ErrorKind::OutputLimit, "inspect output exceeds limit");
                 }
             }
             let text = ops::to_string(ctx, value)?;

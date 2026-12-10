@@ -91,10 +91,10 @@ impl Read for Chunks<'_> {
             *slot = *byte;
         }
         self.position += length;
-        if let Some((at, cancellation)) = &self.cancel_after {
-            if self.calls == *at {
-                cancellation.cancel();
-            }
+        if let Some((at, cancellation)) = &self.cancel_after
+            && self.calls == *at
+        {
+            cancellation.cancel();
         }
         Ok(length)
     }

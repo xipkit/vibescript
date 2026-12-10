@@ -72,7 +72,7 @@ pub(super) fn civil(seconds: i64, offset: i32) -> Civil {
     let ayday = crate::numeric::low_u32(product) / 2939745 / 4;
     let md = 2141 * u64::from(ayday) + 197913;
     let jan_feb = ayday >= 306;
-    let leap = cyear % 4 == 0 && (cyear != 0 || century % 4 == 0);
+    let leap = cyear % 4 == 0 && (cyear != 0 || century.is_multiple_of(4));
     Civil {
         year: wrapped((century * 100).wrapping_sub(ABSOLUTE_YEARS))
             + to_i64(cyear)

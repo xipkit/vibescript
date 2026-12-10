@@ -169,10 +169,7 @@ pub(super) fn data(
         .saturating_add(Hash::header_bytes())
         .saturating_add(7 * size_of::<(Value, Value)>());
     let mut named_count = 0usize;
-    for (index, pair) in indices.chunks_exact(2).enumerate() {
-        let &[start, end] = pair else {
-            continue;
-        };
+    for (index, &[start, end]) in indices.as_chunks::<2>().0.iter().enumerate() {
         ctx.charge(1)?;
         projected = projected.saturating_add(data_window_bytes(text, start, end));
         if index != 0 {
@@ -200,10 +197,7 @@ pub(super) fn data(
     let mut whole = Value::nil();
     let mut starts = Buffer::with_capacity(ctx, count)?;
     let mut ends = Buffer::with_capacity(ctx, count)?;
-    for (index, pair) in indices.chunks_exact(2).enumerate() {
-        let &[start, end] = pair else {
-            continue;
-        };
+    for (index, &[start, end]) in indices.as_chunks::<2>().0.iter().enumerate() {
         ctx.charge(1)?;
         let value = if start == ABSENT {
             starts.data.push(Value::nil());
@@ -311,10 +305,10 @@ pub(super) fn fetch(
         )?);
     }
     let index = crate::sequence::integer(group)?;
-    if let Some(value) = self::index(ctx, hash, group)? {
-        if !matches!(value.0, Kind::Nil) {
-            return Ok(value);
-        }
+    if let Some(value) = self::index(ctx, hash, group)?
+        && !matches!(value.0, Kind::Nil)
+    {
+        return Ok(value);
     }
     let captures = hash
         .find(ctx, b"captures")?

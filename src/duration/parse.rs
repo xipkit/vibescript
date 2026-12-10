@@ -187,7 +187,7 @@ pub(super) fn parse(ctx: &mut CallContext, input: &[u8]) -> Result<i64> {
     if !negative && nanos > i64::MAX as u64 {
         return Err(format());
     }
-    if nanos % 1_000_000_000 != 0 {
+    if !nanos.is_multiple_of(1_000_000_000) {
         return Err(failure("duration must be whole seconds"));
     }
     let seconds = i64::try_from(nanos / 1_000_000_000).map_err(|_| format())?;

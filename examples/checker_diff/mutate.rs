@@ -13,16 +13,15 @@ pub fn corpus() -> &'static [String] {
     CORPUS.get_or_init(|| {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut sources = Vec::new();
-        if let Ok(text) = std::fs::read_to_string(root.join("tests/language.json")) {
-            if let Ok(serde_json::Value::Array(cases)) =
+        if let Ok(text) = std::fs::read_to_string(root.join("tests/language.json"))
+            && let Ok(serde_json::Value::Array(cases)) =
                 serde_json::from_str::<serde_json::Value>(&text)
-            {
-                for case in cases {
-                    if let Some(source) = case.get("source").and_then(serde_json::Value::as_str) {
-                        // A case's function runs when the script calls it.
-                        if source.contains("def run(input: any)") && deterministic(source) {
-                            sources.push(format!("{source}\np(run(nil))\n"));
-                        }
+        {
+            for case in cases {
+                if let Some(source) = case.get("source").and_then(serde_json::Value::as_str) {
+                    // A case's function runs when the script calls it.
+                    if source.contains("def run(input: any)") && deterministic(source) {
+                        sources.push(format!("{source}\np(run(nil))\n"));
                     }
                 }
             }
@@ -49,10 +48,11 @@ fn collect(directory: &Path, sources: &mut Vec<String>) {
         {
             // Programs that require files are left out; their files are not
             // written with them.
-            if let Ok(source) = std::fs::read_to_string(&path) {
-                if !source.contains("require") && deterministic(&source) {
-                    sources.push(source);
-                }
+            if let Ok(source) = std::fs::read_to_string(&path)
+                && !source.contains("require")
+                && deterministic(&source)
+            {
+                sources.push(source);
             }
         }
     }

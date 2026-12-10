@@ -643,28 +643,28 @@ fn flatten<'a>(
         ctx.charge(1)?;
         let values: &'a [Value] = current.values;
         let v = values.at(i)?;
-        if current.remaining != 0 {
-            if let Some(nested) = v.as_array() {
-                // A nested level sits one below its parent; the root is `depth`.
-                if depth + parents.data.len() + 1 > MAX_VALUE_DEPTH {
-                    return ctx.guard(ErrorKind::Recursion, "flatten nesting too deep");
-                }
-                let remaining = if current.remaining < 0 {
-                    -1
-                } else {
-                    current.remaining - 1
-                };
-                let suspended = std::mem::replace(
-                    &mut current,
-                    Level {
-                        values: nested,
-                        remaining,
-                        index: 0,
-                    },
-                );
-                parents.push(ctx, suspended)?;
-                continue;
+        if current.remaining != 0
+            && let Some(nested) = v.as_array()
+        {
+            // A nested level sits one below its parent; the root is `depth`.
+            if depth + parents.data.len() + 1 > MAX_VALUE_DEPTH {
+                return ctx.guard(ErrorKind::Recursion, "flatten nesting too deep");
             }
+            let remaining = if current.remaining < 0 {
+                -1
+            } else {
+                current.remaining - 1
+            };
+            let suspended = std::mem::replace(
+                &mut current,
+                Level {
+                    values: nested,
+                    remaining,
+                    index: 0,
+                },
+            );
+            parents.push(ctx, suspended)?;
+            continue;
         }
         out.push(ctx, v.clone())?;
     }

@@ -304,10 +304,10 @@ impl Session {
         });
         let result = pass(self, &mut budget);
         self.compile_steps = self.compile_steps.saturating_add(budget.stats().steps);
-        if let Err(error) = &result {
-            if error.kind == ErrorKind::Steps {
-                self.compile_exhausted = Some(error.clone());
-            }
+        if let Err(error) = &result
+            && error.kind == ErrorKind::Steps
+        {
+            self.compile_exhausted = Some(error.clone());
         }
         result
     }

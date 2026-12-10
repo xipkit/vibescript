@@ -228,12 +228,12 @@ pub fn working_directory() -> io::Result<PathBuf> {
     #[cfg(unix)]
     if let Some(pwd) = std::env::var_os("PWD").map(PathBuf::from) {
         use std::os::unix::fs::MetadataExt;
-        if pwd.is_absolute() {
-            if let (Ok(named), Ok(actual)) = (std::fs::metadata(&pwd), std::fs::metadata(".")) {
-                if named.dev() == actual.dev() && named.ino() == actual.ino() {
-                    return Ok(pwd);
-                }
-            }
+        if pwd.is_absolute()
+            && let (Ok(named), Ok(actual)) = (std::fs::metadata(&pwd), std::fs::metadata("."))
+            && named.dev() == actual.dev()
+            && named.ino() == actual.ino()
+        {
+            return Ok(pwd);
         }
     }
     Ok(current)

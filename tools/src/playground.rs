@@ -490,28 +490,28 @@ fn execute(
                 let next = fix.apply(text)?;
                 (next != *text).then(|| (file.map(str::to_owned), text.len(), next))
             });
-            if let Some((file, previous_bytes, next)) = candidate {
-                if repair.remember(file.as_deref(), &next) {
-                    let next_bytes = project_bytes
-                        .saturating_sub(previous_bytes)
-                        .saturating_add(next.len());
-                    // Reserve the whole next inspection before changing text or copying
-                    // modules, so exhaustion returns diagnostics for the current project.
-                    match repair.reserve(next_bytes) {
-                        Ok(()) => {
-                            match file {
-                                Some(file) => {
-                                    request.files.insert(file, next);
-                                }
-                                None => request.source = next,
+            if let Some((file, previous_bytes, next)) = candidate
+                && repair.remember(file.as_deref(), &next)
+            {
+                let next_bytes = project_bytes
+                    .saturating_sub(previous_bytes)
+                    .saturating_add(next.len());
+                // Reserve the whole next inspection before changing text or copying
+                // modules, so exhaustion returns diagnostics for the current project.
+                match repair.reserve(next_bytes) {
+                    Ok(()) => {
+                        match file {
+                            Some(file) => {
+                                request.files.insert(file, next);
                             }
-                            project_bytes = next_bytes;
-                            applied += 1;
-                            engine.set_module_sources(request.files.clone())?;
-                            continue;
+                            None => request.source = next,
                         }
-                        Err(limit) => script = Err(limit),
+                        project_bytes = next_bytes;
+                        applied += 1;
+                        engine.set_module_sources(request.files.clone())?;
+                        continue;
                     }
+                    Err(limit) => script = Err(limit),
                 }
             }
         }

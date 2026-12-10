@@ -181,10 +181,11 @@ fn dispatch_keywords(
         return call(ctx, site, name, receiver, &args.positional.data);
     }
     // A protected record refuses its mutators before the call's shape.
-    if let Kind::Hash(hash) = &receiver.0 {
-        if hash.tag.protected() && matches!(site.method, Some(Method::Replace | Method::Clear)) {
-            return Err(hash.tag.mutation_error(name));
-        }
+    if let Kind::Hash(hash) = &receiver.0
+        && hash.tag.protected()
+        && matches!(site.method, Some(Method::Replace | Method::Clear))
+    {
+        return Err(hash.tag.mutation_error(name));
     }
     if keywords {
         let refusal = names::Receiver::of(&receiver).keyword_refusal(site.method, name, count);
@@ -224,11 +225,13 @@ fn dispatch(
 ) -> Result<(Value, Value)> {
     // No probe below serves a string's or array's length, and each declines
     // it without charging, so it goes straight to the builtin.
-    if let Some(method @ Method::Length) = site.method {
-        if !site.scope && args.is_empty() && matches!(receiver.0, Kind::Bytes(_) | Kind::Array(_)) {
-            let result = ops::method(ctx, method, name, receiver.clone(), args)?;
-            return Ok((receiver, result));
-        }
+    if let Some(method @ Method::Length) = site.method
+        && !site.scope
+        && args.is_empty()
+        && matches!(receiver.0, Kind::Bytes(_) | Kind::Array(_))
+    {
+        let result = ops::method(ctx, method, name, receiver.clone(), args)?;
+        return Ok((receiver, result));
     }
     if let Some(value) = conversion::call(ctx, site, name, &receiver, args, (false, false))? {
         return Ok((receiver, value));
@@ -291,20 +294,20 @@ fn dispatch(
     if let Some(value) = crate::iteration::without_block(ctx, name, &receiver, args)? {
         return Ok((receiver, value));
     }
-    if let Kind::Hash(hash) = &receiver.0 {
-        if !hash_builtin(name) {
-            if let Some(index) = hash.find(ctx, name.as_bytes())? {
-                if !site.auto {
-                    return Err(Error::new(
-                        ErrorKind::Type,
-                        "attempted to call non-callable value",
-                    ));
-                }
-                let result = hash.buffer.at(index)?.1.clone();
-                return Ok((receiver, result));
+    if let Kind::Hash(hash) = &receiver.0
+        && !hash_builtin(name)
+    {
+        if let Some(index) = hash.find(ctx, name.as_bytes())? {
+            if !site.auto {
+                return Err(Error::new(
+                    ErrorKind::Type,
+                    "attempted to call non-callable value",
+                ));
             }
-            return Err(unknown_hash_member(ctx, hash, name));
+            let result = hash.buffer.at(index)?.1.clone();
+            return Ok((receiver, result));
         }
+        return Err(unknown_hash_member(ctx, hash, name));
     }
     let method = site
         .method
@@ -457,10 +460,10 @@ pub(crate) fn exported(
     if site.scope {
         return Ok(true);
     }
-    if let Kind::Hash(hash) = &receiver.0 {
-        if hash.object {
-            return Ok(hash.find(ctx, name.as_bytes())?.is_some());
-        }
+    if let Kind::Hash(hash) = &receiver.0
+        && hash.object
+    {
+        return Ok(hash.find(ctx, name.as_bytes())?.is_some());
     }
     Ok(false)
 }
@@ -510,29 +513,29 @@ pub(crate) fn field(
             ),
         ));
     }
-    if let Kind::Hash(hash) = &receiver.0 {
-        if hash.object || !hash_builtin(name) {
-            if let Some(index) = hash.find(ctx, name.as_bytes())? {
-                if !site.scope && names::universal(name) && !callable(&hash.buffer.at(index)?.1) {
-                    return Ok(None);
-                }
-                return Ok(Some(hash.buffer.at(index)?.1.clone()));
+    if let Kind::Hash(hash) = &receiver.0
+        && (hash.object || !hash_builtin(name))
+    {
+        if let Some(index) = hash.find(ctx, name.as_bytes())? {
+            if !site.scope && names::universal(name) && !callable(&hash.buffer.at(index)?.1) {
+                return Ok(None);
             }
-            if site.scope {
-                let keys = hash
-                    .buffer
-                    .data
-                    .iter()
-                    .filter_map(|(key, _)| key.as_bytes());
-                let suggestion = suggest::did_you_mean(ctx, name, keys)?;
-                return Err(Error::new(
-                    ErrorKind::Name,
-                    format!("unknown member {name}{suggestion}"),
-                ));
-            }
-            if !hash_builtin(name) {
-                return Err(unknown_hash_member(ctx, hash, name));
-            }
+            return Ok(Some(hash.buffer.at(index)?.1.clone()));
+        }
+        if site.scope {
+            let keys = hash
+                .buffer
+                .data
+                .iter()
+                .filter_map(|(key, _)| key.as_bytes());
+            let suggestion = suggest::did_you_mean(ctx, name, keys)?;
+            return Err(Error::new(
+                ErrorKind::Name,
+                format!("unknown member {name}{suggestion}"),
+            ));
+        }
+        if !hash_builtin(name) {
+            return Err(unknown_hash_member(ctx, hash, name));
         }
     }
     Ok(None)
@@ -550,18 +553,18 @@ pub(crate) fn field_call(
         return Err(method.value_error());
     }
     if site.auto {
-        if let Kind::Offset(offset) = &value.0 {
-            if !site.scope {
-                return Err(offset.value_error());
-            }
+        if let Kind::Offset(offset) = &value.0
+            && !site.scope
+        {
+            return Err(offset.value_error());
         }
-        if let Kind::Builtin(builtin) = value.0 {
-            if !site.scope {
-                if builtin.auto() {
-                    return builtin.call(ctx, args, keywords, block);
-                }
-                return Err(builtin.value_error());
+        if let Kind::Builtin(builtin) = value.0
+            && !site.scope
+        {
+            if builtin.auto() {
+                return builtin.call(ctx, args, keywords, block);
             }
+            return Err(builtin.value_error());
         }
         return Ok(value);
     }
