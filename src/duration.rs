@@ -316,16 +316,16 @@ pub(crate) fn member(
     if site.scope {
         return Ok(None);
     }
-    if matches!(receiver.0, Kind::Int(_) | Kind::Big(_)) {
-        if let Some(factor) = unit(name) {
-            property(site, keywords, block)?;
-            if matches!(receiver.0, Kind::Big(_)) {
-                return Err(range_error(&format!("int.{name}")));
-            }
-            return Ok(Some(Value::duration(
-                numeric(receiver)?.wrapping_mul(factor),
-            )));
+    if matches!(receiver.0, Kind::Int(_) | Kind::Big(_))
+        && let Some(factor) = unit(name)
+    {
+        property(site, keywords, block)?;
+        if matches!(receiver.0, Kind::Big(_)) {
+            return Err(range_error(&format!("int.{name}")));
         }
+        return Ok(Some(Value::duration(
+            numeric(receiver)?.wrapping_mul(factor),
+        )));
     }
     let Kind::Duration(seconds) = receiver.0 else {
         return Ok(None);

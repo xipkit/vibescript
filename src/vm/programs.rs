@@ -217,26 +217,26 @@ pub(super) fn pin(
     index: usize,
 ) -> Result<Arc<Program>> {
     let entry = storage.programs.at_mut(index)?;
-    if let Some(environment) = &entry.program.environment {
-        if !environment.rooted() {
-            let environment = crate::objects::import(ctx, environment)?;
-            if let Some(program) = Arc::get_mut(&mut entry.program) {
-                program.environment = Some(environment);
-            } else {
-                let charge = ctx.reserve(size_of::<Program>() + 2 * size_of::<usize>())?;
-                let previous = &entry.program;
-                entry.program = Arc::new(Program {
-                    code: previous.code.clone(),
-                    environment: Some(environment),
-                    index,
-                    global_base: previous.global_base,
-                    global_len: previous.global_len,
-                    _charge: charge,
-                });
-            }
-            entry.release = true;
-            storage.releasing = true;
+    if let Some(environment) = &entry.program.environment
+        && !environment.rooted()
+    {
+        let environment = crate::objects::import(ctx, environment)?;
+        if let Some(program) = Arc::get_mut(&mut entry.program) {
+            program.environment = Some(environment);
+        } else {
+            let charge = ctx.reserve(size_of::<Program>() + 2 * size_of::<usize>())?;
+            let previous = &entry.program;
+            entry.program = Arc::new(Program {
+                code: previous.code.clone(),
+                environment: Some(environment),
+                index,
+                global_base: previous.global_base,
+                global_len: previous.global_len,
+                _charge: charge,
+            });
         }
+        entry.release = true;
+        storage.releasing = true;
     }
     Ok(entry.program.clone())
 }
@@ -306,10 +306,10 @@ fn registered(
     environment: Option<&Arc<crate::objects::Instance>>,
 ) -> Result<Option<usize>> {
     // The entry program has a fixed lookup covered by the executing operation.
-    if let Some(entry) = storage.programs.data.first() {
-        if entry.program.matches(code, environment) {
-            return Ok(Some(0));
-        }
+    if let Some(entry) = storage.programs.data.first()
+        && entry.program.matches(code, environment)
+    {
+        return Ok(Some(0));
     }
     for entry in storage.programs.data.iter().skip(1) {
         ctx.charge(1)?;

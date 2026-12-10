@@ -303,10 +303,10 @@ fn emit_group(
     loc: &[usize],
     group: usize,
 ) -> Result<()> {
-    if let Some(&[start, end]) = loc.get(2 * group..2 * group + 2) {
-        if start != ABSENT {
-            emit(ctx, text.span(start, end)?)?;
-        }
+    if let Some(&[start, end]) = loc.get(2 * group..2 * group + 2)
+        && start != ABSENT
+    {
+        emit(ctx, text.span(start, end)?)?;
     }
     Ok(())
 }

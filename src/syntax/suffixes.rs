@@ -1038,10 +1038,10 @@ fn extended(
         if sites.get(work, &at)?.is_some() {
             continue;
         }
-        if let Some(&id) = read.get(work, &at)? {
-            if *fixed.at(id as usize)? || *unsafe_ids.at(id as usize)? {
-                diagnostic.fixes.clear();
-            }
+        if let Some(&id) = read.get(work, &at)?
+            && (*fixed.at(id as usize)? || *unsafe_ids.at(id as usize)?)
+        {
+            diagnostic.fixes.clear();
         }
     }
     Ok(charge)

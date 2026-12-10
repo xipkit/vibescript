@@ -177,11 +177,11 @@ pub(crate) fn binary(ctx: &mut CallContext, op: &str, a: Value, b: Value) -> Res
     if op == "//" {
         return floor_division(ctx, a, b);
     }
-    if op == "%" {
-        if let Kind::Bytes(pattern) = &a.0 {
-            let values = b.as_array().unwrap_or_else(|| std::slice::from_ref(&b));
-            return crate::format::format(ctx, pattern.data(), values);
-        }
+    if op == "%"
+        && let Kind::Bytes(pattern) = &a.0
+    {
+        let values = b.as_array().unwrap_or_else(|| std::slice::from_ref(&b));
+        return crate::format::format(ctx, pattern.data(), values);
     }
     if matches!(op, "=~" | "!~") {
         return crate::regex::value::binary(ctx, op, &a, &b);
@@ -224,10 +224,11 @@ pub(crate) fn binary(ctx: &mut CallContext, op: &str, a: Value, b: Value) -> Res
         }
         return crate::sets::binary(ctx, op, &a, &b);
     }
-    if op == "+" && matches!(a.0, Kind::Array(_)) {
-        if let Some(values) = b.as_array() {
-            return a.push(ctx, values);
-        }
+    if op == "+"
+        && matches!(a.0, Kind::Array(_))
+        && let Some(values) = b.as_array()
+    {
+        return a.push(ctx, values);
     }
     if op == "+" && (matches!(a.0, Kind::Bytes(_)) || matches!(b.0, Kind::Bytes(_))) {
         let scalar = |v: &Value| {

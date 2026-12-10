@@ -69,7 +69,7 @@ impl Starts {
     /// compilation has stopped.
     pub fn extend(&mut self, tokens: &[Token], from: usize, stop: Stop<'_>) -> Option<()> {
         for (index, token) in tokens.iter().enumerate().skip(from) {
-            if (index - from) % POLL as usize == 0 && stop() {
+            if (index - from).is_multiple_of(POLL as usize) && stop() {
                 return None;
             }
             if token.kind != TokenKind::Eof {

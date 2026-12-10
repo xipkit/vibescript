@@ -129,12 +129,13 @@ impl Merge {
                 continue;
             };
             self.position += 1;
-            if self.source != 0 && self.block {
-                if let Some(index) = self.output.find(ctx, key.require_bytes()?)? {
-                    self.pending = Some(key.clone());
-                    let old = self.output.buffer.at(index)?.1.clone();
-                    return Ok(Progress::Yield([key.clone(), old, value.clone()], 3));
-                }
+            if self.source != 0
+                && self.block
+                && let Some(index) = self.output.find(ctx, key.require_bytes()?)?
+            {
+                self.pending = Some(key.clone());
+                let old = self.output.buffer.at(index)?.1.clone();
+                return Ok(Progress::Yield([key.clone(), old, value.clone()], 3));
             }
             self.output.insert(ctx, key.clone(), value.clone())?;
         }

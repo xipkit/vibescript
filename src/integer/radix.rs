@@ -31,7 +31,7 @@ fn digit(byte: u8, radix: u32) -> Access<u32> {
 
 /// Charges `length` bytes of digit work in chunks as `index` reaches each one.
 fn digit_work(ctx: &mut CallContext, index: usize, length: usize) -> Result<()> {
-    if index % CHUNK == 0 {
+    if index.is_multiple_of(CHUNK) {
         ctx.work_bytes((length - index).min(CHUNK))?;
     }
     Ok(())

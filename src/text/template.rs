@@ -234,7 +234,7 @@ pub(crate) fn next(
 }
 
 fn scan_step(ctx: &mut CallContext, visited: &mut u8) -> Result<()> {
-    if *visited % 64 == 0 {
+    if (*visited).is_multiple_of(64) {
         ctx.charge(1)?;
     }
     *visited = visited.wrapping_add(1);

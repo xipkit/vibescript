@@ -130,10 +130,10 @@ impl Keys {
                     (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
                 }),
         ) % Self::SLOTS;
-        if let Some(Some(imported)) = self.slots.data.get(slot) {
-            if imported.as_bytes() == Some(bytes.data()) {
-                return Ok(imported.clone());
-            }
+        if let Some(Some(imported)) = self.slots.data.get(slot)
+            && imported.as_bytes() == Some(bytes.data())
+        {
+            return Ok(imported.clone());
         }
         let imported = ctx.import_scalar(key)?;
         if self.slots.data.is_empty() {

@@ -995,23 +995,24 @@ impl<'a> Checker<'a> {
             return;
         }
         if self.frame.flow.live {
-            if let (Some(result), false) = (sig.result, main) {
-                if body.is_empty() && !self.types.assignable(Ty::NIL, result) {
-                    let span = self.spans.token(def.offset as usize);
-                    let expected = self.types.display(result);
-                    self.report(
-                        Diagnostic::error(
-                            Code::TYPE_MISMATCH,
-                            span,
-                            text!(
-                                self,
-                                "`{}` returns {expected}, but its body is empty and returns nil",
-                                def.name
-                            ),
-                        )
-                        .with_types(expected, "nil"),
-                    );
-                }
+            if let (Some(result), false) = (sig.result, main)
+                && body.is_empty()
+                && !self.types.assignable(Ty::NIL, result)
+            {
+                let span = self.spans.token(def.offset as usize);
+                let expected = self.types.display(result);
+                self.report(
+                    Diagnostic::error(
+                        Code::TYPE_MISMATCH,
+                        span,
+                        text!(
+                            self,
+                            "`{}` returns {expected}, but its body is empty and returns nil",
+                            def.name
+                        ),
+                    )
+                    .with_types(expected, "nil"),
+                );
             }
             self.finish_initialize(Span::at(def.offset as usize));
         }
@@ -1268,37 +1269,36 @@ impl<'a> Checker<'a> {
     /// when it is one of the file's top-level locals.
     pub(super) fn shared_read(&mut self, id: LocalId, name: &str) {
         // The file's locals are listed in the order of their ids.
-        if self.frame.shared.binary_search(&id).is_ok() {
-            if let Some(function) = self.frame.function {
-                // The function's entry, and the name with its room in the
-                // set, are counted before they are kept, and kept with the
-                // checker's growth; a check that stops records no more
-                // reads.
-                let tables = self.meter.tables();
-                let Ok((reads, _)) =
-                    self.program
-                        .file_uses
-                        .get_or_insert_with(tables, function, Default::default)
-                else {
-                    return;
-                };
-                if reads.contains(name) {
-                    return;
-                }
-                let before = super::meter::btree_storage::<String>(reads.len());
-                let Ok(mut kept) = tables.keep(name.len()) else {
-                    return;
-                };
-                if reads
-                    .insert_kept(tables, &mut kept, name.to_owned())
-                    .is_err()
-                {
-                    return;
-                }
-                let grown =
-                    super::meter::btree_storage::<String>(reads.len()) - before + name.len();
-                self.grown += grown;
+        if self.frame.shared.binary_search(&id).is_ok()
+            && let Some(function) = self.frame.function
+        {
+            // The function's entry, and the name with its room in the
+            // set, are counted before they are kept, and kept with the
+            // checker's growth; a check that stops records no more
+            // reads.
+            let tables = self.meter.tables();
+            let Ok((reads, _)) =
+                self.program
+                    .file_uses
+                    .get_or_insert_with(tables, function, Default::default)
+            else {
+                return;
+            };
+            if reads.contains(name) {
+                return;
             }
+            let before = super::meter::btree_storage::<String>(reads.len());
+            let Ok(mut kept) = tables.keep(name.len()) else {
+                return;
+            };
+            if reads
+                .insert_kept(tables, &mut kept, name.to_owned())
+                .is_err()
+            {
+                return;
+            }
+            let grown = super::meter::btree_storage::<String>(reads.len()) - before + name.len();
+            self.grown += grown;
         }
     }
 
@@ -1868,14 +1868,15 @@ impl<'a> Checker<'a> {
 
     /// Checks a statement's value against what is wanted of it.
     fn statement_value(&mut self, stmt: &Stmt, ty: Ty, want: Want) -> Ty {
-        if let Want::Check(expected) = want {
-            if self.frame.flow.live && !self.types.assignable(ty, expected) {
-                let span = self.spans.stmt(stmt);
-                let Some(purpose) = self.current_purpose() else {
-                    return Ty::ERROR;
-                };
-                self.mismatch(span, expected, ty, &purpose);
-            }
+        if let Want::Check(expected) = want
+            && self.frame.flow.live
+            && !self.types.assignable(ty, expected)
+        {
+            let span = self.spans.stmt(stmt);
+            let Some(purpose) = self.current_purpose() else {
+                return Ty::ERROR;
+            };
+            self.mismatch(span, expected, ty, &purpose);
         }
         ty
     }
@@ -1910,15 +1911,16 @@ impl<'a> Checker<'a> {
             self.apply(&narrow.otherwise);
         }
         let ty = if alternate.is_empty() {
-            if let (Want::Check(expected), true) = (want, self.frame.flow.live) {
-                if !self.types.assignable(Ty::NIL, expected) {
-                    let span = self.spans.token(if_offset);
-                    let expected_text = self.types.display(expected);
-                    let Some(purpose) = self.current_purpose() else {
-                        return Ty::ERROR;
-                    };
-                    let what = self.purpose_text(&purpose, &expected_text);
-                    self.report(
+            if let (Want::Check(expected), true) = (want, self.frame.flow.live)
+                && !self.types.assignable(Ty::NIL, expected)
+            {
+                let span = self.spans.token(if_offset);
+                let expected_text = self.types.display(expected);
+                let Some(purpose) = self.current_purpose() else {
+                    return Ty::ERROR;
+                };
+                let what = self.purpose_text(&purpose, &expected_text);
+                self.report(
                         Diagnostic::error(
                             Code::TYPE_MISMATCH,
                             span,
@@ -1926,7 +1928,6 @@ impl<'a> Checker<'a> {
                         )
                         .with_types(expected_text, "nil"),
                     );
-                }
             }
             Ty::NIL
         } else {
@@ -2151,21 +2152,19 @@ impl<'a> Checker<'a> {
     fn declare_for_target(&mut self, target: &'a Target, element: Ty, nonempty: bool) {
         match target {
             Target::Value(expr) => {
-                if let Node::Var(name) = &expr.node {
-                    if self.local(name).is_none()
-                        && !name.starts_with('@')
-                        && self.host_global(name).is_none()
-                    {
-                        self.check_binding_target(target);
-                        let declared = if nonempty {
-                            element
-                        } else {
-                            self.types.optional(element)
-                        };
-                        if let Some(id) = self.declare(name, declared, expr.offset as usize, false)
-                        {
-                            self.assign_local(id, if nonempty { element } else { Ty::NIL });
-                        }
+                if let Node::Var(name) = &expr.node
+                    && self.local(name).is_none()
+                    && !name.starts_with('@')
+                    && self.host_global(name).is_none()
+                {
+                    self.check_binding_target(target);
+                    let declared = if nonempty {
+                        element
+                    } else {
+                        self.types.optional(element)
+                    };
+                    if let Some(id) = self.declare(name, declared, expr.offset as usize, false) {
+                        self.assign_local(id, if nonempty { element } else { Ty::NIL });
                     }
                 }
             }
@@ -2262,17 +2261,17 @@ impl<'a> Checker<'a> {
         };
         if let Some(message) = message {
             self.expr_against(message, Ty::STRING, &Purpose::Operand);
-            if let Some(value) = value {
-                if !class(self, value) {
-                    let ty = self.expr(value, None);
-                    if ty != Ty::ERROR {
-                        let span = self.spans.expr(value);
-                        self.report(Diagnostic::error(
+            if let Some(value) = value
+                && !class(self, value)
+            {
+                let ty = self.expr(value, None);
+                if ty != Ty::ERROR {
+                    let span = self.spans.expr(value);
+                    self.report(Diagnostic::error(
                             Code::TYPE_MISMATCH,
                             span,
                             "`raise` with a message takes an error class first, such as `raise ArgumentError, \"...\"`",
                         ));
-                    }
                 }
             }
             return;
@@ -2360,24 +2359,25 @@ impl<'a> Checker<'a> {
             Context::Loop { .. } => None,
         };
         let value = self.frame.result.unwrap_or(Ty::ANY);
-        if let Some(to) = to {
-            if !self.types.assignable(value, to.ty) {
-                let found = self.types.display(value);
-                let expected = self.types.display(to.ty);
-                let what = if to.inside {
-                    text!(
-                        self,
-                        "ends a loop or block inside `{}`, which takes {expected}",
-                        to.function
-                    )
-                } else {
-                    text!(
-                        self,
-                        "returns from `{}`, which returns {expected}",
-                        to.function
-                    )
-                };
-                self.report(
+        if let Some(to) = to
+            && !self.types.assignable(value, to.ty)
+        {
+            let found = self.types.display(value);
+            let expected = self.types.display(to.ty);
+            let what = if to.inside {
+                text!(
+                    self,
+                    "ends a loop or block inside `{}`, which takes {expected}",
+                    to.function
+                )
+            } else {
+                text!(
+                    self,
+                    "returns from `{}`, which returns {expected}",
+                    to.function
+                )
+            };
+            self.report(
                     Diagnostic::error(
                         Code::TYPE_MISMATCH,
                         span,
@@ -2387,7 +2387,6 @@ impl<'a> Checker<'a> {
                     )
                     .with_types(expected, found),
                 );
-            }
         }
         let branch = self.frame.flow.peek(mark);
         let tables = self.meter.tables();
@@ -2635,10 +2634,9 @@ impl<'a> Checker<'a> {
         if stored.is_some_and(|stored| stored == present)
             && self.stable(receiver)
             && self.stable(selector)
+            && let Some(fix) = self.fetch_assignment(expr, receiver, selector, op, value)
         {
-            if let Some(fix) = self.fetch_assignment(expr, receiver, selector, op, value) {
-                diagnostic = diagnostic.with_fix(fix);
-            }
+            diagnostic = diagnostic.with_fix(fix);
         }
         self.report(diagnostic);
         Some(present)
@@ -3142,15 +3140,15 @@ impl<'a> Checker<'a> {
                 }
                 Node::Var(name) => {
                     let span = self.spans.expr(expr);
-                    if let Some(expected) = self.ivar_type(self.meter.text(name, 1..), span) {
-                        if !self.types.assignable(ty, expected) {
-                            self.mismatch(
-                                span,
-                                expected,
-                                ty,
-                                &Purpose::Ivar(self.copy(self.meter.text(name, 1..))),
-                            );
-                        }
+                    if let Some(expected) = self.ivar_type(self.meter.text(name, 1..), span)
+                        && !self.types.assignable(ty, expected)
+                    {
+                        self.mismatch(
+                            span,
+                            expected,
+                            ty,
+                            &Purpose::Ivar(self.copy(self.meter.text(name, 1..))),
+                        );
                     }
                     self.mark_ivar_assigned(self.meter.text(name, 1..));
                 }
@@ -3527,22 +3525,21 @@ impl<'a> Checker<'a> {
 
     /// Assigns a parameter to an instance variable, as `def initialize(@name)` does.
     fn assign_ivar(&mut self, name: &str, ty: Ty, span: Span, accessor: bool) {
-        if !accessor {
-            if let Some(expected) = self.ivar_type(name, span) {
-                if !self.types.assignable(ty, expected) {
-                    self.mismatch(span, expected, ty, &Purpose::Ivar(self.copy(name)));
-                }
-            }
+        if !accessor
+            && let Some(expected) = self.ivar_type(name, span)
+            && !self.types.assignable(ty, expected)
+        {
+            self.mismatch(span, expected, ty, &Purpose::Ivar(self.copy(name)));
         }
         self.mark_ivar_assigned(name);
     }
 
     fn write_ivar(&mut self, name: &str, ty: Ty, span: Span, value: &Expr) {
-        if let Some(expected) = self.ivar_type(name, span) {
-            if !self.types.assignable(ty, expected) {
-                let span = self.spans.expr(value);
-                self.mismatch(span, expected, ty, &Purpose::Ivar(self.copy(name)));
-            }
+        if let Some(expected) = self.ivar_type(name, span)
+            && !self.types.assignable(ty, expected)
+        {
+            let span = self.spans.expr(value);
+            self.mismatch(span, expected, ty, &Purpose::Ivar(self.copy(name)));
         }
         self.mark_ivar_assigned(name);
     }

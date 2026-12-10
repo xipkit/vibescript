@@ -57,12 +57,11 @@ pub(crate) fn applicable(
 /// Whether an object has a callable field named `name`, which a call of
 /// that name reaches instead of a builtin member.
 pub(crate) fn field_named(ctx: &mut CallContext, name: &str, receiver: &Value) -> Result<bool> {
-    if let Kind::Hash(hash) = &receiver.0 {
-        if hash.object {
-            if let Some(index) = hash.find(ctx, name.as_bytes())? {
-                return Ok(super::callable(&hash.buffer.at(index)?.1));
-            }
-        }
+    if let Kind::Hash(hash) = &receiver.0
+        && hash.object
+        && let Some(index) = hash.find(ctx, name.as_bytes())?
+    {
+        return Ok(super::callable(&hash.buffer.at(index)?.1));
     }
     Ok(false)
 }

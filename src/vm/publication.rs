@@ -94,16 +94,16 @@ fn reject_method_field(ctx: &mut CallContext, node: &Value, key: &[u8]) -> Resul
     let Kind::Hash(hash) = &node.0 else {
         return Ok(());
     };
-    if let Some(index) = hash.find(ctx, key)? {
-        if matches!(hash.buffer.at(index)?.1.0, Kind::Host(_)) {
-            return Err(Error::new(
-                ErrorKind::Type,
-                format!(
-                    "cannot replace capability method {}",
-                    String::from_utf8_lossy(key)
-                ),
-            ));
-        }
+    if let Some(index) = hash.find(ctx, key)?
+        && matches!(hash.buffer.at(index)?.1.0, Kind::Host(_))
+    {
+        return Err(Error::new(
+            ErrorKind::Type,
+            format!(
+                "cannot replace capability method {}",
+                String::from_utf8_lossy(key)
+            ),
+        ));
     }
     Ok(())
 }

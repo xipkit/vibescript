@@ -234,7 +234,7 @@ impl<'w> Pace<'w> {
     /// Counts a token read, charging the step it completes.
     fn read(&mut self) -> Result<()> {
         self.work.checkpoint()?;
-        if self.read % PACED == 0 {
+        if self.read.is_multiple_of(PACED) {
             self.work.charge(1)?;
         }
         self.read += 1;

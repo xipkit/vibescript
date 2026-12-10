@@ -1160,11 +1160,11 @@ impl<'a> Checker<'a> {
                         if !self.room.charge(1) {
                             return None;
                         }
-                        if let ArgKind::Keyword(key) = &arg.kind {
-                            if self.room.same_text(key, name)? {
-                                found = Some((index, arg));
-                                break;
-                            }
+                        if let ArgKind::Keyword(key) = &arg.kind
+                            && self.room.same_text(key, name)?
+                        {
+                            found = Some((index, arg));
+                            break;
                         }
                     }
                     let (index, arg) = found?;

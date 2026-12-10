@@ -376,7 +376,7 @@ impl Meter {
             self.stop();
             return true;
         }
-        if self.polls.fetch_add(1, Relaxed) % 64 == 0 {
+        if self.polls.fetch_add(1, Relaxed).is_multiple_of(64) {
             self.asked.store(steps, Relaxed);
             let held = measure();
             if self.budget.interrupted() || self.budget.memory.is_some_and(|left| held > left) {

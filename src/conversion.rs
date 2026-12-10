@@ -190,7 +190,7 @@ fn digits(
     let mut count = 0;
     let mut previous = prefix;
     while let Some(&byte) = input.get(*at) {
-        if *at % 1024 == 0 {
+        if (*at).is_multiple_of(1024) {
             ctx.work_bytes((input.len() - *at).min(1024))?;
         }
         if byte == b'_' {

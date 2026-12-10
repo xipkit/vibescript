@@ -245,11 +245,11 @@ fn name(input: &mut &[u8], part: Part, full: bool) -> Result<i64> {
     };
     for (i, name) in names.iter().enumerate() {
         let name = if full { name } else { name.span(0, 3)? };
-        if let Some((prefix, rest)) = input.split_at_checked(name.len()) {
-            if prefix.eq_ignore_ascii_case(name) {
-                *input = rest;
-                return Ok(crate::numeric::to_i64(i) + 1);
-            }
+        if let Some((prefix, rest)) = input.split_at_checked(name.len())
+            && prefix.eq_ignore_ascii_case(name)
+        {
+            *input = rest;
+            return Ok(crate::numeric::to_i64(i) + 1);
         }
     }
     Err(invalid())

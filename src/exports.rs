@@ -92,12 +92,12 @@ pub(crate) fn member(
     name: &str,
     receiver: &Value,
 ) -> Result<Option<Arc<Function>>> {
-    if ctx.has_exports && matches!(receiver.0, Kind::Hash(_)) {
-        if let Some(Value(Kind::Function(function))) =
+    if ctx.has_exports
+        && matches!(receiver.0, Kind::Hash(_))
+        && let Some(Value(Kind::Function(function))) =
             crate::members::prepare(ctx, site, name, receiver)?
-        {
-            return Ok(Some(function));
-        }
+    {
+        return Ok(Some(function));
     }
     Ok(None)
 }

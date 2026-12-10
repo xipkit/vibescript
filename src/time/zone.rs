@@ -133,11 +133,8 @@ impl Tzif {
         let counts = |start: usize| -> Result<[usize; 6]> {
             let raw = bytes.get(start..start + 24).ok_or_else(invalid)?;
             let mut counts = [0; 6];
-            for (count, bytes) in counts.iter_mut().zip(raw.chunks_exact(4)) {
-                let &[a, b, c, d] = bytes else {
-                    return Err(invalid());
-                };
-                *count = u32::from_be_bytes([a, b, c, d]) as usize;
+            for (count, &chunk) in counts.iter_mut().zip(raw.as_chunks::<4>().0) {
+                *count = u32::from_be_bytes(chunk) as usize;
             }
             Ok(counts)
         };
@@ -451,10 +448,10 @@ impl Zone {
         if custom {
             let env = ZONEINFO.get_or_init(|| std::env::var_os("ZONEINFO"));
             let _config = ctx.reserve(env.as_ref().map_or(0, |v| v.len()))?;
-            if let Some(root) = env.as_deref().filter(|s| !s.is_empty()) {
-                if let Some(zone) = Self::dir_or_zip(ctx, Path::new(root), name, unreadable)? {
-                    return Ok(Some(zone));
-                }
+            if let Some(root) = env.as_deref().filter(|s| !s.is_empty())
+                && let Some(zone) = Self::dir_or_zip(ctx, Path::new(root), name, unreadable)?
+            {
+                return Ok(Some(zone));
             }
         }
         for root in SOURCES {
@@ -694,10 +691,10 @@ impl Zone {
         } else {
             info.when(bytes, lo)?
         };
-        if info.count == 0 || lo == info.count - 1 {
-            if let Some(rules) = &self.rules {
-                return Ok(rules.lookup(bytes, start, seconds)?);
-            }
+        if (info.count == 0 || lo == info.count - 1)
+            && let Some(rules) = &self.rules
+        {
+            return Ok(rules.lookup(bytes, start, seconds)?);
         }
         let index = if info.count == 0 {
             0

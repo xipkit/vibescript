@@ -2085,10 +2085,10 @@ fn required_files_keep_host_block_control_and_error_source_locations() {
     let seen = captured.clone();
     let method = vibescript::HostMethod::new_with_block("visit", move |call, args, _| {
         let result = call.call_block(args);
-        if let Err(error) = &result {
-            if error.kind != ErrorKind::ControlFlow {
-                *seen.lock().unwrap() = error.diagnostic.clone();
-            }
+        if let Err(error) = &result
+            && error.kind != ErrorKind::ControlFlow
+        {
+            *seen.lock().unwrap() = error.diagnostic.clone();
         }
         result
     });

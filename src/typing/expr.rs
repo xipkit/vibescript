@@ -83,20 +83,20 @@ impl<'a> Checker<'a> {
     ) {
         let before = self.diagnostics.len();
         self.mismatch(span, expected, found, purpose);
-        if self.diagnostics.len() > before {
-            if let Some(fix) = self.fetch_fix(expr, found, expected) {
-                // The fix, with one more place in its diagnostic's list,
-                // is counted with the checker's growth before it is kept.
-                if self.grow(std::mem::size_of::<Fix>() + super::meter::Heap::heap(&fix)) {
-                    return;
-                }
-                let Some(diagnostic) = self.diagnostics.last_mut() else {
-                    return;
-                };
-                let fixes = &mut diagnostic.fixes;
-                fixes.reserve_exact(1);
-                fixes.push(fix);
+        if self.diagnostics.len() > before
+            && let Some(fix) = self.fetch_fix(expr, found, expected)
+        {
+            // The fix, with one more place in its diagnostic's list,
+            // is counted with the checker's growth before it is kept.
+            if self.grow(std::mem::size_of::<Fix>() + super::meter::Heap::heap(&fix)) {
+                return;
             }
+            let Some(diagnostic) = self.diagnostics.last_mut() else {
+                return;
+            };
+            let fixes = &mut diagnostic.fixes;
+            fixes.reserve_exact(1);
+            fixes.push(fix);
         }
     }
 
@@ -169,12 +169,11 @@ impl<'a> Checker<'a> {
             return Ty::ANY;
         }
         let key = std::ptr::from_ref(expr) as usize;
-        if let Some(memo) = self.memo.get() {
-            if memo.replay {
-                if let Some(&ty) = memo.types.get(&key) {
-                    return ty;
-                }
-            }
+        if let Some(memo) = self.memo.get()
+            && memo.replay
+            && let Some(&ty) = memo.types.get(&key)
+        {
+            return ty;
         }
         let ty = self.expr_uncached(expr, want);
         let tables = self.meter.tables();
@@ -422,15 +421,15 @@ impl<'a> Checker<'a> {
         if name == "block_given?" {
             return Ty::BOOL;
         }
-        if is_constant(name) {
-            if let Some(ns) = self.frame.owner {
-                if let Some(&ty) = self.constants.get(&(Some(ns), self.copy(name))) {
-                    return ty;
-                }
-                let namespace = self.program.namespace(ns);
-                if let Some(&child) = namespace.and_then(|ns| ns.children.get(name)) {
-                    return self.types.intern(Kind::Namespace(child));
-                }
+        if is_constant(name)
+            && let Some(ns) = self.frame.owner
+        {
+            if let Some(&ty) = self.constants.get(&(Some(ns), self.copy(name))) {
+                return ty;
+            }
+            let namespace = self.program.namespace(ns);
+            if let Some(&child) = namespace.and_then(|ns| ns.children.get(name)) {
+                return self.types.intern(Kind::Namespace(child));
             }
         }
         if let Some(&ty) = self.program.declared.get(name) {
@@ -442,10 +441,10 @@ impl<'a> Checker<'a> {
         if let Some(&id) = self.modules.aliases.get(name) {
             return self.exports_type(id);
         }
-        if is_constant(name) {
-            if let Some(ty) = self.constant(name, self.frame.owner) {
-                return ty;
-            }
+        if is_constant(name)
+            && let Some(ty) = self.constant(name, self.frame.owner)
+        {
+            return ty;
         }
         self.call_name(expr, name, &[], None)
     }
@@ -1072,10 +1071,9 @@ impl<'a> Checker<'a> {
                         &*self.types.shared(member),
                         other == Ty::SYMBOL,
                         &value.node,
-                    ) {
-                        if let Some(symbol) = super::symbol_text(v) {
-                            self.enum_symbol(value, *id, &symbol, "they never compare equal");
-                        }
+                    ) && let Some(symbol) = super::symbol_text(v)
+                    {
+                        self.enum_symbol(value, *id, &symbol, "they never compare equal");
                     }
                 }
                 if op == "===" {
@@ -1476,10 +1474,9 @@ impl<'a> Checker<'a> {
             if let Ok(recorded) =
                 self.fetch_receivers
                     .get_or_insert_with(tables, super::key(expr), || Some(ty))
+                && *recorded != Some(ty)
             {
-                if *recorded != Some(ty) {
-                    *recorded = None;
-                }
+                *recorded = None;
             }
         }
         if !self.in_write_chain(expr) {
@@ -1733,20 +1730,20 @@ impl<'a> Checker<'a> {
                 "{shape_text} is a record, not a dictionary: read its fields with literal keys, or declare it as `hash<string, V>`"
             ),
         );
-        if let Node::Var(name) = &receiver.node {
-            if let Some(id) = self.local(name) {
-                let Some(local) = self.frame.local(id) else {
-                    return;
-                };
-                if let (Some(value), false) = (local.dictionary, local.annotated) {
-                    let value_text = self.types.display(value);
-                    let name_span = self.spans.token(local.offset);
-                    diagnostic = diagnostic.with_fix(Fix::insert(
-                        text!(self, "declare `{name}: hash<string, {value_text}>`"),
-                        name_span.end,
-                        text!(self, ": hash<string, {value_text}>"),
-                    ));
-                }
+        if let Node::Var(name) = &receiver.node
+            && let Some(id) = self.local(name)
+        {
+            let Some(local) = self.frame.local(id) else {
+                return;
+            };
+            if let (Some(value), false) = (local.dictionary, local.annotated) {
+                let value_text = self.types.display(value);
+                let name_span = self.spans.token(local.offset);
+                diagnostic = diagnostic.with_fix(Fix::insert(
+                    text!(self, "declare `{name}: hash<string, {value_text}>`"),
+                    name_span.end,
+                    text!(self, ": hash<string, {value_text}>"),
+                ));
             }
         }
         self.report(diagnostic);
@@ -1790,15 +1787,15 @@ impl<'a> Checker<'a> {
         values.push((value_ty, self.spans.expr(value)));
         self.release(held);
         for (index, (ty, span)) in values.into_iter().enumerate() {
-            if let Some(param) = sig.params.get(index) {
-                if !self.types.assignable(ty, param.ty) {
-                    let purpose = Purpose::Argument {
-                        index,
-                        name: param.name.clone(),
-                        function: "[]=".to_owned(),
-                    };
-                    self.mismatch(span, param.ty, ty, &purpose);
-                }
+            if let Some(param) = sig.params.get(index)
+                && !self.types.assignable(ty, param.ty)
+            {
+                let purpose = Purpose::Argument {
+                    index,
+                    name: param.name.clone(),
+                    function: "[]=".to_owned(),
+                };
+                self.mismatch(span, param.ty, ty, &purpose);
             }
         }
     }
@@ -2064,11 +2061,12 @@ impl<'a> Checker<'a> {
                 }
             }
             None if !exhaustive => {
-                if let Want::Check(expected) = want {
-                    if !self.types.assignable(Ty::NIL, expected) {
-                        let span = self.spans.token(expr.offset as usize);
-                        let expected_text = self.types.display(expected);
-                        self.report(
+                if let Want::Check(expected) = want
+                    && !self.types.assignable(Ty::NIL, expected)
+                {
+                    let span = self.spans.token(expr.offset as usize);
+                    let expected_text = self.types.display(expected);
+                    self.report(
                             Diagnostic::error(
                                 Code::TYPE_MISMATCH,
                                 span,
@@ -2076,7 +2074,6 @@ impl<'a> Checker<'a> {
                             )
                             .with_types(expected_text, "nil"),
                         );
-                    }
                 }
                 results.add(Ty::NIL);
             }
@@ -2319,12 +2316,11 @@ impl<'a> Checker<'a> {
             if !self.open_scope() {
                 break;
             }
-            if let Some(binding) = &rescue.binding {
-                if let Some(id) =
+            if let Some(binding) = &rescue.binding
+                && let Some(id) =
                     self.declare(binding, Ty::ERROR_VALUE, rescue.offset as usize, true)
-                {
-                    self.assign_local(id, Ty::ERROR_VALUE);
-                }
+            {
+                self.assign_local(id, Ty::ERROR_VALUE);
             }
             let mark = self.frame.flow.mark();
             let ty = self.stmts(&rescue.body, want);

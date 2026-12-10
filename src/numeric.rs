@@ -297,23 +297,23 @@ fn clamp(ctx: &mut CallContext, method: &str, receiver: &Value, args: &[Value]) 
             ));
         }
     };
-    if let (Some(lower), Some(upper)) = (&lower, &upper) {
-        if exact_order(ctx, method, lower, upper)? == Ordering::Greater {
-            return Err(Error::new(
-                ErrorKind::Argument,
-                format!("{method} min must be <= max"),
-            ));
-        }
+    if let (Some(lower), Some(upper)) = (&lower, &upper)
+        && exact_order(ctx, method, lower, upper)? == Ordering::Greater
+    {
+        return Err(Error::new(
+            ErrorKind::Argument,
+            format!("{method} min must be <= max"),
+        ));
     }
-    if let Some(lower) = lower {
-        if exact_order(ctx, method, receiver, &lower)? == Ordering::Less {
-            return Ok(lower);
-        }
+    if let Some(lower) = lower
+        && exact_order(ctx, method, receiver, &lower)? == Ordering::Less
+    {
+        return Ok(lower);
     }
-    if let Some(upper) = upper {
-        if exact_order(ctx, method, receiver, &upper)? == Ordering::Greater {
-            return Ok(upper);
-        }
+    if let Some(upper) = upper
+        && exact_order(ctx, method, receiver, &upper)? == Ordering::Greater
+    {
+        return Ok(upper);
     }
     Ok(receiver.clone())
 }

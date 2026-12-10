@@ -32,7 +32,7 @@ fn diagnostic(prefix: &str, format: &[u8], suffix: &str) -> Error {
 }
 
 fn checkpoint(ctx: &mut CallContext, index: usize) -> Result<()> {
-    if index % 1024 == 0 {
+    if index.is_multiple_of(1024) {
         ctx.charge(1)?;
         ctx.checkpoint()?;
     }

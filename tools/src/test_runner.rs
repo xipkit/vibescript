@@ -298,10 +298,10 @@ pub fn run_each(
         if !name.starts_with(TEST_PREFIX) {
             continue;
         }
-        if let Some(filter) = &options.filter {
-            if !filter.matches(name).map_err(SuiteError::Filter)? {
-                continue;
-            }
+        if let Some(filter) = &options.filter
+            && !filter.matches(name).map_err(SuiteError::Filter)?
+        {
+            continue;
         }
         selected.push((name, requires_arguments));
     }

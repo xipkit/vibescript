@@ -413,15 +413,14 @@ impl CallContext {
         // Most charges stay within the quota and the current block of 16
         // steps, so no checkpoint is due and only the counter advances.
         let old = self.steps;
-        if let Some(new) = old.checked_add(steps) {
-            if old != 0
-                && old / 16 == new / 16
-                && self.exhausted.is_none()
-                && self.options.limits.steps.is_none_or(|limit| new <= limit)
-            {
-                self.steps = new;
-                return Ok(());
-            }
+        if let Some(new) = old.checked_add(steps)
+            && old != 0
+            && old / 16 == new / 16
+            && self.exhausted.is_none()
+            && self.options.limits.steps.is_none_or(|limit| new <= limit)
+        {
+            self.steps = new;
+            return Ok(());
         }
         self.charge_slowly(steps)
     }
@@ -526,14 +525,13 @@ impl CallContext {
         if let Some(err) = &self.exhausted {
             return Err(err.clone());
         }
-        if let Some(limit) = self.options.limits.steps {
-            if self
+        if let Some(limit) = self.options.limits.steps
+            && self
                 .steps
                 .checked_add(steps)
                 .is_none_or(|total| total > limit)
-            {
-                return self.fail(ErrorKind::Steps, step_quota_message(limit));
-            }
+        {
+            return self.fail(ErrorKind::Steps, step_quota_message(limit));
         }
         self.checkpoint()
     }
@@ -700,11 +698,11 @@ impl CallContext {
     }
 
     pub(crate) fn remember_exhaustion(&mut self, error: &Error) {
-        if let Some(exhausted) = &mut self.exhausted {
-            if exhausted.diagnostic.is_none() {
-                exhausted.offset = error.offset;
-                exhausted.diagnostic = error.diagnostic.clone();
-            }
+        if let Some(exhausted) = &mut self.exhausted
+            && exhausted.diagnostic.is_none()
+        {
+            exhausted.offset = error.offset;
+            exhausted.diagnostic = error.diagnostic.clone();
         }
     }
 

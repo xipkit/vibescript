@@ -453,11 +453,11 @@ impl<'a> Checker<'a> {
             }
         }
         for decl in &self.program.fns {
-            if let (Some(def), Some(owner), true) = (decl.def, decl.owner, decl.instance) {
-                if !unproven.contains(&owner) && !self.facts.record_result(self.meter.tables(), def)
-                {
-                    break;
-                }
+            if let (Some(def), Some(owner), true) = (decl.def, decl.owner, decl.instance)
+                && !unproven.contains(&owner)
+                && !self.facts.record_result(self.meter.tables(), def)
+            {
+                break;
             }
         }
         self.release(taken);

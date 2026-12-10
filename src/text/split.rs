@@ -58,25 +58,26 @@ impl<'a> Split<'a> {
             }
         };
         let mut table = Buffer::empty();
-        if let Mode::Literal(needle) = mode {
-            if needle.len() <= text.len() && limit != 1 {
-                table.ensure(ctx, needle.len())?;
-                table.data.push(0);
-                let mut matched = 0;
-                let mut pending = 0;
-                for byte in needle.iter().skip(1) {
+        if let Mode::Literal(needle) = mode
+            && needle.len() <= text.len()
+            && limit != 1
+        {
+            table.ensure(ctx, needle.len())?;
+            table.data.push(0);
+            let mut matched = 0;
+            let mut pending = 0;
+            for byte in needle.iter().skip(1) {
+                ctx.scan_bytes(&mut pending, 1)?;
+                while matched > 0 && byte != needle.at(matched)? {
                     ctx.scan_bytes(&mut pending, 1)?;
-                    while matched > 0 && byte != needle.at(matched)? {
-                        ctx.scan_bytes(&mut pending, 1)?;
-                        matched = *table.at(matched - 1)?;
-                    }
-                    if byte == needle.at(matched)? {
-                        matched += 1;
-                    }
-                    table.data.push(matched);
+                    matched = *table.at(matched - 1)?;
                 }
-                ctx.settle_bytes(&mut pending)?;
+                if byte == needle.at(matched)? {
+                    matched += 1;
+                }
+                table.data.push(matched);
             }
+            ctx.settle_bytes(&mut pending)?;
         }
         Ok(Self { mode, limit, table })
     }

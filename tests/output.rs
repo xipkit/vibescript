@@ -667,7 +667,9 @@ fn protected_value_output_preserves_the_ports_rendering_policy() {
             assert_eq!(hex.len() % 2, 0, "{} {field}", case["name"]);
             let expected = hex
                 .as_bytes()
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
                 .collect::<Vec<_>>();
             assert_eq!(bytes(&writer), expected, "{} {field}", case["name"]);

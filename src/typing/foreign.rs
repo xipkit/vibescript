@@ -208,28 +208,27 @@ impl<'a> Checker<'a> {
                     self.types.kind(ty),
                     Kind::Array(_) | Kind::Tuple(_) | Kind::Hash(_) | Kind::Shape(..)
                 )
+                && let Node::Call(_, _, form) = &expr.node
             {
-                if let Node::Call(_, _, form) = &expr.node {
-                    // Keep the member inside an outer parenless call's argument.
-                    let (prefix, suffix) = if *form == CallForm::Parenthesized {
-                        ("(", ".length)")
-                    } else {
-                        ("((", ").length)")
-                    };
-                    diagnostic = diagnostic.with_fix(Fix::edits(
-                        "read the collection's `length`",
-                        vec![
-                            Edit {
-                                span: call.name_span,
-                                replacement: prefix.into(),
-                            },
-                            Edit {
-                                span: Span::at(self.spans.expr(expr).end),
-                                replacement: suffix.into(),
-                            },
-                        ],
-                    ));
-                }
+                // Keep the member inside an outer parenless call's argument.
+                let (prefix, suffix) = if *form == CallForm::Parenthesized {
+                    ("(", ".length)")
+                } else {
+                    ("((", ").length)")
+                };
+                diagnostic = diagnostic.with_fix(Fix::edits(
+                    "read the collection's `length`",
+                    vec![
+                        Edit {
+                            span: call.name_span,
+                            replacement: prefix.into(),
+                        },
+                        Edit {
+                            span: Span::at(self.spans.expr(expr).end),
+                            replacement: suffix.into(),
+                        },
+                    ],
+                ));
             }
         } else {
             self.loose_args(call);

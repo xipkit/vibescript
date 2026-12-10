@@ -185,15 +185,13 @@ pub(super) fn global_address(
             .as_ref()
             .ok_or(violation("global binding must be present"))?
             .clone();
-        if read {
-            if let (Kind::Builtin(current), Kind::Builtin(original)) =
+        if read
+            && let (Kind::Builtin(current), Kind::Builtin(original)) =
                 (&value.0, &program.globals.at(index)?.1.0)
-            {
-                if current == original {
-                    value = current.read(ctx)?;
-                    return Ok(Address::new(None, value));
-                }
-            }
+            && current == original
+        {
+            value = current.read(ctx)?;
+            return Ok(Address::new(None, value));
         }
         return Ok(Address::global(slot, value));
     }
@@ -201,15 +199,13 @@ pub(super) fn global_address(
         return requires::binding_address(ctx, storage, name);
     }
     let mut value = global_value(program, ctx, storage, index)?;
-    if read {
-        if let (Kind::Builtin(current), Kind::Builtin(original)) =
+    if read
+        && let (Kind::Builtin(current), Kind::Builtin(original)) =
             (&value.0, &program.globals.at(index)?.1.0)
-        {
-            if current == original {
-                value = current.read(ctx)?;
-                return Ok(Address::new(None, value));
-            }
-        }
+        && current == original
+    {
+        value = current.read(ctx)?;
+        return Ok(Address::new(None, value));
     }
     Ok(Address::global(program.global_base + index, value))
 }

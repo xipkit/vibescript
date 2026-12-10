@@ -104,10 +104,10 @@ fn parse_table(source: &str) -> Vec<Sig> {
             owner = Owner::Class(pattern, bounds);
         } else if trimmed == "end" {
             owner = Owner::Function;
-        } else if let Some(rest) = trimmed.strip_prefix("def ") {
-            if let Some(sig) = Parser::new(rest).def(owner.clone()) {
-                sigs.push(sig);
-            }
+        } else if let Some(rest) = trimmed.strip_prefix("def ")
+            && let Some(sig) = Parser::new(rest).def(owner.clone())
+        {
+            sigs.push(sig);
         }
     }
     sigs
@@ -663,29 +663,28 @@ impl Out<'_> {
         if !args.is_empty() {
             call.push_str(&format!("({})", args.join(", ")));
         }
-        if let Some(block) = &sig.block {
-            if !block.optional || self.rng.chance(60) {
-                let params: Vec<T> = block.params.iter().map(|ty| subst(ty, &bindings)).collect();
-                let names: Vec<String> =
-                    (0..params.len()).map(|index| format!("b{index}")).collect();
-                let body = match &block.result {
-                    Some(result) => {
-                        let result = subst(result, &bindings);
-                        let reuse = params.iter().position(|param| *param == result);
-                        match reuse {
-                            Some(index) if self.rng.chance(50) => (*names.at(index)?).clone(),
-                            _ => self.value(&result, 1)?,
-                        }
+        if let Some(block) = &sig.block
+            && (!block.optional || self.rng.chance(60))
+        {
+            let params: Vec<T> = block.params.iter().map(|ty| subst(ty, &bindings)).collect();
+            let names: Vec<String> = (0..params.len()).map(|index| format!("b{index}")).collect();
+            let body = match &block.result {
+                Some(result) => {
+                    let result = subst(result, &bindings);
+                    let reuse = params.iter().position(|param| *param == result);
+                    match reuse {
+                        Some(index) if self.rng.chance(50) => (*names.at(index)?).clone(),
+                        _ => self.value(&result, 1)?,
                     }
-                    None => "nil".to_owned(),
-                };
-                let params = if names.is_empty() {
-                    String::new()
-                } else {
-                    format!("|{}| ", names.join(", "))
-                };
-                call.push_str(&format!(" {{ {params}{body} }}"));
-            }
+                }
+                None => "nil".to_owned(),
+            };
+            let params = if names.is_empty() {
+                String::new()
+            } else {
+                format!("|{}| ", names.join(", "))
+            };
+            call.push_str(&format!(" {{ {params}{body} }}"));
         }
         let result = match &sig.result {
             Some(result) => subst(result, &bindings),

@@ -190,10 +190,7 @@ fn element(ctx: &mut CallContext, subject: &Value, indices: &[usize]) -> Result<
         return super::window(ctx, subject, start, end);
     }
     let mut values = Buffer::with_capacity(ctx, indices.len() / 2 - 1)?;
-    for pair in indices.tail(2)?.chunks_exact(2) {
-        let &[start, end] = pair else {
-            continue;
-        };
+    for &[start, end] in indices.tail(2)?.as_chunks::<2>().0 {
         ctx.charge(1)?;
         let value = if start == ABSENT {
             Value::nil()
@@ -209,14 +206,9 @@ fn element_bytes(text: &[u8], indices: &[usize]) -> Access<usize> {
     if let &[start, end] = indices {
         return Ok(matches::window_bytes(text, start, end));
     }
-    Ok(indices.tail(2)?.chunks_exact(2).fold(
+    Ok(indices.tail(2)?.as_chunks::<2>().0.iter().fold(
         Heap::<Value>::header_bytes() + (indices.len() / 2 - 1) * size_of::<Value>(),
-        |size, pair| {
-            let &[start, end] = pair else {
-                return size;
-            };
-            size.saturating_add(matches::window_bytes(text, start, end))
-        },
+        |size, &[start, end]| size.saturating_add(matches::window_bytes(text, start, end)),
     ))
 }
 
@@ -227,16 +219,17 @@ fn reference_element(indices: &[usize]) -> Access<usize> {
     } else {
         (indices.tail(2)?, 32 + (indices.len() / 2 - 1) * 32)
     };
-    Ok(indices.chunks_exact(2).fold(initial, |size, pair| {
-        let &[start, end] = pair else {
-            return size;
-        };
-        if start == ABSENT {
-            size
-        } else {
-            size.saturating_add(16 + end - start)
-        }
-    }))
+    Ok(indices
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .fold(initial, |size, &[start, end]| {
+            if start == ABSENT {
+                size
+            } else {
+                size.saturating_add(16 + end - start)
+            }
+        }))
 }
 
 fn materialize(ctx: &mut CallContext, regex: &Regex, subject: &Value) -> Result<Value> {

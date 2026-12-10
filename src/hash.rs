@@ -560,11 +560,11 @@ impl Hash {
         if len < INDEX_THRESHOLD {
             return Ok(());
         }
-        if let Some(index) = &mut self.index {
-            if len <= index.buckets.data.len() / 4 * 3 {
-                Index::make_mut(ctx, index)?;
-                return Ok(());
-            }
+        if let Some(index) = &mut self.index
+            && len <= index.buckets.data.len() / 4 * 3
+        {
+            Index::make_mut(ctx, index)?;
+            return Ok(());
         }
         let Some(size) = len
             .checked_mul(2)

@@ -603,11 +603,12 @@ impl<'a> Spans<'a> {
             last = last.max(own);
             if let Item::Expr(expr) = item {
                 let key = std::ptr::from_ref(expr) as usize;
-                if remembered && !first {
-                    if let Some(&known) = lasts.get(&key) {
-                        last = last.max(known);
-                        continue;
-                    }
+                if remembered
+                    && !first
+                    && let Some(&known) = lasts.get(&key)
+                {
+                    last = last.max(known);
+                    continue;
                 }
                 match &expr.node {
                     Node::Try(attempt) => {

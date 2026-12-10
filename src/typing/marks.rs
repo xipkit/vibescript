@@ -241,7 +241,8 @@ fn full_bytes(span: usize, count: usize) -> usize {
         return node_bytes(&Node::Leaf(0));
     }
     let child = span / FAN;
-    let partial = (count % child != 0 && count < span).then(|| full_bytes(child, count % child));
+    let partial =
+        (!count.is_multiple_of(child) && count < span).then(|| full_bytes(child, count % child));
     full_bytes(child, child)
         + full_bytes(child, 0)
         + partial.unwrap_or(0)

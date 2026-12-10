@@ -97,12 +97,11 @@ impl Flow {
     /// Notes that local `id` went from assigned or not to `assigned`.
     /// Returns the bytes of the nodes the followed locals' set copied.
     fn note(&mut self, id: LocalId, was: bool, assigned: bool) -> usize {
-        if was != assigned {
-            if let Some((first, marks)) = &mut self.tracked {
-                if let Some(index) = id.checked_sub(*first) {
-                    return marks.set(index as usize, !assigned);
-                }
-            }
+        if was != assigned
+            && let Some((first, marks)) = &mut self.tracked
+            && let Some(index) = id.checked_sub(*first)
+        {
+            return marks.set(index as usize, !assigned);
         }
         0
     }
