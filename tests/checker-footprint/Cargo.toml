@@ -2,7 +2,7 @@
 name = "vibescript-checker-footprint"
 version = "0.0.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 description = "The type checker's memory account, measured by a counting allocator"
 license = "MIT AND BSD-3-Clause"
 publish = false

@@ -2,7 +2,7 @@
 name = "vibes"
 version = "0.101.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 description = "Command-line tools for the Vibescript interpreter"
 license = "MIT AND BSD-3-Clause"
 publish = false
