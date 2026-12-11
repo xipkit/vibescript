@@ -1,5 +1,14 @@
 # Benchmarks
 
+For a broad runtime comparison, run [xipkit bench](xipkit/README.md).
+It checks and times 300 programs, from arithmetic kernels to full kit workflows.
+
+```sh
+python3 scripts/xipkit_bench.py > run.json
+```
+
+## Paired builds
+
 `scripts/compare.py` builds the Rust implementation twice, with its portable scanners and with explicit SIMD, checks both builds against the golden corpora and the fixture expectations, and then times the shared workloads in `scripts/fixtures.py`:
 
 ```sh
