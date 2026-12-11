@@ -1,0 +1,5 @@
+def run -> int
+  rows = (0...500).map { |i| { unit: 100 + i % 7, qty: i % 13, sku: "sku#{i % 9}" } }
+  groups = rows.group_by { |item| item["sku"] }
+  groups.values.sum { |group| group.sum { |r| r["unit"] * r["qty"] } }
+end

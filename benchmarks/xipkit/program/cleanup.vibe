@@ -1,0 +1,16 @@
+def run -> int
+  opened = 0
+  errors = 0
+  for i in 0...300
+    begin
+      opened += 1
+      raise ArgumentError, "invalid" if i % 5 == 0
+    rescue ArgumentError => err
+      errors += err.message.length
+    ensure
+      opened -= 1
+    end
+  end
+  assert opened == 0
+  errors
+end

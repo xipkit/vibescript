@@ -1,0 +1,15 @@
+def run -> int
+  raw = '[5,"8",null,3,"12",false]'
+  total = 0
+  for i in 1..200
+    items = JSON.parse(raw).as(array<any>)
+    items.each { |item|
+      if item.is_type?(:int)
+        total += item
+      elsif item.is_type?(:string)
+        total += item.to_i
+      end
+    }
+  end
+  total
+end

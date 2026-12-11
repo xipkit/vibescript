@@ -1,0 +1,10 @@
+def run -> int
+  for i in 1..160
+    begin
+      host.checked(i % 4)
+    rescue
+      failures += 1
+    end
+  end
+  failures
+end

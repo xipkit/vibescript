@@ -1,0 +1,15 @@
+def run -> int
+  lines = (1..250).map { |i| i % 10 == 0 ? "bad" : "{\"ms\":#{i}}" }
+  total = 0
+  bad = 0
+  for line in lines
+    begin
+      row = JSON.parse_as(line, { ms: int })
+      total += row["ms"]
+    rescue
+      bad += 1
+    end
+  end
+  assert bad == 25
+  total
+end

@@ -1,0 +1,10 @@
+def run -> int
+  hits = 0
+  for i in 1..200
+    blocks.once(i, i % 10) { |key, shard|
+      hits += key.as(int) if shard == 3
+      hits
+    }
+  end
+  hits
+end

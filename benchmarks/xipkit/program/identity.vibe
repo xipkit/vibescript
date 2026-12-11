@@ -1,0 +1,17 @@
+class Label
+  property weight: int
+
+  def initialize
+    @weight = 0
+  end
+end
+
+def run -> int
+  labels = [Label.new, Label.new, Label.new]
+  views = labels.dup
+  for i in 0...600
+    label = views.fetch(i % 3)
+    label.weight += i
+  end
+  labels.fetch(1).weight
+end

@@ -1,0 +1,389 @@
+type Stock = hash<string, int>
+type Location = {
+  name: string,
+  zone: int,
+  capacity: int,
+  stock: Stock
+}
+type Line = { sku: string, qty: int }
+type Order = {
+  id: string,
+  zone: int,
+  express: bool,
+  lines: array<Line>,
+  address: string,
+  postal: string
+}
+type Batch = {
+  warehouses: array<Location>,
+  orders: array<Order>,
+  cancelled: array<string>
+}
+type Parcel = {
+  order: string,
+  origin: string,
+  service: string,
+  address: string,
+  units: int,
+  cost: int,
+  weight: int
+}
+type Pick = { origin: string, order: string, sku: string, qty: int }
+type Purchase = { origin: string, sku: string, qty: int, cost: int }
+type Candidate = { name: string, cost: int, service: string }
+type Rejection = { order: string, reason: string }
+
+module Catalog
+  def self.number(sku: string) -> int
+    match = sku.match(/^P(\d+)$/)
+    raise "bad product" if match == nil
+    match.fetch(1).to_i
+  end
+
+  def self.grams(sku: string) -> int
+    id = Catalog.number(sku)
+    case id
+    when 0..3 then 80
+    when 4..7 then 320
+    else 1500
+    end
+  end
+
+  def self.unit_cost(sku: string) -> int
+    id = Catalog.number(sku)
+    250 + id * 75
+  end
+
+  def self.reorder_point(sku: string) -> int
+    id = Catalog.number(sku)
+    id % 3 == 0 ? 7 : 4
+  end
+
+  def self.carton_size(sku: string) -> int
+    Catalog.grams(sku) > 500 ? 4 : 10
+  end
+end
+
+def pack_list(lines: array<Line>) -> Stock
+  needs: Stock = {}
+  for line in lines
+    sku = line["sku"]
+    quantity = line["qty"]
+    raise "invalid quantity" if quantity < 1
+    needs[sku] = needs.fetch(sku, 0) + quantity
+  end
+  needs
+end
+
+def shipping_weight(needs: Stock) -> int
+  weight = needs.keys.sum { |sku|
+    Catalog.grams(sku) * needs.fetch(sku)
+  }
+  packaging = weight < 1000 ? 75 : 250
+  weight + packaging
+end
+
+def shipping_address(order: Order) -> string
+  street = order["address"].strip
+  postal = order["postal"]
+  raise "missing street" if street.empty?
+  raise "invalid zip" if !postal.match?(/^\d{5}$/)
+  "#{street}, #{postal}"
+end
+
+def postage(grams: int, zones: int, express: bool) -> int
+  steps = (grams + 499) // 500
+  base = 275 + steps * 45
+  surcharge = zones * 90
+  if express
+    base * 2 + surcharge + 350
+  else
+    base + surcharge
+  end
+end
+
+def service_name(grams: int, zones: int, express: bool) -> string
+  return "air" if express && zones > 0
+  return "courier" if express
+  return "freight" if grams >= 5000
+  return "local" if zones == 0
+  "ground"
+end
+
+class Warehouse
+  getter name: string
+  @zone: int
+  @capacity: int
+  @opening: Stock
+  @stock: Stock
+  @picks: array<Pick> = []
+
+  def initialize(config: Location)
+    @name = config["name"]
+    @zone = config["zone"]
+    @capacity = config["capacity"]
+    @stock = config["stock"]
+    @opening = @stock
+  end
+
+  def eligible(needs: Stock) -> bool
+    return false if needs.values.sum > @capacity
+    for sku in needs.keys
+      return false if @stock.fetch(sku, 0) < needs.fetch(sku)
+    end
+    true
+  end
+
+  def quote(order: Order, weight: int) -> Candidate
+    zones = (order["zone"] - @zone).abs
+    express = order["express"]
+    {
+      name: @name,
+      cost: postage(weight, zones, express),
+      service: service_name(weight, zones, express)
+    }
+  end
+
+  def reserve(order: string, needs: Stock)
+    assert eligible(needs)
+    for sku in needs.keys.sort
+      qty = needs.fetch(sku)
+      @stock[sku] = @stock.fetch(sku) - qty
+      @capacity -= qty
+      @picks << { origin: @name, order: order, sku: sku, qty: qty }
+    end
+    assert @capacity >= 0
+  end
+
+  def audit -> int
+    shipped: Stock = {}
+    for pick in @picks
+      sku = pick["sku"]
+      shipped[sku] = shipped.fetch(sku, 0) + pick["qty"]
+    end
+    for sku in @opening.keys
+      remaining = @stock.fetch(sku)
+      assert remaining >= 0
+      assert @opening.fetch(sku) == remaining + shipped.fetch(sku, 0)
+    end
+    shipped.values.sum
+  end
+
+  def purchase_orders -> array<Purchase>
+    requests: array<Purchase> = []
+    for sku in @stock.keys.sort
+      balance = @stock.fetch(sku)
+      threshold = Catalog.reorder_point(sku)
+      next if balance >= threshold
+      needed = threshold * 2 - balance
+      carton = Catalog.carton_size(sku)
+      qty = ((needed + carton - 1) // carton) * carton
+      cost = qty * Catalog.unit_cost(sku)
+      requests << {
+        origin: @name,
+        sku: sku,
+        qty: qty,
+        cost: cost
+      }
+    end
+    requests
+  end
+
+  def pick_sheet -> string
+    lines = ["warehouse,sku,units,orders"]
+    by_sku = @picks.group_by { |pick| pick["sku"] }
+    for sku in by_sku.keys.sort
+      picks = by_sku.fetch(sku)
+      total = picks.sum { |pick| pick["qty"] }
+      orders = picks.map { |pick| pick["order"] }.sort
+      lines << format("%s,%s,%d,%s", @name, sku, total, orders.join(" "))
+    end
+    lines.join("\n")
+  end
+
+  def inventory_value -> int
+    @stock.keys.sum { |sku| @stock.fetch(sku) * Catalog.unit_cost(sku) }
+  end
+end
+
+class Dispatch
+  @locations: hash<string, Warehouse> = {}
+  @processed: hash<string, bool> = {}
+  @cancelled: array<string>
+  @parcels: array<Parcel> = []
+  @rejected: array<Rejection> = []
+  @backlog: Stock = {}
+
+  def initialize(locations: array<Location>, @cancelled: array<string>)
+    locations.each { |loc|
+      warehouse = Warehouse.new(loc)
+      @locations[warehouse.name] = warehouse
+    }
+  end
+
+  def choose(order: Order, needs: Stock, weight: int) -> Candidate?
+    quotes: array<Candidate> = []
+    for warehouse in @locations.values
+      next if !warehouse.eligible(needs)
+      quotes << warehouse.quote(order, weight)
+    end
+    quotes.min_by { |quote| quote["cost"] }
+  end
+
+  def backorder(needs: Stock)
+    for sku in needs.keys
+      @backlog[sku] = @backlog.fetch(sku, 0) + needs.fetch(sku)
+    end
+  end
+
+  def reject(id: string, reason: string)
+    @rejected << { order: id, reason: reason }
+  end
+
+  def submit(order: Order)
+    id = order["id"]
+    if @processed.fetch(id, false)
+      reject(id, "duplicate")
+      return
+    end
+    @processed[id] = true
+    if @cancelled.include?(id)
+      reject(id, "cancelled")
+      return
+    end
+    begin
+      address = shipping_address(order)
+      needs = pack_list(order["lines"])
+      weight = shipping_weight(needs)
+      offer = choose(order, needs, weight)
+      if offer == nil
+        backorder(needs)
+        reject(id, "waitlist")
+        return
+      end
+      origin = offer["name"]
+      @locations.fetch(origin).reserve(id, needs)
+      @parcels << {
+        order: id,
+        origin: origin,
+        service: offer["service"],
+        address: address,
+        units: needs.values.sum,
+        cost: offer["cost"],
+        weight: weight
+      }
+    rescue RuntimeError => error
+      reject(id, error.message)
+    end
+  end
+
+  def audit(count: int)
+    assert @parcels.length + @rejected.length == count
+    ids = @parcels.map { |parcel| parcel["order"] }
+    assert ids.length == ids.uniq.length
+    assert !ids.any? { |id| @cancelled.include?(id) }
+    reserved = @locations.values.sum { |loc| loc.audit }
+    assert reserved == @parcels.sum { |parcel| parcel["units"] }
+  end
+
+  def labels -> array<string>
+    @parcels.map { |parcel|
+      format("%s/%s %s %dg %s",
+             parcel["origin"].upcase,
+             parcel["order"],
+             parcel["service"],
+             parcel["weight"],
+             parcel["address"])
+    }
+  end
+
+  def shipping_spend -> hash<string, int>
+    groups = @parcels.group_by { |parcel| parcel["service"] }
+    spend: hash<string, int> = {}
+    for key in groups.keys.sort
+      spend[key] = groups.fetch(key).sum { |parcel| parcel["cost"] }
+    end
+    spend
+  end
+
+  def valuation -> hash<string, int>
+    values: hash<string, int> = {}
+    for origin in @locations.keys.sort
+      values[origin] = @locations.fetch(origin).inventory_value
+    end
+    values
+  end
+
+  def replenishment -> array<Purchase>
+    orders: array<Purchase> = []
+    for location in @locations.values
+      orders = orders + location.purchase_orders
+    end
+    orders.sort_by { |order| -order["cost"] }
+  end
+
+  def carrier_loads -> hash<string, int>
+    groups = @parcels.group_by { |p| p["origin"] }
+    result: hash<string, int> = {}
+    for origin in groups.keys.sort
+      parcels = groups.fetch(origin)
+      parcels = parcels.sort_by { |p| -p["weight"] }
+      capacities: array<int> = []
+      for parcel in parcels
+        grams = parcel["weight"]
+        assert grams <= 20000
+        loaded = false
+        for i in 0...capacities.length
+          remaining = capacities.fetch(i)
+          next if grams > remaining
+          capacities[i] = remaining - grams
+          loaded = true
+          break
+        end
+        capacities << (20000 - grams) if !loaded
+      end
+      manifest = parcels.sum { |parcel| parcel["weight"] }
+      assert manifest + capacities.sum == capacities.length * 20000
+      result[origin] = capacities.length
+    end
+    result
+  end
+
+  def report -> string
+    purchases = replenishment
+    spend = shipping_spend
+    fees = spend.values.sum
+    assert fees == @parcels.sum { |parcel| parcel["cost"] }
+    sheets = @locations.values.map { |loc| loc.pick_sheet }
+    stickers = labels
+    JSON.stringify({
+      shipped: @parcels.length,
+      units: @parcels.sum { |parcel| parcel["units"] },
+      fees: money_cents(fees, "USD").to_s,
+      services: spend,
+      loads: carrier_loads,
+      inventory: valuation,
+      restock: purchases.sum { |order| order["cost"] },
+      priority: purchases.first(3),
+      delayed: @backlog,
+      exceptions: @rejected.map { |row| row["reason"] }.tally,
+      sheet_bytes: sheets.sum { |sheet| sheet.length },
+      first: stickers.first,
+      last: stickers.last
+    })
+  end
+end
+
+def run(raw: string) -> string
+  data = JSON.parse_as(raw, Batch)
+  dispatch = Dispatch.new(data["warehouses"], data["cancelled"])
+  express, regular = data["orders"].partition { |order| order["express"] }
+  for order in express
+    dispatch.submit(order)
+  end
+  for order in regular
+    dispatch.submit(order)
+  end
+  dispatch.audit(data["orders"].length)
+  dispatch.report
+end

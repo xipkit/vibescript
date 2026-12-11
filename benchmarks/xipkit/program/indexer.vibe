@@ -1,0 +1,20 @@
+class Scores
+  @points: hash<string, int> = {}
+
+  def [](name: string) -> int
+    @points.fetch(name, 0)
+  end
+
+  def []=(name: string, value: int)
+    @points[name] = value
+  end
+end
+
+def run -> int
+  scores = Scores.new
+  for i in 0...300
+    key = "player-#{i % 5}"
+    scores[key] = scores[key] + i
+  end
+  scores["player-2"]
+end

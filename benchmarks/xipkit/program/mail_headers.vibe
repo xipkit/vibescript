@@ -1,0 +1,4 @@
+def run -> int
+  headers = "From: Tim\nSubject: status\nTo: Ada\n" * 125
+  headers.scan(/(?im)^subject: ([^\n]+)/).length
+end

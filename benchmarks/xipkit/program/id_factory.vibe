@@ -1,0 +1,15 @@
+class Ticket
+  @@serial: int = 0
+  getter key: string
+
+  def initialize(project: string)
+    @@serial += 1
+    @key = "#{project}-#{@@serial}"
+  end
+end
+
+def run -> string
+  keys = (1..300).map { |i| Ticket.new(i.even? ? "VIBE" : "XIP").key }
+  assert keys.uniq.length == 300
+  keys.fetch(299)
+end

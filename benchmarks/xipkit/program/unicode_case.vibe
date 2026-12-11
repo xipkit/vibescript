@@ -1,0 +1,6 @@
+def run -> int
+  text = "élève São Δ 東京 " * 800
+  normalized = text.upcase.downcase
+  assert normalized.start_with?("élève são δ")
+  normalized.length
+end

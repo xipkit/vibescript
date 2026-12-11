@@ -1,0 +1,11 @@
+def run -> int
+  pattern = /(?<sku>[A-Z]+)-(?<batch>\d+)/
+  total = 0
+  for n in 1..300
+    match = pattern.match("売上 SKU-#{n}:paid")
+    if match != nil
+      total += match.fetch("batch").to_i * match.begin(0).as(int)
+    end
+  end
+  total
+end

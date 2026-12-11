@@ -1,0 +1,10 @@
+def run -> int
+  document = '{"x":1,"y":2,"z":3}'
+  for i in 1..120
+    state = JSON.parse_as(document, hash<string, int>)
+    state["x"] = state.fetch("x") + i
+    state["z"] = state.fetch("x") * state.fetch("y")
+    document = JSON.stringify(state)
+  end
+  JSON.parse_as(document, hash<string, int>).fetch("z")
+end

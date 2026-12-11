@@ -1,0 +1,4 @@
+def run -> int
+  people = [1, 2, 3, 4, 5, 6, 7]
+  people.permutation(4).select { |row| row.fetch(0) < row.fetch(3) }.length
+end

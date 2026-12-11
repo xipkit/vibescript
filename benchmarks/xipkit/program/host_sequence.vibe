@@ -1,0 +1,5 @@
+def run -> int
+  ids = (1..settings["limit"]).map { |i| host.next.as(int) }
+  assert ids.uniq.length == 300
+  ids.sum
+end

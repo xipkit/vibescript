@@ -1,0 +1,5 @@
+def run -> int
+  users: hash<string, string> = { u1: "one", u3: "three", u5: "five" }
+  labels = (0...600).map { |i| users["u#{i % 8}"]&.upcase }
+  labels.compact.join(",").length
+end

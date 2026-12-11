@@ -1,0 +1,13 @@
+def run -> int
+  text = "αβγ ★ " * 150
+  offset = 0
+  total = 0
+  pattern = /★/
+  loop {
+    hit = text.match(pattern, offset)
+    break if hit == nil
+    total += hit.begin(0).as(int)
+    offset = hit.end(0).as(int)
+  }
+  total
+end

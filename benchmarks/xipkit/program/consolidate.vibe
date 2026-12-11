@@ -1,0 +1,7 @@
+def run -> int
+  lines = (0..600).map { |i| money_cents(i, i % 3 == 0 ? "EUR" : "USD") }
+  converted = lines.map { |m|
+    m.currency == "USD" ? m : money_cents(m.cents * 108 // 100, "USD")
+  }
+  converted.sum(money("0.00 USD")) { |m| m }.cents
+end

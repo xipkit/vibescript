@@ -1,0 +1,11 @@
+def run -> int
+  principal = 2500000
+  interest = 0
+  360.times {
+    monthly = (principal * 45 + 5000) // 10000
+    interest += monthly
+    principal += monthly - 9000
+  }
+  assert principal == 2500000 + interest - 360 * 9000
+  interest
+end

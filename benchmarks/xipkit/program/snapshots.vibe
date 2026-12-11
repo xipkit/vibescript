@@ -1,0 +1,22 @@
+class History
+  getter names: array<string>
+
+  def initialize
+    @names = []
+  end
+
+  def add(name: string)
+    @names << name
+  end
+end
+
+def run -> int
+  versions: array<array<string>> = []
+  history = History.new
+  for i in 1..120
+    history.add("v#{i}")
+    versions << history.names if i % 4 == 0
+  end
+  assert versions.fetch(0).length == 4
+  versions.sum { |v| v.length }
+end

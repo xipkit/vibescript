@@ -1,0 +1,11 @@
+def run -> int
+  gross = money("0.00 USD")
+  rate = money("21.00 USD")
+  for employee in 0...300
+    hours = employee % 60
+    regular = hours.clamp(0, 40)
+    overtime = hours - regular
+    gross += rate * regular + rate * 3 * overtime / 2
+  end
+  gross.cents
+end

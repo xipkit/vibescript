@@ -1,0 +1,12 @@
+def run -> int
+  groups: hash<string, array<int>> = {}
+  for i in 0...480
+    key = "shard-#{i % 12}"
+    groups[key] = [] if groups[key] == nil
+    groups[key] << i
+  end
+  raw = JSON.stringify({ version: 2, shards: groups })
+  parsed = JSON.parse_as(raw, { version: int, shards: hash<string, array<int>> })
+  assert parsed["shards"] == groups
+  raw.length
+end

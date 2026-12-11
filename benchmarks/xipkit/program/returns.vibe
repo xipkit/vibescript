@@ -1,0 +1,7 @@
+def run -> int
+  refunds = money("0.00 EUR")
+  for i in 1..600
+    refunds += money_cents(-31 * i, "EUR") / 3
+  end
+  refunds.cents
+end

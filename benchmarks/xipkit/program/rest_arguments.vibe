@@ -1,0 +1,11 @@
+def bundle(*units: array<int>, **extras: hash<string, int>) -> int
+  units.sum + extras.values.sum
+end
+
+def run -> int
+  total = 0
+  for i in 1..300
+    total += bundle(i, 10, 30, setup: 2, shipping: 7)
+  end
+  total
+end

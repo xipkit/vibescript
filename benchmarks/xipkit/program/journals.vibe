@@ -1,0 +1,11 @@
+def run -> int
+  accounts: hash<string, int> = { cash: 0, revenue: 0, tax: 0 }
+  for i in 1..500
+    credit = i % 3 == 0 ? "tax" : "revenue"
+    amount = i * 11 % 137
+    accounts["cash"] = accounts.fetch("cash") + amount
+    accounts[credit] = accounts.fetch(credit) - amount
+  end
+  assert accounts.values.sum == 0
+  -accounts.fetch("tax")
+end

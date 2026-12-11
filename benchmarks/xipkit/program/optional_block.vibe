@@ -1,0 +1,16 @@
+def quote(n: int, &block?: int -> int) -> int
+  if block_given?
+    yield(n)
+  else
+    n
+  end
+end
+
+def run -> int
+  total = 0
+  for n in 1..400
+    total += quote(n) { |price| price * 3 }
+    total -= quote(n)
+  end
+  total
+end
