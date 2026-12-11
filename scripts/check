@@ -8,14 +8,14 @@ if [ "$#" -gt 0 ]; then
   exit 2
 fi
 ./scripts/cargo fmt --check
-./scripts/cargo clippy --workspace --all-targets --all-features -- -D warnings
-./scripts/cargo clippy --workspace --all-targets --no-default-features -- -D warnings
-./scripts/adamantium -- --all-features
-./scripts/adamantium -- --no-default-features
-./scripts/cargo test --workspace --exclude vibescript-checker-footprint --all-targets --all-features
-./scripts/cargo test --workspace --profile gate --all-targets --all-features
-./scripts/cargo test --workspace --exclude vibescript-checker-footprint --profile gate --all-targets --no-default-features
-./scripts/cargo test --workspace --doc --all-features
+./scripts/cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+./scripts/cargo clippy --locked --workspace --all-targets --no-default-features -- -D warnings
+./scripts/adamantium -- --locked --all-features
+./scripts/adamantium -- --locked --no-default-features
+./scripts/cargo test --locked --workspace --exclude vibescript-checker-footprint --all-targets --all-features
+./scripts/cargo test --locked --workspace --profile gate --all-targets --all-features
+./scripts/cargo test --locked --workspace --exclude vibescript-checker-footprint --profile gate --all-targets --no-default-features
+./scripts/cargo test --locked --workspace --doc --all-features
 mkdir -p .cache/check-golden
 python3 scripts/golden.py --observations .cache/check-golden/simd.jsonl
 ./scripts/cargo build --locked --offline --workspace --profile gate --no-default-features --example golden
