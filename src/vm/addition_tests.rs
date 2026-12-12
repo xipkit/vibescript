@@ -2,6 +2,31 @@ use super::*;
 use crate::{CallOptions, Engine, budget::CHUNK};
 
 #[test]
+fn local_addition_reuses_storage_with_a_pending_address() {
+    let script = Engine::new().compile("nil").unwrap();
+    let mut execution =
+        Execution::new(&script, "__main__", &[], &[], CallOptions::default()).unwrap();
+    let ctx = &mut execution.context;
+    let storage = &mut execution.run.as_mut().unwrap().storage;
+    let other = storage.locals.data.len();
+    storage.locals.push(ctx, Some(Value::int(0))).unwrap();
+    storage
+        .addresses
+        .push(ctx, Address::new(Some(other), Value::int(0)))
+        .unwrap();
+
+    let mut buffer = Buffer::with_capacity(ctx, 32).unwrap();
+    buffer.extend(ctx, b"original string value").unwrap();
+    let text = Value::from_bytes(ctx, buffer).unwrap();
+    let original = text.as_bytes().unwrap().as_ptr();
+    let slot = storage.locals.data.len();
+    storage.locals.push(ctx, Some(text.clone())).unwrap();
+    let result = add_local(ctx, storage, slot, text, Value::bytes("!")).unwrap();
+    assert_eq!(result.as_bytes().unwrap(), b"original string value!");
+    assert_eq!(result.as_bytes().unwrap().as_ptr(), original);
+}
+
+#[test]
 fn rejected_additions_preserve_local_buffers() {
     let script = Engine::new().compile("nil").unwrap();
     let text = b"original string value";

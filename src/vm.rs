@@ -4107,7 +4107,8 @@ fn address_guard<'a>(
 }
 
 /// Adds and publishes a local, reusing its buffer when the stack's left
-/// operand is a copy of that value and there are no addresses to refresh.
+/// operand is a copy of that value. Pending addresses are refreshed only
+/// after the addition succeeds.
 fn add_local(
     ctx: &mut CallContext,
     storage: &mut Storage,
@@ -4116,8 +4117,7 @@ fn add_local(
     b: Value,
 ) -> Result<Value> {
     let local = storage.locals.at_mut(slot)?;
-    if storage.addresses.len() == 0
-        && let Some(current) = local
+    if let Some(current) = local
         && match (&current.0, &a.0) {
             (Kind::Array(current), Kind::Array(left)) => Arc::ptr_eq(current, left),
             (Kind::Bytes(current), Kind::Bytes(left)) => {
@@ -4128,6 +4128,7 @@ fn add_local(
     {
         drop(a);
         ops::add(ctx, current, &b)?;
+        storage.addresses.refresh(ctx, slot, current, &[])?;
         return Ok(current.clone());
     }
     let value = ops::binary(ctx, "+", a, b)?;
