@@ -1,7 +1,7 @@
 # Benchmarks
 
 For a broad runtime comparison, run [xipkit bench](xipkit/README.md).
-It checks and times 300 programs, from arithmetic kernels to full kit workflows.
+It checks and times 300 programs, from arithmetic kernels to 10,000-line applications.
 
 ```sh
 python3 scripts/xipkit_bench.py > run.json
