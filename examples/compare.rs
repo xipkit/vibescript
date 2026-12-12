@@ -193,6 +193,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         for name in strings(&case, "notifications")? {
             capabilities.push(support::notification(&name)?);
         }
+        let step_limit = case
+            .get("step_limit")
+            .and_then(Json::as_u64)
+            .unwrap_or(5_000_000);
         let mut options = CallOptions {
             globals,
             capabilities,
@@ -202,7 +206,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or(false),
             accounting: counters,
             limits: Limits {
-                steps: if metered { Some(5_000_000) } else { None },
+                steps: metered.then_some(step_limit),
                 memory_bytes: if metered { Some(64 << 20) } else { None },
                 recursion: 256,
             },

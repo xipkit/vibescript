@@ -1,0 +1,183 @@
+[Synthesis drums bass keys ambience lead
+velocity touch median clip:80:950 hold:4 ramp:200:85
+bend pitch sub:500 smooth:2 clip:-220:220 ramp:50:100
+kick velocity pluck:8 scale:1:2 wave:160 drive:180 high:8 pluck:8 resonate:75:70 add:velocity high:4 gate:60:2 compress:600:4
+snare noise sub:512 high:2 drive:230 resonate:72:37 pluck:16 lag:4 echo:2:22 quantize:32 gate:80:3
+hat noise delta pulse:2:1 pluck:4 high:3 compress:350:6 echo:3:18 scale:1:2
+tom bend hold:8 wave:277 chorus:2 resonate:43:62 adsr:16:1:10 drive:120 lag:6 duck:kick
+rim velocity pulse:8:1 delta resonate:90:35 pluck:8 lag:2 echo:5:16 high:2 gate:90:1
+clap noise pluck:8 high:3 grain:7:165 space:3:67 lag:4 transients:1:6 limit:540:2
+bell pitch hold:8 wave:841 notch:78 resonate:89:16 pluck:16 space:5:58 grain:9:72 duck:tom
+breaks hat add:clap blend:bell:18 transients:2:9 echo:5:34 space:4:74 limit:590:3
+drums kick add:snare blend:hat:24 blend:tom:30 add:rim drive:112 compress:750:5 clip:-1024:1023 blend:breaks:26
+subvoice bend hold:16 scale:1:8 wave:110 smooth:2 adsr:16:2:3 compress:800:3
+growl bend scale:1:4 wave:218 pulse:9:4 drive:240 high:6 resonate:52:44 pluck:8 echo:4:24
+strings subvoice add:growl grain:12:150 notch:145 pluck:12 space:6:45 transients:1:5 smooth:2
+bass growl blend:subvoice:65 adsr:32:1:4 duck:kick drive:135 smooth:2 compress:680:4 blend:strings:24 limit:820:2
+root bend wave:380 adsr:12:2:5 resonate:63:51 drive:145 echo:6:37
+third bend scale:5:4 wave:475 pluck:12 lag:1 chorus:3 high:7 compress:700:2
+fifth bend scale:3:2 wave:570 adsr:12:3:6 echo:3:50 duck:third gate:25:2
+chord root add:third blend:fifth:37 compress:840:3 chorus:2 duck:snare
+hammer noise high:2 pluck:12 scale:3:2 resonate:86:52 echo:1:25 gate:48:1
+celesta hammer wave:795 grain:13:201 adsr:24:1:12 space:7:67 echo:5:43 notch:37
+organ root blend:fifth:51 pulse:7:2 adsr:32:5:8 notch:114 grain:15:86 normalize:520
+pedal organ add:celesta space:11:61 chorus:6 duck:hammer limit:760:4
+keys chord pan:velocity add:hammer drive:130 chorus:4 adsr:24:2:7 high:11 add:pedal compress:740:5
+wind noise sub:495 smooth:4 resonate:32:23 chorus:6 echo:4:55 ramp:70:90
+surf wind spread:4 smooth:3 sub:128 wave:61 pan:wind adsr:32:9:12
+hiss noise high:3 quantize:16 chorus:2 pan:surf duck:drums scale:1:3
+glass wind wave:578 grain:11:33 resonate:70:20 space:9:52 limit:470:3 duck:surf
+ambience surf blend:wind:42 echo:7:43 add:hiss compress:440:2 smooth:2 blend:glass:32 space:6:72
+vibrato velocity scale:1:12 wave:123 smooth:2 scale:1:14 add:bend
+reed vibrato wave:763 drive:198 resonate:87:26 high:3 adsr:16:4:6
+breath hiss gate:28:2 resonate:65:35 pluck:16 echo:2:33 pan:velocity
+brass bend wave:411 fold:780 grain:8:125 transients:2:7 notch:95 drive:213 space:5:67
+lead reed add:breath blend:keys:12 chorus:2 drive:170 duck:drums compress:660:3 blend:brass:30 limit:930:2
+[Equalizer rhythm foundation harmony air melody
+thump drums median smooth:3 high:18 resonate:32:44 normalize:680 compress:520:3 echo:2:12
+attack drums high:2 delta gate:60:3 drive:165 expand:150:40 declick:720
+shell drums resonate:68:52 high:6 allpass:2:43 duck:attack normalize:440 chorus:3
+shimmer drums high:4 sub:attack resonate:92:25 pluck:8 gate:14:3 scale:1:3
+room shell blend:thump:28 echo:9:46 allpass:5:37 smooth:2 duck:drums expand:64:55
+snap attack transients:1:5 notch:135 grain:7:145 compress:400:4 limit:610:3
+booth shell blend:snap:38 space:4:34 notch:88 duck:thump space:8:61
+rhythm thump add:attack blend:shell:35 add:shimmer blend:room:21 high:21 drive:126 compress:670:4 normalize:920 blend:booth:18 transients:2:8
+fundamental bass high:23 smooth:3 normalize:680 resonate:31:72 duck:thump ramp:430:400
+octave bass cross scale:1024:1 high:3 echo:2:35 fold:920 drive:135 normalize:550
+grit bass sub:fundamental drive:250 quantize:32 expand:100:25 gate:40:2 allpass:1:76
+buzz octave blend:grit:56 resonate:71:44 high:3 duck:attack chorus:2 compress:400:6
+hum bass notch:171 notch:129 smooth:4 grain:9:50 expand:65:30 limit:350:2
+foundation fundamental blend:buzz:25 blend:bass:16 high:30 normalize:800 compress:720:4 add:hum transients:2:12 limit:810:4
+piano keys declick:1200 high:8 resonate:57:58 blend:keys:44 compress:590:3 normalize:820
+spark keys delta high:2 pluck:12 drive:185 gate:82:3 duck:attack normalize:540
+body keys smooth:3 high:18 echo:6:28 allpass:3:65 resonate:40:48 expand:120:30
+halo piano chorus:4 blend:spark:32 allpass:6:51 echo:11:45 duck:lead normalize:470
+cabinet body notch:116 space:3:53 transients:2:9 blend:spark:20 space:8:64
+harmony body add:piano blend:halo:20 add:spark compress:720:5 high:14 drive:135 normalize:880 blend:cabinet:33 notch:17 limit:980:3
+rustle ambience high:3 expand:20:25 gate:8:2 chorus:2 normalize:460 duck:drums
+depth ambience median smooth:4 resonate:26:22 echo:8:48 normalize:410 allpass:3:42
+wash depth add:rustle blend:room:14 declick:450 chorus:7 echo:12:30 duck:harmony
+reflections rustle space:4:65 grain:12:118 allpass:3:56 space:8:38 limit:490:3
+air ambience blend:wash:49 high:14 normalize:580 expand:46:50 ramp:260:310 add:reflections notch:60
+presence lead high:4 resonate:80:42 compress:610:3 blend:lead:42 normalize:860
+sibilance lead delta abs mean:3 ramp:420:90 gate:350:2 clip:0:750
+warmth lead median drive:153 resonate:46:53 blend:lead:35 duck:foundation smooth:2 normalize:630
+edge presence high:2 duck:sibilance expand:45:27 declick:770 echo:5:15 normalize:470
+vowel warmth add:presence chorus:2 allpass:1:64 blend:lead:46 compress:640:4
+formant vowel grain:10:89 notch:94 transients:1:7 blend:edge:26 space:3:72
+melody vowel add:edge duck:attack high:15 compress:730:3 normalize:960 blend:formant:37 limit:970:2
+
+[Dynamics percussion low chords bed solo
+transient rhythm delta abs peak:3 ramp:800:140 clip:0:780
+sustain rhythm smooth:3 expand:64:20 drive:140 duck:transient normalize:510
+punch rhythm high:4 gate:165:3 expand:260:40 compress:420:2 declick:810 normalize:800
+crush rhythm compress:150:12 quantize:24 drive:220 echo:2:20 normalize:480
+tail sustain blend:crush:30 echo:6:38 duck:punch allpass:4:63 expand:32:25
+impact punch transients:1:6 grain:9:165 notch:79 space:4:52 limit:730:2
+percussion punch add:sustain blend:crush:14 add:tail compress:730:5 normalize:930 add:impact limit:940:2
+key percussion high:4 abs peak:2 mean:2 ramp:340:90
+rumble foundation smooth:4 expand:75:30 compress:360:6 duck:key declick:480 normalize:590
+pick foundation high:2 add:transient high:5 gate:166:2 compress:420:4 expand:135:50
+parallel foundation drive:195 fold:920 compress:370:3 echo:3:15 duck:pick
+weight foundation meter:7 ramp:370:40
+cab pick notch:125 grain:12:50 space:3:47 duck:weight transients:2:8
+low rumble blend:parallel:24 add:pick blend:foundation:32 duck:punch normalize:800 compress:670:4 blend:cab:36 limit:870:3
+pluckBus harmony delta resonate:76:44 expand:190:21 compress:720:3 duck:key normalize:690
+pad harmony smooth:2 chorus:4 normalize:450 duck:melody ramp:330:260
+releaseBus pad allpass:4:65 echo:9:45 expand:32:55 duck:pluckBus compress:290:5
+spill releaseBus space:6:83 duck:weight grain:10:73 notch:120 limit:480:4
+chords harmony blend:pad:38 add:pluckBus blend:releaseBus:24 duck:low compress:570:3 normalize:800 add:spill transients:2:10
+hiss air high:2 abs smooth:3 peak:6 ramp:300:22 scale:2:1
+floorBus air median expand:60:25 duck:hiss chorus:5 normalize:320
+sidechain chords abs add:key blend:hiss:17 smooth:3 peak:4 ramp:750:65
+space air gate:21:4 echo:7:26 allpass:3:55 normalize:380 duck:sidechain
+envelope space meter:4 peak:3 smooth:2
+noiseFloor floorBus duck:envelope space:9:64 grain:17:47 limit:280:4
+bed floorBus add:space blend:air:34 compress:440:2 duck:melody expand:28:65 add:noiseFloor notch:115 transients:2:6
+breaths melody high:3 sub:pad gate:230:3 compress:470:3 duck:hiss declick:680
+phrases melody smooth:2 abs ramp:320:55 peak:4 gate:95:4
+quiet melody normalize:690 compress:320:4 duck:phrases expand:38:45
+loud melody expand:220:25 blend:breaths:29 compress:580:3 normalize:770
+sibilants breaths high:2 meter:3 peak:2
+presenceBus loud transients:1:7 duck:sibilants notch:26 space:3:83 limit:730:1
+solo loud add:quiet blend:melody:26 duck:punch compress:720:4 high:11 normalize:920 blend:presenceBus:31 limit:960:3
+
+[Stereo left right center surround
+motion chords smooth:3 high:7 wave:93 ramp:250:235 chorus:2
+opposite motion scale:-1:1 lag:1 declick:360 allpass:2:65
+early percussion echo:3:38 high:3 allpass:2:63 duck:solo expand:90:25
+spring early resonate:65:16 echo:6:54 allpass:7:55 high:6 compress:430:3 normalize:660
+plate solo blend:chords:45 echo:11:51 allpass:4:67 allpass:6:35 chorus:3 duck:percussion
+hall bed add:plate smooth:2 echo:13:57 allpass:9:48 duck:solo normalize:620
+stageL early pan:motion blend:spring:30 echo:7:33 allpass:3:62 normalize:540
+stageR spring pan:opposite blend:early:45 echo:5:25 chorus:2 compress:530:3
+wideL hall lag:2 allpass:7:34 pan:opposite add:stageL duck:percussion normalize:650
+wideR plate chorus:5 pan:motion add:stageR blend:hall:26 high:7 normalize:630
+pluckL chords pan:motion chorus:2 high:6 duck:solo expand:47:42
+pluckR chords allpass:2:75 pan:opposite echo:4:14 duck:solo compress:490:3
+delayL solo lag:5 echo:10:44 high:3 duck:solo normalize:470
+delayR delayL lag:5 echo:8:34 allpass:3:56 smooth:2 duck:percussion
+washL bed pan:opposite add:delayL blend:wideL:38 chorus:3 compress:530:2
+washR bed chorus:4 add:delayR pan:motion add:wideR duck:solo normalize:610
+anchor low high:24 smooth:2 duck:percussion normalize:790 compress:660:3
+close solo blend:percussion:47 high:12 expand:73:52 declick:1200 normalize:900
+front close space:3:79 notch:125 blend:anchor:47 transients:2:6 limit:840:2
+center anchor add:close blend:chords:16 compress:820:4 normalize:970 blend:front:21 notch:50
+difference washL sub:washR high:6 allpass:3:57 gate:35:2 compress:620:3
+rearL washL space:9:58 grain:15:113 notch:71 limit:520:4
+rearR washR grain:13:87 space:12:75 duck:anchor transients:2:8
+rear rearL sub:rearR space:5:64 chorus:3 limit:640:3
+surround difference add:hall blend:spring:23 chorus:4 high:9 duck:center normalize:680 add:rear space:6:72
+nearL pluckL add:stageL blend:close:18 compress:580:2 duck:anchor
+nearR pluckR add:stageR blend:close:25 expand:75:55 normalize:680
+returnL nearR space:4:74 grain:7:92 notch:64 duck:nearL limit:500:2
+balL returnL blend:rearL:32 pan:opposite transients:2:9 space:7:51 notch:154
+left center add:nearL blend:washL:35 add:difference high:18 drive:118 normalize:940 add:balL limit:990:3
+returnR nearL grain:8:118 notch:83 space:5:48 duck:nearR transients:1:8
+balR rearR pan:motion add:returnR notch:137 limit:640:2 space:8:65
+right center add:nearR blend:washR:40 sub:difference high:19 compress:850:4 normalize:940 add:balR limit:990:3
+
+[Master pcmL pcmR loudness width overload balance monoLoss dynamics
+mono left blend:right:50 add:center high:24 compress:810:4 normalize:950
+side left sub:right blend:surround:19 high:3 expand:100:45 compress:670:3
+bottom mono smooth:4 resonate:32:49 high:16 normalize:690 duck:side
+top mono delta high:2 gate:160:2 expand:350:30 declick:810 normalize:570
+mid mono sub:bottom sub:top drive:145 compress:590:4 blend:mono:56 normalize:750
+presence top blend:mid:23 resonate:81:33 duck:side compress:500:3 normalize:540
+glue mid add:presence add:bottom blend:mono:34 compress:760:4 high:17 normalize:930
+diffuse surround allpass:4:67 echo:9:32 high:5 duck:glue declick:630
+image side add:diffuse duck:bottom expand:67:43 compress:710:3 normalize:680
+mixL glue add:image blend:left:37 high:21 compress:810:5 declick:1480
+mixR glue sub:image blend:right:31 add:diffuse high:21 normalize:980
+maxL mixL abs peak:3 ramp:1500:80 smooth:2
+maxR mixR abs peak:4 mean:2 ramp:1100:75
+link maxL floor:maxR sub:770 floor:0 scale:2:1 peak:3 ramp:950:50
+preL mixL duck:link normalize:1000 compress:950:8 drive:139
+preR mixR duck:link compress:920:6 normalize:980 drive:141
+repairL preL notch:83 grain:8:98 transients:2:7 duck:maxR limit:980:2
+monitorL repairL blend:mixL:64 space:3:82 notch:131 normalize:910 limit:970:1
+pcmL preL blend:monitorL:20 limit:1010:3 high:28 normalize:1000 scale:32:1 quantize:16 clip:-32768:32767
+repairR preR transients:1:9 notch:64 grain:10:103 limit:970:3
+monitorR mixR blend:repairR:29 duck:maxL notch:138 space:4:67 limit:840:2
+pcmR preR blend:monitorR:20 limit:1010:3 high:30 normalize:990 scale:32:1 quantize:8 clip:-32768:32767
+crest pcmL abs peak:4 scale:1:32
+floorLevel pcmR abs mean:6 scale:1:32 ramp:130:70
+energyL pcmL scale:1:32 notch:165 meter:14 ramp:170:60
+energyR pcmR high:5 scale:1:32 meter:9 peak:3
+shortTerm energyL blend:energyR:50 meter:5 smooth:3
+loudness pcmL blend:pcmR:50 abs scale:1:32 mean:8 blend:floorLevel:27 smooth:3 blend:shortTerm:68
+phase pcmR cross
+decorrelation pcmL sub:pcmR scale:1:64 notch:118 meter:7
+width pcmL sub:pcmR abs scale:1:64 smooth:3 blend:crest:11 blend:decorrelation:50
+overs mixL abs floor:maxR peak:2 meter:4
+overload crest floor:overs floor:maxR bands:650:880:995 streak:3 peak:5
+balance energyL sub:energyR mean:6 ramp:50:40
+correlation pcmL cross scale:phase:1 scale:100:1 smooth:4
+midLevel pcmL blend:pcmR:50 scale:1:32 meter:8
+sideLevel pcmR sub:pcmL scale:1:64 meter:8 peak:4
+monoLoss sideLevel sub:midLevel floor:0 add:correlation smooth:2
+trueL pcmL scale:1:32 grain:8:150 abs peak:4
+trueR pcmR scale:1:32 grain:10:125 abs floor:trueL peak:3
+headroom trueR scale:-1:1 add:1024 ramp:85:190 mean:6
+shortPeak maxL floor:maxR meter:4 sub:loudness abs
+dynamics shortPeak blend:headroom:42 spread:6 mean:3

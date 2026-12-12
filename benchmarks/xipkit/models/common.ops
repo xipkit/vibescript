@@ -1,0 +1,146 @@
+@add amount
+x += {amount}
+
+@sub amount
+x -= {amount}
+
+@scale numerator denominator
+x = x * {numerator} // {denominator}
+
+@clip low high
+x = x.clamp({low}, {high})
+
+@blend other weight
+x = (x * (100 - {weight}) + {other} * {weight}) // 100
+
+@lag count
+{id}_history: array<int> = []
+---
+{id}_history << x
+x = i >= {count} ? {id}_history.fetch(i - {count}) : 0
+
+@delta
+{id}_last = 0
+---
+{id}_change = x - {id}_last
+{id}_last = x
+x = {id}_change
+
+@smooth length
+{id}_average = 0
+---
+if i == 0
+  {id}_average = x
+else
+  {id}_average += (x - {id}_average) // {length}
+end
+x = {id}_average
+
+@mean length
+{id}_window: array<int> = []
+{id}_sum = 0
+---
+{id}_sum += x
+if i >= {length}
+  {id}_sum -= {id}_window.fetch(i - {length})
+end
+{id}_window << x
+x = {id}_sum // (i + 1).clamp(1, {length})
+
+@median
+{id}_older = 0
+{id}_old = 0
+---
+{id}_middle = x
+if i >= 2
+  if {id}_older < {id}_old
+    {id}_middle = x.clamp({id}_older, {id}_old)
+  else
+    {id}_middle = x.clamp({id}_old, {id}_older)
+  end
+end
+{id}_older = {id}_old
+{id}_old = x
+x = {id}_middle
+
+@ramp up down
+{id}_prior = 0
+---
+if i == 0
+  {id}_prior = x
+elsif x > {id}_prior
+  {id}_prior += (x - {id}_prior).clamp(0, {up})
+else
+  {id}_prior -= ({id}_prior - x).clamp(0, {down})
+end
+x = {id}_prior
+
+@peak period
+{id}_peak = 0
+{id}_age = 0
+---
+if {id}_age == 0 || x > {id}_peak
+  {id}_peak = x
+  {id}_age = {period}
+end
+{id}_age -= 1
+x = {id}_peak
+
+@spread width
+{id}_samples: array<int> = []
+---
+{id}_samples << x
+{id}_low = x
+{id}_high = x
+for j in 1..{width}
+  break if i < j
+  {id}_past = {id}_samples.fetch(i - j)
+  {id}_low = {id}_past if {id}_past < {id}_low
+  {id}_high = {id}_past if {id}_past > {id}_high
+end
+x = {id}_high - {id}_low
+
+@abs
+x = -x if x < 0
+
+@floor bound
+x = {bound} if x < {bound}
+
+@cap limit
+x = {limit} if x > {limit}
+
+@streak threshold
+{id}_count = 0
+---
+if x >= {threshold}
+  {id}_count += 1
+else
+  {id}_count = 0
+end
+x = {id}_count
+
+@bands low mid high
+if x < {low}
+  x = 0
+elsif x < {mid}
+  x = 1
+elsif x < {high}
+  x = 2
+else
+  x = 3
+end
+
+@hold duration
+{id}_value = 0
+---
+if i % {duration} == 0
+  {id}_value = x
+end
+x = {id}_value
+
+@select cutoff below above
+if x < {cutoff}
+  x = {below}
+else
+  x = {above}
+end

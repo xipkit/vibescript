@@ -14,14 +14,13 @@ import sys
 import tempfile
 from pathlib import Path
 
-import fixtures
-import json_fixtures
+import xipkit_models
 import xipkit_inputs
 from compare import equal_json
 
 ROOT = Path(__file__).resolve().parents[1]
 SUITE = ROOT / "benchmarks/xipkit"
-# Site fixtures include Time.at formatted in the local zone used by the goldens.
+# Keep time workloads independent of the caller’s environment.
 ZONE = "America/Detroit"
 
 
@@ -29,26 +28,23 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+SIZES = ("small", "medium", "large", "middle", "really-large")
+
+
+def line_count(source):
+    return sum(bool(s.strip()) and not s.lstrip().startswith("#") for s in source.splitlines())
+
+
 def size(source):
-    lines = sum(bool(s.strip()) and not s.lstrip().startswith("#") for s in source.splitlines())
-    return "small" if lines < 20 else "medium" if lines < 350 else "large"
+    lines = line_count(source)
+    for limit, label in zip((20, 350, 1000, 9000), SIZES):
+        if lines < limit:
+            return label
+    return SIZES[-1]
 
 
 def catalog():
     cases = {}
-    for group, factory in [("core", fixtures.benchmark_cases), ("api", json_fixtures.benchmark_cases)]:
-        for case in factory():
-            if case["name"].endswith("/metered"):
-                cases[group + "/" + case["name"].removesuffix("/metered")] = case
-    for case in fixtures.site_benchmark_cases():
-        if case["accounting"]:
-            cases[case["name"].removesuffix(".vibe/metered")] = case
-    for path in (ROOT / "corpus/glue").glob("*/*_test.vibe"):
-        name = path.parent.name
-        cases["glue/" + name] = dict(
-            source=path.read_text(), function="test_" + name, args=[], expected=None,
-            allow_require=True, module_paths=[str(path.parent)],
-        )
     answers = json.loads((SUITE / "answers.json").read_text())
     for group in ("program", "app"):
         for path in (SUITE / group).glob("*.vibe"):
@@ -63,15 +59,9 @@ def catalog():
             if path.stem.startswith("callback_"):
                 case["block_probe"] = True
             cases[name] = case
+    for name, source, data in xipkit_models.workloads():
+        cases[name] = dict(source=source, args=[data], expected=answers[name], step_limit=50_000_000)
     return cases
-
-
-def material(case):
-    """Include all required modules, independent of the checkout location."""
-    inputs = {k: v for k, v in case.items() if k not in ("module_paths", "iterations")}
-    for directory in case.get("module_paths", []):
-        inputs["modules"] = {p.name: p.read_text() for p in sorted(Path(directory).glob("*.vibe"))}
-    return inputs
 
 
 def load():
@@ -86,8 +76,7 @@ def load():
         if name not in available:
             raise ValueError(f"unknown program: {name}")
         case = available[name]
-        inputs = material(case)
-        source = "\n".join(inputs["modules"].values()) if "modules" in inputs else case["source"]
+        source = case["source"]
         if not re.fullmatch(r"[a-z0-9_-]+(,[a-z0-9_-]+)*", tags):
             raise ValueError(f"invalid tags: {name}")
         if name in selected or size(source) != category:
@@ -95,8 +84,8 @@ def load():
         if source in sources:
             raise ValueError(f"duplicate source: {name} and {sources[source]}")
         sources[source] = name
-        fingerprint = digest(json.dumps(inputs, sort_keys=True).encode())
-        metadata = dict(size=category, tags=tags.split(","), sha256=fingerprint)
+        fingerprint = digest(json.dumps(case, sort_keys=True).encode())
+        metadata = dict(size=category, lines=line_count(source), tags=tags.split(","), sha256=fingerprint)
         selected[name] = (dict(case, name=name), metadata)
     return selected
 
@@ -222,10 +211,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument("--validate", action="store_true", help="check answers with the gate profile")
+    actions.add_argument("--source", metavar="ID", help="print the exact Vibescript passed to the compiler")
     actions.add_argument("--list", action="store_true")
     actions.add_argument("--compare", nargs=2, type=Path, metavar=("BEFORE", "AFTER"))
     parser.add_argument("--tag")
-    parser.add_argument("--size", choices=["small", "medium", "large"])
+    parser.add_argument("--size", choices=SIZES)
     parser.add_argument("--match", help="substring of program ID")
     parser.add_argument("--rounds", type=int, default=7)
     parser.add_argument("--target-ms", type=int, default=10)
@@ -245,6 +235,11 @@ def main():
                 and (not args.match or args.match in name)}
     if not selected:
         parser.error("no matching programs")
+    if args.source:
+        if args.source not in selected:
+            parser.error("program not in selection")
+        sys.stdout.write(selected[args.source][0]["source"])
+        return
     if args.list:
         print(json.dumps({name: meta for name, (_, meta) in selected.items()}, indent=2))
         return

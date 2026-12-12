@@ -1,0 +1,344 @@
+@wave speed
+{id}_phase = 0
+---
+{id}_phase = ({id}_phase + {speed} + x) % 4096
+if {id}_phase < 1024
+  x = {id}_phase
+elsif {id}_phase < 3072
+  x = 2048 - {id}_phase
+else
+  x = {id}_phase - 4096
+end
+
+@pulse period width
+{id}_counter = 0
+---
+{id}_counter = ({id}_counter + 1) % {period}
+if {id}_counter < {width}
+  x += 1024
+else
+  x -= 1024
+end
+
+@pluck cycle
+{id}_energy = 0
+---
+if i % {cycle} == 0
+  {id}_energy = 1024
+elsif {id}_energy > 64
+  {id}_energy = {id}_energy * 3 // 4
+else
+  {id}_energy = 0
+end
+x = x * {id}_energy // 1024
+
+@adsr length attack release
+{id}_env = 0
+---
+{id}_beat = i % {length}
+if {id}_beat < {attack}
+  {id}_env = ({id}_beat + 1) * 1024 // {attack}
+elsif {id}_beat >= {length} - {release}
+  {id}_env = 768 * ({length} - {id}_beat - 1) // {release}
+elsif {id}_env > 768
+  {id}_env -= 64
+end
+x = x * {id}_env // 1024
+
+@echo delay feedback
+{id}_tape: array<int> = []
+---
+if i >= {delay}
+  {id}_reflection = {id}_tape.fetch(i - {delay})
+  x += {id}_reflection * {feedback} // 100
+end
+x = x.clamp(-8192, 8192)
+{id}_tape << x
+
+@chorus depth
+{id}_buffer: array<int> = []
+---
+{id}_buffer << x
+{id}_sweep = i % (2 * {depth})
+if {id}_sweep > {depth}
+  {id}_sweep = 2 * {depth} - {id}_sweep
+end
+if i > {id}_sweep
+  x = (2 * x + {id}_buffer.fetch(i - {id}_sweep - 1)) // 3
+end
+
+@high length
+{id}_dc = 0
+---
+{id}_dc += (x - {id}_dc) // {length}
+x -= {id}_dc
+
+@resonate rate damping
+{id}_low = 0
+{id}_band = 0
+---
+{id}_high = x - {id}_low - {id}_band * {damping} // 100
+{id}_band += {id}_high * {rate} // 100
+{id}_low += {id}_band * {rate} // 100
+x = {id}_band.clamp(-4096, 4096)
+
+@drive amount
+x = x * {amount} // 100
+if x > 512
+  x = 1024 - 262144 // x
+elsif x < -512
+  x = -1024 - 262144 // x
+end
+
+@compress threshold ratio
+{id}_level = 0
+---
+{id}_input = x < 0 ? -x : x
+if {id}_input > {id}_level
+  {id}_level = {id}_input
+else
+  {id}_level = (7 * {id}_level + {id}_input) // 8
+end
+if {id}_level > {threshold}
+  {id}_gain = {threshold} + ({id}_level - {threshold}) // {ratio}
+  x = x * {id}_gain // {id}_level
+end
+
+@gate level hold
+{id}_open = 0
+---
+if x > {level} || x < -{level}
+  {id}_open = {hold}
+elsif {id}_open > 0
+  {id}_open -= 1
+else
+  x = 0
+end
+
+@duck side
+{id}_reduction = 0
+---
+{id}_key = {side}
+{id}_key = -{id}_key if {id}_key < 0
+if {id}_key > 256
+  {id}_reduction = {id}_key.clamp(0, 768)
+else
+  {id}_reduction = {id}_reduction * 3 // 4
+end
+x = x * (1024 - {id}_reduction) // 1024
+
+@pan control
+{id}_position = {control}.clamp(-1024, 1024)
+x = x * (1024 + {id}_position) // 2048
+
+@quantize step
+{id}_residual = 0
+---
+{id}_ideal = x + {id}_residual
+x = ({id}_ideal + {step} // 2) // {step} * {step}
+{id}_residual = {id}_ideal - x
+
+@allpass delay coefficient
+{id}_memory: array<int> = []
+---
+{id}_delayed = 0
+if i >= {delay}
+  {id}_delayed = {id}_memory.fetch(i - {delay})
+end
+{id}_feed = x - {id}_delayed * {coefficient} // 100
+{id}_memory << {id}_feed
+x = {id}_delayed + {id}_feed * {coefficient} // 100
+
+@declick tolerance
+{id}_previous = 0
+{id}_slope = 0
+---
+if i > 1
+  {id}_forecast = {id}_previous + {id}_slope
+  {id}_error = x - {id}_forecast
+  if {id}_error > {tolerance}
+    x = {id}_forecast + {tolerance}
+  elsif {id}_error < -{tolerance}
+    x = {id}_forecast - {tolerance}
+  end
+end
+{id}_slope = (x - {id}_previous) // 2
+{id}_previous = x
+
+@expand boundary percent
+{id}_strength = 0
+---
+{id}_magnitude = x < 0 ? -x : x
+if {id}_magnitude > {boundary}
+  {id}_strength = 100
+elsif {id}_magnitude * 2 < {boundary}
+  {id}_strength = ({id}_strength * 3 + {percent}) // 4
+else
+  {id}_strength = (100 + {percent}) // 2
+end
+x = x * {id}_strength // 100
+
+@normalize ceiling
+{id}_max = 1
+{id}_gain = 100
+---
+{id}_sample = x < 0 ? -x : x
+{id}_max = {id}_max * 31 // 32
+if {id}_sample > {id}_max
+  {id}_max = {id}_sample
+end
+if {id}_max > 0
+  {id}_wanted = (100 * {ceiling} // {id}_max).clamp(10, 400)
+  if {id}_wanted < {id}_gain
+    {id}_gain = {id}_wanted
+  else
+    {id}_gain += ({id}_wanted - {id}_gain) // 8
+  end
+end
+x = x * {id}_gain // 100
+
+@fold threshold
+if x > {threshold}
+  x = {threshold} * 2 - x
+elsif x < -{threshold}
+  x = -{threshold} * 2 - x
+end
+x = x.clamp(-{threshold}, {threshold})
+
+@cross
+{id}_last = 0
+---
+{id}_positive = x >= 0
+if {id}_positive && {id}_last < 0
+  {id}_direction = 1
+elsif !{id}_positive && {id}_last >= 0
+  {id}_direction = -1
+else
+  {id}_direction = 0
+end
+{id}_last = x
+x = {id}_direction
+
+@grain width speed
+{id}_ring: array<int> = []
+{id}_cursor = 0
+---
+{id}_ring << x
+if i >= {width}
+  {id}_start = i - {width}
+  {id}_sample = {id}_cursor // 100
+  {id}_part = {id}_cursor % 100
+  {id}_lo = {id}_ring.fetch({id}_start + {id}_sample)
+  {id}_hi = {id}_ring.fetch({id}_start + {id}_sample + 1)
+  {id}_wet = {id}_lo + ({id}_hi - {id}_lo) * {id}_part // 100
+  {id}_edge = {width} - {id}_sample
+  if {id}_edge < 3
+    x += ({id}_wet - x) * {id}_edge // 3
+  elsif {id}_sample < 3
+    x += ({id}_wet - x) * {id}_sample // 3
+  else
+    x = {id}_wet
+  end
+  {id}_cursor = ({id}_cursor + {speed}) % ({width} * 100)
+end
+
+@space size tone
+{id}_tail: array<int> = []
+{id}_dark = 0
+---
+{id}_first = 0
+{id}_second = 0
+{id}_late = 0
+if i >= {size}
+  {id}_first = {id}_tail.fetch(i - {size})
+end
+if i > {size} + 2
+  {id}_second = {id}_tail.fetch(i - {size} - 3)
+end
+if i >= 2 * {size} + 1
+  {id}_late = {id}_tail.fetch(i - 2 * {size} - 1)
+end
+{id}_field = (3 * {id}_first - 2 * {id}_second + {id}_late) // 7
+{id}_dark += ({id}_field - {id}_dark) * {tone} // 100
+{id}_tail << (x + {id}_dark).clamp(-4096, 4096)
+x = x // 3 + {id}_dark
+
+@transients fast slow
+{id}_rise = 0
+{id}_fall = 0
+---
+{id}_power = x < 0 ? -x : x
+{id}_rise += ({id}_power - {id}_rise) // {fast}
+if {id}_power > {id}_fall
+  {id}_fall += ({id}_power - {id}_fall) // {slow}
+else
+  {id}_fall -= ({id}_fall - {id}_power) // (2 * {slow})
+end
+{id}_contrast = {id}_rise - {id}_fall
+if {id}_contrast < 0
+  x = x * 3 // 4
+elsif {id}_contrast > 320
+  x = x * 3 // 2
+else
+  x += x * {id}_contrast // 640
+end
+
+@limit ceiling lookback
+{id}_samples: array<int> = []
+{id}_amount = 1024
+---
+{id}_samples << x
+{id}_highest = {ceiling}
+for j in 0..{lookback}
+  break if j > i
+  {id}_level = {id}_samples.fetch(i - j)
+  {id}_level = -{id}_level if {id}_level < 0
+  if {id}_level > {id}_highest
+    {id}_highest = {id}_level
+  end
+end
+{id}_need = 1024 * {ceiling} // {id}_highest
+if {id}_need < {id}_amount
+  {id}_amount = {id}_need
+else
+  {id}_amount += ({id}_need - {id}_amount) // 4
+end
+if i < {lookback}
+  x = 0
+else
+  x = {id}_samples.fetch(i - {lookback}) * {id}_amount // 1024
+end
+
+@notch tune
+{id}_x1 = 0
+{id}_x2 = 0
+{id}_y1 = 0
+{id}_y2 = 0
+---
+{id}_input = x - {id}_x1 * {tune} // 100 + {id}_x2
+{id}_feedback = (90 * {tune} * {id}_y1 - 8100 * {id}_y2) // 10000
+{id}_x2 = {id}_x1
+{id}_x1 = x
+{id}_y2 = {id}_y1
+{id}_y1 = ({id}_input + {id}_feedback).clamp(-4096, 4096)
+x = {id}_y1
+
+@meter width
+{id}_energy: array<int> = []
+{id}_power = 0
+---
+{id}_square = x * x
+{id}_energy << {id}_square
+{id}_power += {id}_square
+if i >= {width}
+  {id}_power -= {id}_energy.fetch(i - {width})
+end
+{id}_mean = {id}_power // (i + 1).clamp(1, {width})
+{id}_root = 1
+while {id}_root * {id}_root < {id}_mean
+  {id}_root *= 2
+end
+while {id}_root * {id}_root > {id}_mean
+  {id}_root = ({id}_root + {id}_mean // {id}_root) // 2
+end
+x = {id}_root
