@@ -1,4 +1,4 @@
-[Demand baseline wholesale online bufferQty price
+[Demand baseline wholesale online bufferQty price]
 holiday calendarIndex bands:200:550:900 hold:7 scale:9:1
 walkins visitors winsor:9 cycle:7 calendar:7:24 forecast:72 ramp:320:175
 traffic clicks median trend:6 floor:0 blend:clicks:25 cycle:14 winsor:12
@@ -38,7 +38,7 @@ anchor listPrice cycle:7 robust:8 forecast:55 round:5
 floorPrice supplierCost shock:35:15 variance:7 scale:1:500 quantile:8:80 add:325
 price listPrice sub:discount calendar:14:6 floor:375 ramp:120:95 round:5 add:freight sub:promo floor:325 round:5 blend:anchor:20 floor:floorPrice
 
-[Purchasing arrivals express payable reserved requested
+[Purchasing arrivals express payable reserved requested]
 shops baseline cycle:7 trend:7 blend:baseline:65 floor:0
 partners wholesale quantile:5:60 calendar:5:13 winsor:8 forecast:75 floor:0
 digital online forecast:63 trend:4 blend:online:50 clip:0:700
@@ -82,7 +82,7 @@ claims prepaid ledger:rebate money:35 settle:14
 excess vendor sub:prepaid scale:-1:1 facility:600000:8 money:6
 payable urgent add:freight sub:rebate floor:0 round:5 add:fees add:tariff sub:prepaid floor:0 add:claims add:excess
 
-[Inventory sold stock waste backlog invoiceCost costOfSales refunds safetyCost turnover
+[Inventory sold stock waste backlog invoiceCost costOfSales refunds safetyCost turnover]
 standard arrivals bin:270:24 queue:850:4
 overflow arrivals sub:standard floor:0 queue:310:5 deliver:2:4:74
 receiving standard add:overflow dispatch:1000 add:express
@@ -151,7 +151,7 @@ breakage waste variance:7 tail:8:75 robust:9
 floorStock safety add:breakage cap:stock
 safetyCost floorStock scale:unitCost:1 money:1800 amortize:7
 
-[Cash receipts outflows cash tax margin arrears obligations debt expectedLoss floatCost coverageGap stockReserve impairment
+[Cash receipts outflows cash tax margin arrears obligations debt expectedLoss floatCost coverageGap stockReserve impairment]
 basket sold tier:200:460:995:915:855 calendar:7:10 round:5
 discount basket money:500 add:backlog round:10
 net basket sub:discount floor:0
@@ -231,7 +231,7 @@ uncovered loss ledger:insuranceClaim money:45
 stockReserve markdown add:uncovered settle:7
 impairment stockReserve amortize:14 add:loss sub:insuranceClaim floor:0
 
-[Scenarios upside downside reserve exposure rating breach cushion draw severity recovery
+[Scenarios upside downside reserve exposure rating breach cushion draw severity recovery]
 realized receipts sub:outflows sub:obligations
 normal realized winsor:14 trend:7 cycle:14 forecast:82
 trendSales receipts robust:7 cycle:7 trend:8 forecast:60

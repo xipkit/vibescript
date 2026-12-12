@@ -2,8 +2,16 @@
 
 from pathlib import Path
 from textwrap import indent
+from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parents[1] / "benchmarks/xipkit/models"
+
+
+class Stage(NamedTuple):
+    title: str
+    inputs: list[str]
+    outputs: list[str]
+    body: str
 
 
 def operators(domain):
@@ -23,7 +31,8 @@ def pipeline(name, recipe, ops):
     sources = [first]
     setup = []
     grid = first
-    code = [f"x = {first}.fetch(i)"]
+    passes = []
+    code = []
     for number, step in enumerate(steps, 1):
         op, *args = step.split(":")
         parameters, init, loop = ops[op]
@@ -38,24 +47,23 @@ def pipeline(name, recipe, ops):
             setup.append(init.format(**values))
         # A spatial operator reads neighbours from a completed raster.
         if "{grid}" in loop:
-            if len(code) > 1:
+            if code:
+                passes.append((grid, code))
                 grid = values["id"] + "_input"
-                code.extend(["out << x", "end", grid + " = out", "out = []",
-                             f"for i in 0...{grid}.length", f"x = {grid}.fetch(i)"])
+                code = []
             values["grid"] = grid
         code.append(loop.format(**values))
     args = ", ".join(f"{s}: array<int>" for s in sources)
     lines = [f"def self.{name}({args}) -> array<int>", "  out: array<int> = []"]
     lines.extend(indent(block, "  ") for block in setup)
-    lines.append(f"  for i in 0...{first}.length")
-    padding = "    "
-    for block in code:
-        if block == "end":
-            padding = "  "
-        lines.append(indent(block, padding))
-        if block.startswith("for i in "):
-            padding = "    "
-    lines.extend(["    out << x", "  end", "  out", "end"])
+    for source, operations in passes + [(grid, code)]:
+        if source != first:
+            lines.extend([f"  {source} = out", "  out = []"])
+        lines.append(f"  for i in 0...{source}.length")
+        lines.append(f"    x = {source}.fetch(i)")
+        lines.extend(indent(block, "    ") for block in operations)
+        lines.extend(["    out << x", "  end"])
+    lines.extend(["  out", "end"])
     return sources, "\n".join(lines)
 
 
@@ -70,7 +78,9 @@ def record(keys):
 
 def stage(section, ops):
     header, *rows = section.strip().splitlines()
-    title, *outputs = header.split()
+    if not header.endswith("]"):
+        raise ValueError(f"unterminated stage header: {header}")
+    title, *outputs = header[:-1].split()
     inputs, computed, used = [], [], set()
     functions, calls = [], []
     for row in rows:
@@ -85,6 +95,7 @@ def stage(section, ops):
         if name in inputs + computed:
             raise ValueError(f"{title}: duplicate or forward reference to {name}")
         computed.append(name)
+        functions.append("  # " + " ".join(recipe))
         functions.append(indent(function, "  "))
         calls.append(f"    {name} = {title}.{name}({', '.join(sources)})")
     unused = set(computed) - used - set(outputs)
@@ -96,26 +107,27 @@ def stage(section, ops):
              f"  def process -> {title}Result"]
     lines.extend(f'    {k} = @data["{k}"]' for k in inputs)
     lines.extend([*calls, "    " + record(outputs), "  end", "end"])
-    return title, inputs, outputs, "\n".join(lines)
+    return Stage(title, inputs, outputs, "\n".join(lines))
 
 
 def assemble(stages):
-    title, inputs, _, _ = stages[0]
+    title, inputs = stages[0].title, stages[0].inputs
     lines = [shape(title + "Input", inputs)]
     driver = [f"def run(data: {title}Input) -> array<int>", "  report: array<int> = []"]
     prev = None
-    for title, keys, outputs, body in stages:
-        if prev:
-            if set(keys) != set(prev):
-                raise ValueError(f"{title}: mismatched streams {set(keys) ^ set(prev)}")
-            lines.append(f"type {title}Input = {prev_title}Result")
+    for current in stages:
+        title, keys, outputs, body = current
+        if prev is not None:
+            if set(keys) != set(prev.outputs):
+                raise ValueError(f"{title}: mismatched streams {set(keys) ^ set(prev.outputs)}")
+            lines.append(f"type {title}Input = {prev.title}Result")
         lines.append(body)
-        arg = prev_title.lower() if prev else "data"
+        arg = prev.title.lower() if prev else "data"
         var = title.lower()
         driver.append(f"  {var} = {title}Pass.new({arg}).process")
         for k in outputs:
             driver.append(f'  report << fingerprint({var}["{k}"])')
-        prev, prev_title = outputs, title
+        prev = current
     lines.append("""def fingerprint(stream: array<int>) -> int
   assert stream.uniq.length > 1
   code = 1
@@ -135,9 +147,9 @@ def workloads():
                   for section in (ROOT / f"{domain}.flow").read_text().split("[")[1:]]
         for group in [[s] for s in stages] + [stages]:
             standalone = len(group) == 1
-            name = domain + ("_" + group[0][0].lower() if standalone else "")
+            name = domain + ("_" + group[0].title.lower() if standalone else "")
             size = {"atlas": 160, "retail": 224, "mixer": 384}[domain]
-            modulus = 256 if domain == "atlas" and group[0][0] != "Elevation" else 997
+            modulus = 256 if domain == "atlas" and group[0].title != "Elevation" else 997
             data = {key: [(i * (19 + n) + i * i * 7 + 37 * n) % modulus for i in range(size)]
-                    for n, key in enumerate(group[0][1])}
+                    for n, key in enumerate(group[0].inputs)}
             yield "model/" + name, assemble(group), data

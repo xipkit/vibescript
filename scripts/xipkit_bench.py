@@ -14,21 +14,19 @@ import sys
 import tempfile
 from pathlib import Path
 
-import xipkit_models
 import xipkit_inputs
+import xipkit_models
 from compare import equal_json
 
 ROOT = Path(__file__).resolve().parents[1]
 SUITE = ROOT / "benchmarks/xipkit"
 # Keep time workloads independent of the caller’s environment.
 ZONE = "America/Detroit"
+SIZES = ("small", "medium", "large", "middle", "really-large")
 
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
-
-
-SIZES = ("small", "medium", "large", "middle", "really-large")
 
 
 def line_count(source):
@@ -90,6 +88,8 @@ def load():
         fingerprint = digest(json.dumps(case, sort_keys=True).encode())
         metadata = dict(size=category, lines=line_count(source), tags=tags.split(","), sha256=fingerprint)
         selected[name] = (dict(case, name=name), metadata)
+    if missing := available.keys() - selected.keys():
+        raise ValueError(f"unlisted programs: {sorted(missing)}")
     return selected
 
 

@@ -1,4 +1,4 @@
-[Elevation height rock sun slope frost
+[Elevation height rock sun slope frost]
 plate uplift box:2 diffuse:60
 fault uplift gradient:1:-1 abs scale:1:2 clip:0:300
 coast plate add:fault vote:590 box:1
@@ -34,7 +34,7 @@ windward rock light:1:4 patch:45 sub:sun floor:0
 ice snowline add:windward vote:95 patch:150
 frost height sub:sun blend:shade:21 vote:365 diffuse:64 blend:ice:32
 
-[Drainage surface river wetland aquifer flood
+[Drainage surface river wetland aquifer flood]
 rain frost invert scale:1:3 add:slope diffuse:42
 melt frost scale:sun:255 box:1
 pool height basin:5 invert sub:slope clip:0:255
@@ -71,7 +71,7 @@ washed flood flow:61 sub:silt rank:50
 deposits river slope blend:washed:42 patch:50
 surface height sub:silt blend:rock:12 add:melt diffuse:56 add:deposits patch:100
 
-[Cover woodland pasture marsh mineral settlement
+[Cover woodland pasture marsh mineral settlement]
 water river floor:wetland vote:159
 shore water nearest:127:4 scale:50:1 invert
 fertility aquifer blend:shore:35 sub:flood floor:0 box:1
@@ -107,7 +107,7 @@ sites farming sub:marsh floor:0 spreadcost:45 floor:habitat
 villages sites border:98 blend:habitat:71 patch:43
 settlement habitat blend:shore:27 add:fertility vote:115 diffuse:32 blend:villages:41 rank:60
 
-[Routes trail road bridge station access
+[Routes trail road bridge station access]
 town settlement vote:128
 local town nearest:200:3 scale:52:1
 barrier marsh add:mineral clip:0:255 diffuse:35
@@ -147,7 +147,7 @@ driveTime road invert cost:17 add:rampCost spreadcost:22
 commute walkTime cap:driveTime invert patch:71
 access transfer blend:road:37 add:bridge sub:toll diffuse:45 clip:0:255 blend:commute:38 patch:83
 
-[Render red green blue symbols engraving maskPlate
+[Render red green blue symbols engraving maskPlate]
 background access box:2 diffuse:21
 contours background edge:25 blend:trail:18
 hillshade background gradient:1:-1 add:160 clip:0:255
