@@ -1,0 +1,11 @@
+def run -> int
+  extras = 0
+  for i in 1..400
+    bill = money_cents(i * 37 + 5, "USD")
+    portion = bill / 7
+    remainder = bill - portion * 7
+    assert remainder.cents >= 0 && remainder.cents < 7
+    extras += remainder.cents
+  end
+  extras
+end

@@ -1,0 +1,13 @@
+def run -> array<int>
+  expected: hash<string, int> = {}
+  for i in 1..600
+    expected["txn:#{i}"] = 100 + i
+  end
+  incorrect = 0
+  for i in 1..600
+    next if i % 20 == 0
+    amount = expected.delete("txn:#{i}")
+    incorrect += 1 if amount != 100 + i + (i % 27 == 0 ? 1 : 0)
+  end
+  [incorrect, expected.length]
+end

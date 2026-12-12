@@ -1,0 +1,15 @@
+def deliver(id: int) -> int
+  tries = 0
+  begin
+    tries += 1
+    raise "temporary" if tries <= id % 4
+    tries
+  rescue RuntimeError
+    retry if tries < 3
+    -1
+  end
+end
+
+def run -> int
+  (1..200).map { |i| deliver(i) }.sum
+end

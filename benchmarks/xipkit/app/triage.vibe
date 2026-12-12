@@ -1,0 +1,390 @@
+type Owner = { service: string, team: string, critical: bool, budget: int }
+type Window = { service: string, start: int, stop: int }
+type Input = {
+  now: int,
+  owners: array<Owner>,
+  logs: array<string>,
+  maintenance: array<Window>
+}
+type Event = {
+  id: int,
+  at: int,
+  service: string,
+  node: string,
+  level: string,
+  latency: int
+}
+type Alert = {
+  key: string,
+  team: string,
+  opened: int,
+  last: int,
+  errors: int,
+  warnings: int,
+  worst: int,
+  down: bool,
+  acknowledged: bool
+}
+type Resolution = { key: string, elapsed: int, handled: bool }
+type Page = { key: string, channel: string, priority: int, text: string }
+type Trend = { service: string, count: int, p95: int, failed: int }
+
+enum Severity
+  Critical
+  High
+  Normal
+  Low
+end
+
+def parse_event(line: string, pattern: regex) -> Event?
+  fields = line.match(pattern)
+  return nil if fields == nil
+  {
+    at: fields.fetch("at").to_i,
+    level: fields.fetch("level"),
+    service: fields.fetch("service"),
+    node: fields.fetch("node"),
+    latency: fields.fetch("ms").to_i,
+    id: fields.fetch("id").to_i
+  }
+end
+
+def in_window(event: Event, windows: array<Window>) -> bool
+  stamp = event["at"]
+  for window in windows
+    next if window["service"] != event["service"]
+    return true if stamp >= window["start"] && stamp < window["stop"]
+  end
+  false
+end
+
+def key_for(event: Event) -> string
+  "#{event["service"]}/#{event["node"]}"
+end
+
+def new_alert(key: string, owner: Owner, stamp: int) -> Alert
+  {
+    key: key,
+    team: owner["team"],
+    opened: stamp,
+    last: stamp,
+    errors: 0,
+    warnings: 0,
+    worst: 0,
+    down: false,
+    acknowledged: false
+  }
+end
+
+def escalate(alert: Alert, event: Event) -> Alert
+  next_alert = alert
+  next_alert["last"] = event["at"]
+  if event["level"] == "DOWN"
+    next_alert["down"] = true
+    next_alert["errors"] += 1
+  elsif event["level"] == "ERROR"
+    next_alert["errors"] += 1
+  else
+    next_alert["warnings"] += 1
+  end
+  if event["latency"] > alert["worst"]
+    next_alert["worst"] = event["latency"]
+  end
+  next_alert
+end
+
+module Policy
+  def self.severity(alert: Alert, owner: Owner) -> Severity
+    if alert["down"] && owner["critical"]
+      return :critical
+    end
+    if alert["down"] || alert["errors"] >= owner["budget"]
+      return :high
+    end
+    if alert["worst"] > 1500 || alert["errors"] > 0
+      return :normal
+    end
+    :low
+  end
+
+  def self.deadline(level: Severity) -> int
+    case level
+    when Severity::Critical then 300
+    when Severity::High then 600
+    when Severity::Normal then 1800
+    when Severity::Low then 3600
+    end
+  end
+
+  def self.priority(level: Severity) -> int
+    case level
+    when Severity::Critical then 0
+    when Severity::High then 1
+    when Severity::Normal then 2
+    when Severity::Low then 3
+    end
+  end
+
+  def self.channel(team: string, level: Severity, late: bool) -> string
+    return "incident-command" if late && level == Severity::Critical
+    return "#{team}-oncall" if late || level == Severity::Critical
+    return "#{team}-alerts" if level == Severity::High
+    "#{team}-digest"
+  end
+end
+
+def notification(alert: Alert, owner: Owner, now: int) -> Page
+  level = Policy.severity(alert, owner)
+  age = now - alert["opened"]
+  late = age >= Policy.deadline(level)
+  priority = Policy.priority(level)
+  priority -= 1 if late && priority > 0
+  timestamp = Time.at(1700000000 + alert["opened"]).utc.iso8601
+  context = {
+    level: level.name,
+    service: alert["key"],
+    since: timestamp,
+    peak: alert["worst"].to_s,
+    minutes: (age // 60).to_s
+  }
+  message = "{{level}} {{service}} since {{since}} ({{minutes}}m), peak {{peak}}ms"
+  {
+    key: alert["key"],
+    channel: Policy.channel(owner["team"], level, late),
+    priority: priority,
+    text: message.template(context)
+  }
+end
+
+class Inbox
+  @owners: hash<string, Owner> = {}
+  @windows: array<Window>
+  @seen: hash<string, bool> = {}
+  @accepted: array<Event> = []
+  @skipped: hash<string, int> = {}
+
+  def initialize(owners: array<Owner>, @windows: array<Window>)
+    for owner in owners
+      @owners[owner["service"]] = owner
+    end
+  end
+
+  def skip(reason: string)
+    @skipped[reason] = @skipped.fetch(reason, 0) + 1
+  end
+
+  def collect(lines: array<string>)
+    pattern = /^(?<at>\d+) (?<level>WARN|ERROR|DOWN|OK|INFO|ACK) (?<service>[a-z]+)\/(?<node>\d+) latency=(?<ms>\d+) id=(?<id>\d+)$/
+    for line in lines
+      event = parse_event(line, pattern)
+      if event == nil
+        skip("malformed")
+        next
+      end
+      id = event["id"].to_s
+      if @seen.fetch(id, false)
+        skip("duplicate")
+        next
+      end
+      @seen[id] = true
+      if @owners[event["service"]] == nil
+        skip("unrouted")
+        next
+      end
+      if in_window(event, @windows)
+        skip("maintenance")
+        next
+      end
+      @accepted << event
+    end
+    assert @accepted.length + @skipped.values.sum == lines.length
+  end
+
+  def skipped -> hash<string, int>
+    @skipped
+  end
+
+  def events -> array<Event>
+    @accepted.sort_by { |event| event["at"] }
+  end
+
+  def owner(service: string) -> Owner
+    @owners.fetch(service)
+  end
+
+  def trends -> array<Trend>
+    groups = @accepted.group_by { |event| event["service"] }
+    result: array<Trend> = []
+    for service in groups.keys.sort
+      rows = groups.fetch(service)
+      values = rows.map { |row| row["latency"] }.sort
+      rank = (values.length * 95 + 99) // 100
+      errors = rows.count { |row| row["level"] == "DOWN" || row["level"] == "ERROR" }
+      result << {
+        service: service,
+        count: values.length,
+        p95: values.fetch(rank - 1),
+        failed: errors
+      }
+    end
+    result.sort_by { |trend| -trend["failed"] }
+  end
+end
+
+class Incidents
+  @active: hash<string, Alert> = {}
+  @history: array<Resolution> = []
+  @directory: Inbox
+  @opened: int = 0
+  @stale_acks: int = 0
+
+  def initialize(@directory: Inbox)
+  end
+
+  def resolve(key: string, stamp: int)
+    alert = @active.delete(key)
+    return if alert == nil
+    duration_seconds = stamp - alert["opened"]
+    assert duration_seconds >= 0
+    @history << {
+      key: key,
+      elapsed: duration_seconds,
+      handled: alert["acknowledged"]
+    }
+  end
+
+  def acknowledge(key: string)
+    alert = @active[key]
+    if alert == nil
+      @stale_acks += 1
+      return
+    end
+    alert["acknowledged"] = true
+    @active[key] = alert
+  end
+
+  def observe(event: Event)
+    key = key_for(event)
+    level = event["level"]
+    if level == "INFO"
+      return
+    elsif level == "ACK"
+      acknowledge(key)
+    elsif level == "OK"
+      resolve(key, event["at"])
+    else
+      current = @active[key]
+      if current == nil
+        owner = @directory.owner(event["service"])
+        current = new_alert(key, owner, event["at"])
+        @opened += 1
+      end
+      assert current["last"] <= event["at"]
+      @active[key] = escalate(current, event)
+    end
+  end
+
+  def pending(now: int) -> array<Page>
+    pages: array<Page> = []
+    for key in @active.keys.sort
+      alert = @active.fetch(key)
+      next if alert["acknowledged"]
+      service = key.split("/").fetch(0)
+      owner = @directory.owner(service)
+      pages << notification(alert, owner, now)
+    end
+    pages.sort_by { |page| page["priority"] }
+  end
+
+  def resolution_stats -> hash<string, int>
+    closed = @history.length
+    assert @opened == closed + @active.length
+    elapsed = @history.sum { |row| row["elapsed"] }
+    handled = @history.count { |row| row["handled"] }
+    keys = @history.map { |row| row["key"] }.uniq
+    {
+      opened: @opened,
+      active: @active.length,
+      resolved: closed,
+      nodes: keys.length,
+      stale: @stale_acks,
+      handled: handled,
+      mean_seconds: closed == 0 ? 0 : elapsed // closed
+    }
+  end
+
+  def breaches(now: int) -> hash<string, int>
+    counts: hash<string, int> = {}
+    for alert in @active.values
+      next if alert["acknowledged"]
+      service = alert["key"].split("/").fetch(0)
+      owner = @directory.owner(service)
+      level = Policy.severity(alert, owner)
+      wait = now - alert["opened"]
+      next if wait < Policy.deadline(level)
+      team = owner["team"]
+      counts[team] = counts.fetch(team, 0) + 1
+    end
+    counts
+  end
+
+  def handoff -> array<string>
+    rows = @active.values.sort_by { |a| a["opened"] }
+    rows.select { |row| row["acknowledged"] }.map { |row|
+      format("%s %s: %d errors, %d warnings",
+             row["team"], row["key"], row["errors"], row["warnings"])
+    }
+  end
+end
+
+def deliveries(pages: array<Page>) -> array<string>
+  groups = pages.group_by { |page| page["channel"] }
+  messages: array<string> = []
+  for channel in groups.keys.sort
+    ordered = groups.fetch(channel)
+    ordered.each_slice(3) { |batch|
+      lines = batch.map { |page| page["text"] }
+      messages << "#{channel}\n" + lines.join("\n")
+    }
+  end
+  messages
+end
+
+def health_report(trends: array<Trend>) -> string
+  lines = ["service,events,p95_ms,failure_pct"]
+  for trend in trends
+    count = trend["count"]
+    percent = 100.0 * trend["failed"] / count
+    lines << format("%s,%d,%d,%.1f", trend["service"], count, trend["p95"], percent)
+  end
+  lines.join("\n")
+end
+
+def run(raw: string) -> string
+  data = JSON.parse_as(raw, Input)
+  inbox = Inbox.new(data["owners"], data["maintenance"])
+  inbox.collect(data["logs"])
+  incidents = Incidents.new(inbox)
+  for event in inbox.events
+    incidents.observe(event)
+  end
+  now = data["now"]
+  pages = incidents.pending(now)
+  messages = deliveries(pages)
+  stats = incidents.resolution_stats
+  shifts = incidents.handoff
+  assert stats.fetch("active") == shifts.length + pages.length
+  assert pages.map { |page| page["key"] }.uniq.length == pages.length
+  trends = inbox.trends
+  assert trends.sum { |row| row["count"] } + inbox.skipped.values.sum == data["logs"].length
+  JSON.stringify({
+    skipped: inbox.skipped,
+    stats: stats,
+    trends: health_report(trends),
+    handoff: shifts,
+    breaches: incidents.breaches(now),
+    channels: pages.map { |page| page["channel"] }.tally,
+    urgent: pages.count { |page| page["priority"] == 0 },
+    messages: messages
+  })
+end

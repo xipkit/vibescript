@@ -1,0 +1,19 @@
+class Vector
+  getter x: int
+  getter y: int
+
+  def initialize(@x: int, @y: int)
+  end
+
+  def +(other: Vector) -> Vector
+    Vector.new(@x + other.x, @y + other.y)
+  end
+end
+
+def run -> array<int>
+  point = Vector.new(0, 0)
+  for i in 1..300
+    point = point + Vector.new(i, i % 6)
+  end
+  [point.x, point.y]
+end

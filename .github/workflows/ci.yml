@@ -158,6 +158,8 @@ jobs:
         run: |
           mkdir -p .cache/ci-golden
           python3 scripts/golden.py --observations .cache/ci-golden/simd.jsonl
+      - name: Validate xipkit bench answers
+        run: CARGO_HOME="$PWD/.cache/cargo" CARGO_NET_OFFLINE=true python3 scripts/xipkit_bench.py --validate
       - name: Build portable golden harness
         run: ./scripts/cargo build --locked --offline --workspace --profile gate --no-default-features --example golden
       - name: Build portable CLI
@@ -169,7 +171,7 @@ jobs:
       # test_fuzz_checker.py is left to fuzz.yml, which already runs it.
       - name: Test compare, golden and footprint scripts
         working-directory: scripts
-        run: python3 -m unittest test_compare test_golden test_footprint
+        run: python3 -m unittest test_compare test_golden test_footprint test_xipkit_bench
 
   wasi:
     name: WASI

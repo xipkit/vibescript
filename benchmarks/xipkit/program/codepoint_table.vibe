@@ -1,0 +1,9 @@
+def run -> int
+  counts: hash<string, int> = {}
+  ("àz🌏界ä" * 300).each_char { |s|
+    code = s.codepoints.fetch(0).to_s
+    counts[code] = counts.fetch(code, 0) + 1
+  }
+  assert counts.length == 5
+  counts.fetch("30028")
+end

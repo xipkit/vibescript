@@ -16,6 +16,7 @@ fi
 ./scripts/cargo test --locked --workspace --profile gate --all-targets --all-features
 ./scripts/cargo test --locked --workspace --exclude vibescript-checker-footprint --profile gate --all-targets --no-default-features
 ./scripts/cargo test --locked --workspace --doc --all-features
+CARGO_HOME="$PWD/.cache/cargo" CARGO_NET_OFFLINE=true python3 scripts/xipkit_bench.py --validate
 mkdir -p .cache/check-golden
 python3 scripts/golden.py --observations .cache/check-golden/simd.jsonl
 ./scripts/cargo build --locked --offline --workspace --profile gate --no-default-features --example golden
@@ -23,4 +24,4 @@ python3 scripts/golden.py --observations .cache/check-golden/simd.jsonl
 python3 scripts/golden.py --no-build --observations .cache/check-golden/portable.jsonl
 python3 scripts/check-golden-counters .cache/check-golden/simd.jsonl .cache/check-golden/portable.jsonl
 # test_fuzz_checker.py is left to fuzz.yml, which already runs it.
-(cd scripts && python3 -m unittest test_compare test_golden test_footprint)
+(cd scripts && python3 -m unittest test_compare test_golden test_footprint test_xipkit_bench)

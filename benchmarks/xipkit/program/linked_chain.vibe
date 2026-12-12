@@ -1,0 +1,23 @@
+class Node
+  @parent: Node?
+  @value: int
+
+  def initialize(@parent: Node?, @value: int)
+  end
+
+  def sum -> int
+    prev = @parent
+    return @value if prev == nil
+    prev.sum + @value
+  end
+end
+
+def run -> int
+  node = Node.new(nil, 0)
+  total = 0
+  for i in 1..40
+    node = Node.new(node, i)
+    total += node.sum
+  end
+  total
+end

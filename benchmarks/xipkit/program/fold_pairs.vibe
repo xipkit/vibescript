@@ -1,0 +1,10 @@
+def fold_pairs(items: array<int>, &block: (int, int) -> int) -> int
+  acc = 0
+  items.each_cons(2) { |pair| acc += yield(pair.fetch(0), pair.fetch(1)) }
+  acc
+end
+
+def run -> int
+  points = (0..600).map { |i| i * i }
+  fold_pairs(points) { |a, b| b - a }
+end

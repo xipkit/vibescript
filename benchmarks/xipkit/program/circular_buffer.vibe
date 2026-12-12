@@ -1,0 +1,25 @@
+class Window
+  @buffer: array<int> = [0, 0, 0, 0, 0]
+  @index: int = 0
+  getter total: int
+
+  def initialize
+    @total = 0
+  end
+
+  def add(value: int)
+    @total += value - @buffer.fetch(@index)
+    @buffer[@index] = value
+    @index = (@index + 1) % @buffer.length
+  end
+end
+
+def run -> int
+  window = Window.new
+  high = 0
+  for i in 1..800
+    window.add(i * 7 % 23)
+    high = window.total if window.total > high
+  end
+  high
+end

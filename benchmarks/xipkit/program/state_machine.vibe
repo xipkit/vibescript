@@ -1,0 +1,34 @@
+enum Stage
+  Idle
+  Running
+  Paused
+end
+
+class Worker
+  getter stage: Stage
+  getter completed: int
+
+  def initialize
+    @stage = :idle
+    @completed = 0
+  end
+
+  def tick(waiting: bool)
+    if @stage == Stage::Idle
+      @stage = Stage::Running
+    elsif waiting
+      @stage = Stage::Paused
+    else
+      @completed += 1
+      @stage = Stage::Idle
+    end
+  end
+end
+
+def run -> int
+  worker = Worker.new
+  for i in 1..600
+    worker.tick(i % 3 == 0)
+  end
+  worker.completed
+end

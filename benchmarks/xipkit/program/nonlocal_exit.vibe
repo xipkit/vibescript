@@ -1,0 +1,11 @@
+def lookup(rows: array<array<int>>, key: int) -> int
+  rows.each { |row|
+    row.each { |id| return id if id == key }
+  }
+  -1
+end
+
+def run -> int
+  rows = (0...20).map { |r| (0...8).map { |c| r * 8 + c } }
+  (1..180).map { |i| lookup(rows, i) }.sum
+end

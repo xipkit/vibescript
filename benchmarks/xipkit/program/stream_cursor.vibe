@@ -1,0 +1,23 @@
+class Reader
+  @rows: array<int>
+  @index: int = 0
+
+  def initialize(@rows: array<int>)
+  end
+
+  def read -> int?
+    @index += 1
+    @rows[@index - 1]
+  end
+end
+
+def run -> int
+  reader = Reader.new((1..500).map { |n| n * n })
+  sum = 0
+  loop {
+    next_row = reader.read
+    break if next_row == nil
+    sum += next_row
+  }
+  sum
+end

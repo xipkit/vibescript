@@ -1,0 +1,4 @@
+def run -> int
+  items = (1..20).map { |i| i }
+  items.combination(3).select { |group| group.sum == 30 }.length
+end

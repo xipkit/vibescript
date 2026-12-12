@@ -1,0 +1,252 @@
+{
+  "app/close_books": {
+    "entries": 260,
+    "rejected": [
+      "I1: duplicate invoice",
+      "bad: empty order",
+      "R1: duplicate receipt",
+      "unknown: invalid payment"
+    ],
+    "trial": [
+      "allowance,0,22445",
+      "bad debts,22445,0",
+      "cash,40950,0",
+      "deposits,0,492",
+      "discounts,3740,0",
+      "receivable,203409,0",
+      "sales,0,240100",
+      "tax,0,7507"
+    ],
+    "taxes": {
+      "CA": 3952,
+      "DE": 0,
+      "MI": 3555
+    },
+    "aging": {
+      "collections": 40465,
+      "current": 57710,
+      "late": 60718,
+      "overdue": 44516
+    },
+    "realizable": 180964,
+    "actions": [
+      "C0",
+      "C1",
+      "C10",
+      "C11",
+      "C2",
+      "C3",
+      "C4",
+      "C6",
+      "C7",
+      "C8",
+      "C9"
+    ],
+    "reminders": [
+      "Final notice for C3: 477.03 USD",
+      "Final notice for C7: 436.62 USD",
+      "Final notice for C11: 388.86 USD"
+    ],
+    "export_size": 699,
+    "exceptions": {
+      "amount mismatch": 6,
+      "in transit": 9,
+      "unidentified": 1
+    },
+    "suspense": {
+      "amount mismatch": -6,
+      "in transit": -4050,
+      "unidentified": 1900
+    }
+  },
+  "app/fulfillment": {
+    "shipped": 56,
+    "units": 238,
+    "fees": "518.70 USD",
+    "services": {
+      "air": 5760,
+      "courier": 29250,
+      "freight": 1900,
+      "ground": 10720,
+      "local": 4240
+    },
+    "loads": {
+      "central": 3,
+      "east": 2,
+      "west": 2
+    },
+    "inventory": {
+      "central": 46700,
+      "east": 21325,
+      "west": 38175
+    },
+    "restock": 191050,
+    "priority": [
+      {
+        "origin": "west",
+        "sku": "P9",
+        "qty": 16,
+        "cost": 14800
+      },
+      {
+        "origin": "central",
+        "sku": "P9",
+        "qty": 16,
+        "cost": 14800
+      },
+      {
+        "origin": "east",
+        "sku": "P9",
+        "qty": 16,
+        "cost": 14800
+      }
+    ],
+    "delayed": {
+      "P11": 16,
+      "P4": 28,
+      "P9": 64,
+      "P10": 31,
+      "P3": 56,
+      "P5": 28,
+      "P2": 18,
+      "P7": 32,
+      "P0": 18,
+      "P8": 5,
+      "P1": 26,
+      "P6": 31
+    },
+    "exceptions": {
+      "cancelled": 3,
+      "waitlist": 61,
+      "duplicate": 1,
+      "invalid zip": 1
+    },
+    "sheet_bytes": 836,
+    "first": "CENTRAL/O5 air 10210g 5 King St, 48005",
+    "last": "CENTRAL/O108 ground 155g 108 King St, 48108"
+  },
+  "app/triage": {
+    "skipped": {
+      "unrouted": 8,
+      "duplicate": 15,
+      "malformed": 11,
+      "maintenance": 23
+    },
+    "stats": {
+      "opened": 38,
+      "active": 10,
+      "resolved": 28,
+      "nodes": 15,
+      "stale": 29,
+      "handled": 1,
+      "mean_seconds": 2507
+    },
+    "trends": "service,events,p95_ms,failure_pct\nstorage,46,1869,43.5\nweb,48,1918,41.7\napi,47,1885,40.4\njobs,41,1762,46.3\nsearch,29,1861,37.9",
+    "handoff": [
+      "core api/2: 1 errors, 0 warnings"
+    ],
+    "breaches": {
+      "core": 2,
+      "ops": 1
+    },
+    "channels": {
+      "incident-command": 1,
+      "core-oncall": 2,
+      "ops-digest": 3,
+      "core-digest": 1,
+      "data-digest": 2
+    },
+    "urgent": 2,
+    "messages": [
+      "core-digest\nNormal search/1 since 2023-11-15T01:00:35Z (12m), peak 1861ms",
+      "core-oncall\nHigh search/2 since 2023-11-14T23:15:35Z (117m), peak 1721ms\nNormal api/0 since 2023-11-15T00:39:35Z (33m), peak 865ms",
+      "data-digest\nNormal storage/0 since 2023-11-15T01:11:05Z (2m), peak 1359ms\nNormal storage/1 since 2023-11-15T00:44:50Z (28m), peak 1614ms",
+      "incident-command\nCritical jobs/1 since 2023-11-15T00:29:05Z (44m), peak 1367ms",
+      "ops-digest\nNormal jobs/0 since 2023-11-15T00:55:20Z (18m), peak 1112ms\nNormal web/2 since 2023-11-15T00:50:05Z (23m), peak 1968ms\nLow web/1 since 2023-11-15T01:12:45Z (0m), peak 200ms"
+    ]
+  },
+  "program/aging": [
+    676860,
+    555350,
+    507645,
+    585945
+  ],
+  "program/bank_match": [
+    21,
+    30
+  ],
+  "program/byte_checksum": 18035,
+  "program/callback_capture": 1960,
+  "program/callback_recover": 50,
+  "program/callback_transform": 253000,
+  "program/cash_flow": 34600,
+  "program/cast_recovery": 3100,
+  "program/circular_buffer": 76,
+  "program/classify": 200,
+  "program/cleanup": 420,
+  "program/codepoint_table": 300,
+  "program/combinations": 45,
+  "program/commission": 332559,
+  "program/compound": 5257381,
+  "program/consolidate": 185028,
+  "program/currencies": 2257500,
+  "program/decimals": 360900,
+  "program/escape_writer": 12643,
+  "program/escaped_keys": 3200,
+  "program/fold_pairs": 360000,
+  "program/half_even": 30025,
+  "program/host_errors": 40,
+  "program/host_options": 1440,
+  "program/host_sequence": 45150,
+  "program/id_factory": "VIBE-300",
+  "program/identity": 59900,
+  "program/indexer": 8970,
+  "program/journals": 11341,
+  "program/json_bigint": 12880,
+  "program/json_patch": 14522,
+  "program/json_settings": 150,
+  "program/json_union": 5600,
+  "program/linked_chain": 11480,
+  "program/literal_skip": 72000,
+  "program/mail_headers": 125,
+  "program/ndjson": 28125,
+  "program/nested_tree": 42,
+  "program/nonlocal_exit": 12699,
+  "program/offset_search": 67650,
+  "program/optional_block": 160400,
+  "program/optional_join": 1124,
+  "program/packet_builder": 1980,
+  "program/payroll": 19582500,
+  "program/proration": 320720,
+  "program/recipients": 600,
+  "program/redact": 10200,
+  "program/regex_builder": 150,
+  "program/reminders": 179,
+  "program/reserve": 71929,
+  "program/rest_arguments": 59850,
+  "program/retry_budget": 250,
+  "program/returns": -1862900,
+  "program/routes": 1350,
+  "program/safe_navigation": 1120,
+  "program/sample_queue": 15387,
+  "program/search_terms": 400,
+  "program/seating": 420,
+  "program/seeded_walk": 2250,
+  "program/snapshots": 1860,
+  "program/spans": 135450,
+  "program/split_check": 1197,
+  "program/state_machine": 200,
+  "program/statement": "0499|-0002495",
+  "program/stream_cursor": 41791750,
+  "program/substitution": 136800,
+  "program/timezone_offsets": 300,
+  "program/unicode_case": 12000,
+  "program/unicode_words": 600,
+  "program/utc_calendar": 29,
+  "program/valuation": 306801,
+  "program/vector_sum": [
+    45150,
+    750
+  ],
+  "program/weighted_draw": 12602
+}

@@ -1,0 +1,9 @@
+def run -> int
+  book: hash<string, int> = {}
+  for i in 1..300
+    code = i.odd? ? "CAD" : "GBP"
+    amount = money(format("%d.%02d %s", i, i % 100, code))
+    book[amount.currency] = book.fetch(amount.currency, 0) + amount.cents
+  end
+  book.fetch("CAD")
+end

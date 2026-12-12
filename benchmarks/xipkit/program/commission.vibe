@@ -1,0 +1,12 @@
+module Commission
+  LIMIT = 5000
+
+  def self.due(gross: int, *, percent: int = 7) -> int
+    base = gross.clamp(0, LIMIT)
+    base * 3 // 100 + (gross - base) * percent // 100
+  end
+end
+
+def run -> int
+  (0..300).map { |i| Commission.due(i * 123) }.sum
+end

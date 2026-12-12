@@ -1,0 +1,6 @@
+def run -> string
+  rows = (1..499).map { |i| format("%04d|%+08d", i, i.odd? ? -5 * i : i * 11) }
+  lines = rows.join("\n").split("\n")
+  assert lines.length == 499
+  lines.fetch(498)
+end

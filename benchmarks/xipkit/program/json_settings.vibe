@@ -1,0 +1,9 @@
+def run -> int
+  enabled = 0
+  for i in 1..300
+    raw = i.even? ? '{"id":1,"active":true,"old":"x"}' : '{"id":2}'
+    settings = JSON.parse_as(raw, { id: int, active?: bool, ... })
+    enabled += 1 if settings["active"] == true
+  end
+  enabled
+end

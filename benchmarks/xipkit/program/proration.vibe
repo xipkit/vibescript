@@ -1,0 +1,10 @@
+def run -> int
+  charges = 0
+  for contract in 1..10
+    for day in 1..31
+      used = money_cents((1999 + contract) * day + 15, "USD") / 31
+      charges += used.cents
+    end
+  end
+  charges
+end

@@ -1,0 +1,384 @@
+type Line = { sku: string, price: int, qty: int, taxable: bool }
+type Invoice = {
+  id: string,
+  customer: string,
+  issued: int,
+  region: string,
+  lines: array<Line>,
+  discount: int
+}
+type Receipt = { invoice: string, ref: string, cents: int }
+type Deposit = { ref: string, cents: int }
+type Export = {
+  day: int,
+  invoices: array<Invoice>,
+  receipts: array<Receipt>,
+  deposits: array<Deposit>
+}
+type Posting = { ref: string, debit: string, credit: string, amount: int }
+type Charge = { sales: int, tax: int, discount: int, due: int }
+type OpenItem = { invoice: string, customer: string, balance: int, age: int }
+type Variance = { ref: string, expected: int, actual: int, reason: string }
+type Statement = { customer: string, due: int, oldest: int, message: string }
+
+module Pricing
+  def self.tax_rate(region: string) -> int
+    case region
+    when "MI" then 600
+    when "CA" then 725
+    when "DE" then 0
+    else -1
+    end
+  end
+
+  def self.percent(amount: int, points: int) -> int
+    (amount * points + 5000) // 10000
+  end
+
+  def self.validate(invoice: Invoice, day: int)
+    raise "missing customer" if invoice["customer"].empty?
+    raise "bad date" if invoice["issued"] > day
+    raise "empty order" if invoice["lines"].empty?
+    raise "invalid rate" if Pricing.tax_rate(invoice["region"]) < 0
+    discount = invoice["discount"]
+    raise "invalid discount" if discount < 0 || discount > 10000
+    for item in invoice["lines"]
+      raise "unknown sku" if item["sku"].empty?
+      raise "invalid quantity" if item["qty"] <= 0
+      raise "invalid price" if item["price"] < 0
+    end
+  end
+
+  def self.price(invoice: Invoice) -> Charge
+    gross = 0
+    discount = 0
+    taxable = 0
+    for item in invoice["lines"]
+      extended = item["price"] * item["qty"]
+      savings = Pricing.percent(extended, invoice["discount"])
+      gross += extended
+      discount += savings
+      taxable += extended - savings if item["taxable"]
+    end
+    rate = Pricing.tax_rate(invoice["region"])
+    tax = Pricing.percent(taxable, rate)
+    {
+      sales: gross,
+      tax: tax,
+      discount: discount,
+      due: gross - discount + tax
+    }
+  end
+end
+
+class Ledger
+  @entries: array<Posting> = []
+  @balances: hash<string, int> = {}
+
+  def balance(account: string) -> int
+    @balances.fetch(account, 0)
+  end
+
+  def post(ref: string, debit: string, credit: string, amount: int)
+    return if amount == 0
+    assert amount > 0
+    assert debit != credit
+    @entries << { ref: ref, debit: debit, credit: credit, amount: amount }
+    @balances[debit] = balance(debit) + amount
+    @balances[credit] = balance(credit) - amount
+  end
+
+  def bill(ref: string, amounts: Charge)
+    post(ref, "receivable", "sales", amounts["sales"])
+    post(ref, "discounts", "receivable", amounts["discount"])
+    post(ref, "receivable", "tax", amounts["tax"])
+  end
+
+  def receive(ref: string, applied: int, excess: int)
+    post(ref, "cash", "receivable", applied)
+    post(ref, "cash", "deposits", excess)
+  end
+
+  def trial_balance -> array<string>
+    assert @balances.values.sum == 0
+    @balances.keys.sort.map { |account|
+      amount = balance(account)
+      debit = amount > 0 ? amount : 0
+      credit = amount < 0 ? -amount : 0
+      format("%s,%d,%d", account, debit, credit)
+    }
+  end
+
+  def verify
+    by_debit = @entries.group_by { |entry| entry["debit"] }
+    by_credit = @entries.group_by { |entry| entry["credit"] }
+    @balances.keys.each { |account|
+      debits = by_debit.fetch(account, []).sum { |p| p["amount"] }
+      credits = by_credit.fetch(account, []).sum { |p| p["amount"] }
+      assert debits - credits == balance(account), account
+    }
+  end
+
+  def batch_size -> int
+    @entries.length
+  end
+end
+
+class Receivables
+  @day: int
+  @ledger: Ledger
+  @bills: hash<string, Invoice> = {}
+  @charges: hash<string, Charge> = {}
+  @open: hash<string, int> = {}
+  @receipts: hash<string, int> = {}
+  @advances: hash<string, int> = {}
+  @rejected: array<string> = []
+
+  def initialize(@day: int, @ledger: Ledger)
+  end
+
+  def import_invoice(invoice: Invoice)
+    id = invoice["id"]
+    begin
+      raise "duplicate invoice" if @bills[id] != nil
+      Pricing.validate(invoice, @day)
+      amounts = Pricing.price(invoice)
+      @ledger.bill(id, amounts)
+      @bills[id] = invoice
+      @charges[id] = amounts
+      @open[id] = amounts["due"]
+    rescue RuntimeError => error
+      @rejected << "#{id}: #{error.message}"
+    end
+  end
+
+  def import_receipt(payment: Receipt)
+    id = payment["invoice"]
+    ref = payment["ref"]
+    bill = @bills[id]
+    cents = payment["cents"]
+    if @receipts[ref] != nil
+      @rejected << "#{ref}: duplicate receipt"
+      return
+    end
+    if bill == nil || cents <= 0
+      @rejected << "#{ref}: invalid payment"
+      return
+    end
+    customer = bill["customer"]
+    due = @open.fetch(id)
+    applied = cents.clamp(0, due)
+    extra = cents - applied
+    @ledger.receive(ref, applied, extra)
+    @receipts[ref] = cents
+    @open[id] = due - applied
+    if extra > 0
+      @advances[customer] = @advances.fetch(customer, 0) + extra
+    end
+  end
+
+  def rejects -> array<string>
+    @rejected
+  end
+
+  def receipts -> hash<string, int>
+    @receipts
+  end
+
+  def open_items -> array<OpenItem>
+    result: array<OpenItem> = []
+    @open.keys.sort.each { |id|
+      cents = @open.fetch(id)
+      next if cents == 0
+      bill = @bills.fetch(id)
+      result << {
+        invoice: id,
+        customer: bill["customer"],
+        balance: cents,
+        age: @day - bill["issued"]
+      }
+    }
+    result
+  end
+
+  def tax_return -> hash<string, int>
+    regions: hash<string, int> = {}
+    @bills.keys.each { |id|
+      region = @bills.fetch(id)["region"]
+      tax = @charges.fetch(id)["tax"]
+      regions[region] = regions.fetch(region, 0) + tax
+    }
+    assert regions.values.sum == -@ledger.balance("tax")
+    regions
+  end
+
+  def check_totals
+    original = @charges.values.sum { |charge| charge["due"] }
+    applied = @receipts.values.sum - @advances.values.sum
+    assert original == applied + @open.values.sum
+    assert @open.values.sum == @ledger.balance("receivable")
+    assert @receipts.values.sum == @ledger.balance("cash")
+    assert @advances.values.sum == -@ledger.balance("deposits")
+    assert @charges.values.sum { |charge| charge["sales"] } == -@ledger.balance("sales")
+  end
+end
+
+def reconcile(receipts: hash<string, int>, deposits: array<Deposit>) -> array<Variance>
+  bank: hash<string, int> = {}
+  deposits.each { |d|
+    ref = d["ref"]
+    bank[ref] = bank.fetch(ref, 0) + d["cents"]
+  }
+  issues: array<Variance> = []
+  references = receipts.keys.union(bank.keys).sort
+  for ref in references
+    actual = bank.fetch(ref, 0)
+    expected = receipts.fetch(ref, 0)
+    next if expected == actual
+    reason = if actual == 0
+               "in transit"
+             elsif expected == 0
+               "unidentified"
+             else
+               "amount mismatch"
+             end
+    issues << {
+      ref: ref,
+      expected: expected,
+      actual: actual,
+      reason: reason
+    }
+  end
+  variance = issues.sum { |row| row["actual"] - row["expected"] }
+  assert variance == bank.values.sum - receipts.values.sum
+  issues
+end
+
+def age_band(age: int) -> string
+  case age
+  when 0..30 then "current"
+  when 31..60 then "late"
+  when 61..90 then "overdue"
+  else "collections"
+  end
+end
+
+def aging(items: array<OpenItem>) -> hash<string, int>
+  groups = items.group_by { |row| age_band(row["age"]) }
+  result: hash<string, int> = {}
+  for key in groups.keys.sort
+    group = groups.fetch(key)
+    result[key] = group.sum { |row| row["balance"] }
+  end
+  result
+end
+
+def reserve_for_loss(bands: hash<string, int>) -> int
+  rates: hash<string, int> = {
+    current: 50,
+    late: 250,
+    overdue: 1000,
+    collections: 4000
+  }
+  bands.keys.sum { |band|
+    Pricing.percent(bands.fetch(band), rates.fetch(band))
+  }
+end
+
+def reminder(customer: string, balance: int, oldest: int) -> string
+  total = money_cents(balance, "USD")
+  topic = case age_band(oldest)
+          when "collections" then "Final notice"
+          when "overdue" then "Second request"
+          when "late" then "Past due"
+          else "Statement"
+          end
+  "#{topic} for #{customer}: #{total.to_s}"
+end
+
+def statements(items: array<OpenItem>) -> array<Statement>
+  groups = items.group_by { |item| item["customer"] }
+  result: array<Statement> = []
+  for id in groups.keys.sort
+    bills = groups.fetch(id)
+    balance = bills.sum { |item| item["balance"] }
+    oldest = bills.max_by { |item| item["age"] }
+    next if oldest == nil
+    age = oldest["age"]
+    result << {
+      customer: id,
+      due: balance,
+      oldest: age,
+      message: reminder(id, balance, age)
+    }
+  end
+  result.sort_by { |row| -row["due"] }
+end
+
+def credit_holds(rows: array<Statement>) -> array<string>
+  holds: array<string> = []
+  rows.each { |row|
+    overdue = row["oldest"] > 90
+    over_limit = row["due"] > 30000
+    next if !overdue && !over_limit
+    holds << row["customer"]
+  }
+  holds.sort
+end
+
+def collections_file(items: array<OpenItem>) -> string
+  lines = ["customer,invoice,age,balance"]
+  sorted = items.sort_by { |item| -item["age"] }
+  sorted.each { |item|
+    next if item["age"] <= 60
+    lines << format("%s,%s,%d,%d", item["customer"], item["invoice"], item["age"], item["balance"])
+  }
+  lines.join("\n")
+end
+
+def suspense(issues: array<Variance>) -> hash<string, int>
+  totals: hash<string, int> = {}
+  for issue in issues
+    key = issue["reason"]
+    delta = issue["actual"] - issue["expected"]
+    totals[key] = totals.fetch(key, 0) + delta
+  end
+  totals
+end
+
+def run(raw: string) -> string
+  data = JSON.parse_as(raw, Export)
+  ledger = Ledger.new
+  book = Receivables.new(data["day"], ledger)
+  for invoice in data["invoices"]
+    book.import_invoice(invoice)
+  end
+  for payment in data["receipts"]
+    book.import_receipt(payment)
+  end
+  book.check_totals
+  ledger.verify
+  items = book.open_items
+  reports = statements(items)
+  bands = aging(items)
+  reserve = reserve_for_loss(bands)
+  ledger.post("close", "bad debts", "allowance", reserve)
+  outstanding = ledger.balance("receivable")
+  assert bands.values.sum == outstanding
+  assert reports.sum { |row| row["due"] } == outstanding
+  differences = reconcile(book.receipts, data["deposits"])
+  file = collections_file(items)
+  JSON.stringify({
+    entries: ledger.batch_size,
+    rejected: book.rejects,
+    trial: ledger.trial_balance,
+    taxes: book.tax_return,
+    aging: bands,
+    realizable: outstanding - reserve,
+    actions: credit_holds(reports),
+    reminders: reports.first(3).map { |row| row["message"] },
+    export_size: file.length,
+    exceptions: differences.map { |d| d["reason"] }.tally,
+    suspense: suspense(differences)
+  })
+end

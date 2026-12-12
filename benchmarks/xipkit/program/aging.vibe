@@ -1,0 +1,14 @@
+def run -> array<int>
+  buckets = [0, 0, 0, 0]
+  for invoice in 1..400
+    days = invoice % 120
+    bucket = case days
+             when 0..29 then 0
+             when 30..59 then 1
+             when 60..89 then 2
+             else 3
+             end
+    buckets[bucket] = buckets.fetch(bucket) + invoice * 29
+  end
+  buckets
+end

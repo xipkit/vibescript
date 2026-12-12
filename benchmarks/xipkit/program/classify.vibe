@@ -1,0 +1,14 @@
+def label(field: int | string | bool) -> string
+  if field.is_type?(:string)
+    field.strip.downcase
+  elsif field.is_type?(:int)
+    field > 0 ? "up" : "down"
+  else
+    field ? "on" : "off"
+  end
+end
+
+def run -> int
+  fields: array<int | string | bool> = [1, false, " ON ", -3, true]
+  (0...500).map { |i| label(fields.fetch(i % 5)) }.tally.fetch("on")
+end

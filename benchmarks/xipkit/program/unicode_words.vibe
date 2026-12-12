@@ -1,0 +1,4 @@
+def run -> int
+  source = "café 123 Ελληνικά 東京 " * 200
+  source.scan(/\p{L}+/).length
+end

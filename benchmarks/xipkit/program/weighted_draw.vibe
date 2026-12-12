@@ -1,0 +1,9 @@
+def run -> int
+  srand(2026)
+  total = 0
+  2000.times {
+    roll = rand(1..100)
+    total += roll < 5 ? 100 : roll < 30 ? 5 : 1
+  }
+  total
+end

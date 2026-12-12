@@ -1,0 +1,4 @@
+def run -> int?
+  text = "INFO heartbeat ok\n" * 4000 + "ERROR worker-18 crashed"
+  text =~ /ERROR worker-\d+/
+end

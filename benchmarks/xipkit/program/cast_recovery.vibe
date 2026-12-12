@@ -1,0 +1,9 @@
+def run -> int
+  inputs: array<any> = [10, "n/a", 3, false, nil, 21]
+  total = 0
+  for i in 0...600
+    n = inputs.fetch(i % 6).as(int) rescue -1
+    total += n
+  end
+  total
+end

@@ -1,0 +1,10 @@
+def run -> int
+  found = 0
+  for i in 1..150
+    key = "a.#{i}"
+    pattern = Regex.new("^" + Regex.escape(key) + "=[0-9]+$")
+    found += 1 if pattern.match?("a.#{i}=12")
+    found += 1 if pattern.match?("ab#{i}=12")
+  end
+  found
+end

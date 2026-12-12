@@ -1,0 +1,6 @@
+def run -> int
+  row = '{"\u0069d":12,"label":"\uD83D\uDE80","note":"\n\t\\\\"}'
+  packet = "[" + (row + ",") * 199 + row + "]"
+  items = JSON.parse_as(packet, array<{ id: int, label: string, note: string }>)
+  items.sum { |r| r["id"] + r["label"].length + r["note"].length }
+end
