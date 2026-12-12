@@ -75,6 +75,14 @@ jobs:
         run: ./scripts/cargo fetch --locked --manifest-path fuzz/Cargo.toml
       - name: Check fuzz formatting
         run: ./scripts/cargo fmt --manifest-path fuzz/Cargo.toml --check
+      - name: Lint fuzz targets
+        if: matrix.target == 'parser'
+        env:
+          FUZZ_MODE: ${{ matrix.mode }}
+        run: |
+          args=()
+          if [[ "$FUZZ_MODE" == portable ]]; then args+=(--no-default-features); fi
+          ./scripts/cargo clippy --locked --manifest-path fuzz/Cargo.toml "${args[@]}" -- -D warnings
       - name: Fuzz
         env:
           FUZZ_TARGET: ${{ matrix.target }}
