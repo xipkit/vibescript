@@ -149,7 +149,7 @@ def measure(selected, binary, path, args):
         check(case, row)
         name = row.pop("name")
         del row["result_json"]
-        results[name] = dict(selected[name][1], **row, samples_ns=[])
+        results[name] = dict(selected[name][1], **row, samples_ns=[], compile_samples_ns=[])
         case["iterations"] = 3
     print(f"Validated {len(results)} programs", file=sys.stderr)
     if args.validate:
@@ -169,11 +169,13 @@ def measure(selected, binary, path, args):
                 n = max(1, math.ceil(args.target_ms * 1e6 / row["ns_per_call"]))
                 case["iterations"] = result["iterations"] = n
             else:
+                result["compile_samples_ns"].append(row["compile_ns"])
                 result["samples_ns"].append(round(row["ns_per_call"], 2))
         shift = max(1, len(cases) // args.rounds)
         cases = cases[shift:] + cases[:shift]
     for item in results.values():
         item.update(summarize(item["samples_ns"]))
+        item["compile_median_ns"] = statistics.median(item["compile_samples_ns"])
     noisy = sum(item["median_over_min"] > 1.2 for item in results.values())
     print(f"{noisy}/{len(results)} medians > 1.2x best sample", file=sys.stderr)
     return results
@@ -193,6 +195,9 @@ def compare(before, after):
         changes[name] = dict(time_pct=round(pct, 3), max_mad_pct=spread,
                              within_noise=abs(pct) <= 3 * spread,
                              peak_bytes_delta=item["tracked_peak_bytes"] - prev["tracked_peak_bytes"])
+        if "compile_median_ns" in item and prev.get("compile_median_ns"):
+            ratio = item["compile_median_ns"] / prev["compile_median_ns"]
+            changes[name]["compile_pct"] = round(100 * (ratio - 1), 3)
     return dict(sorted(changes.items(), key=lambda pair: -abs(pair[1]["time_pct"])))
 
 

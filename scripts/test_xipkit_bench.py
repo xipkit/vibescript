@@ -76,6 +76,13 @@ class ComparisonTests(unittest.TestCase):
         row.update(bench.summarize([120, 121, 122]))
         self.assertFalse(bench.compare(self.before, self.after)["example"]["within_noise"])
 
+    def test_compile_time_is_separate(self):
+        self.before["programs"]["example"]["compile_median_ns"] = 200
+        self.after["programs"]["example"]["compile_median_ns"] = 150
+        change = bench.compare(self.before, self.after)["example"]
+        self.assertEqual(change["time_pct"], 0)
+        self.assertEqual(change["compile_pct"], -25)
+
     def test_incompatible_runs(self):
         for field in ("sha256", "digest"):
             after = copy.deepcopy(self.after)

@@ -222,7 +222,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &options.globals,
             signature_method.as_ref(),
         )?;
+        let compile_start = Instant::now();
         let script = engine.compile(source)?;
+        let compile_time = compile_start.elapsed();
         let result = script.call(function, &input, options.clone())?;
         let encoding = case
             .get("result_encoding")
@@ -302,6 +304,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if final_output != output {
                 return Err(format!("{name}: timed output differs from validation").into());
             }
+            record.insert("compile_ns".into(), json!(compile_time.as_nanos()));
             record.insert("iterations".into(), json!(n));
             record.insert(
                 "ns_per_call".into(),
