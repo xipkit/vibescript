@@ -10,3 +10,14 @@ updates:
       github-actions:
         patterns:
           - '*'
+  - package-ecosystem: cargo
+    directories:
+      - /
+      - /fuzz
+      - /tests/platforms/wasi
+    schedule:
+      interval: weekly
+    groups:
+      cargo:
+        patterns:
+          - '*'
