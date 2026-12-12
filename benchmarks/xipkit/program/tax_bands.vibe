@@ -1,0 +1,10 @@
+def run -> int
+  tax = 0
+  for i in 1..10000
+    pay = i * 175
+    taxable = (pay - 50000).clamp(0, 200000)
+    extra = (pay - 250000).clamp(0, pay)
+    tax += (taxable * 12 + extra * 22 + 50) // 100
+  end
+  tax
+end

@@ -1,0 +1,6 @@
+def run -> int
+  data = (1..10000).map { |i| i % 13 + 1 }
+  total = 0
+  data.each_slice(5) { |slice| total += slice.reduce(1) { |v, x| v * x } }
+  total
+end

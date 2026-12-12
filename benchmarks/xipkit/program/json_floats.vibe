@@ -1,0 +1,5 @@
+def run -> int
+  samples = (1..18000).map { |n| n * 0.0625 + 0.03125 }
+  parsed = JSON.parse_as(JSON.stringify(samples), array<float>)
+  parsed.sum(0.0).to_i
+end

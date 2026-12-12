@@ -1,6 +1,6 @@
 def run -> int
   srand(1234)
-  entries = (1..1000).map { |i| i }
+  entries = (1..5000).map { |i| i }
   shuffled = entries.shuffle
   assert shuffled.sort == entries
   shuffled.first(30).sum

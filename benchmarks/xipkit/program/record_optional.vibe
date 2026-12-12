@@ -1,0 +1,13 @@
+type Contact = { id: int, email?: string }
+
+def run -> int
+  users: array<Contact> = []
+  for n in 1..2400
+    if n % 3 == 0
+      users << { id: n }
+    else
+      users << { id: n, email: "u#{n}@example.org" }
+    end
+  end
+  users.sum { |r| r.fetch("email", "-").length }
+end

@@ -1,0 +1,7 @@
+type Item = { vendor: { code: string, ... }, price: int, ... }
+
+def run(raw: string) -> int
+  products = JSON.parse_as(raw, array<Item>)
+  grouped = products.group_by { |p| p["vendor"]["code"] }
+  grouped.values.sum { |g| g.map { |p| p["price"] }.max.as(int) }
+end

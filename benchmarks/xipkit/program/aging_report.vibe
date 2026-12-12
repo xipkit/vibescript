@@ -1,0 +1,5 @@
+def run -> int
+  openItems = (1..3500).map { |i| { overdue: i % 180, due: i * 13 } }
+  groups = openItems.group_by { |r| (r["overdue"] // 30).to_s }
+  groups.values.sum { |rows| rows.sum { |r| r["due"] * r["overdue"] } }
+end

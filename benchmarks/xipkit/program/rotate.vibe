@@ -1,0 +1,9 @@
+def run -> int
+  a = (1..450).map { |n| n }
+  score = 0
+  for n in 1..1260
+    a = a.rotate(n)
+    score += a.fetch(0)
+  end
+  score
+end

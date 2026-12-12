@@ -8,5 +8,5 @@ module Commission
 end
 
 def run -> int
-  (0..300).map { |i| Commission.due(i * 123) }.sum
+  (0..4500).map { |i| Commission.due(i * 123) }.sum
 end

@@ -1,0 +1,9 @@
+def factor(n: int, &block: int -> int) -> int
+  return yield(n) if n <= 1
+  yield(n) + factor(n - 1) { |x| x }
+end
+
+def run -> int
+  scale = 3
+  (1..1800).map { |i| factor(i % 17) { |x| x * scale } }.sum
+end

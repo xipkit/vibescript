@@ -1,0 +1,4 @@
+def run -> int
+  hours = (1..6000).map { |n| Time.at(n * 173).utc.strftime("%H") }
+  hours.tally.fetch("12")
+end

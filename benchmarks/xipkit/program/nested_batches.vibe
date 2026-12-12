@@ -1,0 +1,4 @@
+def run -> int
+  pages = (1..520).map { |p| (1..36).map { |j| p * 36 + j } }
+  pages.flatten.as(array<int>).select { |n| n % 7 == 0 }.sum
+end

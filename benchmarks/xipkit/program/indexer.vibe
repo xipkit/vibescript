@@ -12,7 +12,7 @@ end
 
 def run -> int
   scores = Scores.new
-  for i in 0...300
+  for i in 0...2400
     key = "player-#{i % 5}"
     scores[key] = scores[key] + i
   end

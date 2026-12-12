@@ -5,6 +5,6 @@ def fold_pairs(items: array<int>, &block: (int, int) -> int) -> int
 end
 
 def run -> int
-  points = (0..600).map { |i| i * i }
+  points = (0..6500).map { |i| i * i }
   fold_pairs(points) { |a, b| b - a }
 end

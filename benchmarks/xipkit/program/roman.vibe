@@ -1,0 +1,12 @@
+def roman(n: int) -> string
+  return "" if n == 0
+  return "X" + roman(n - 10) if n >= 10
+  return "IX" if n == 9
+  return "V" + roman(n - 5) if n >= 5
+  return "IV" if n == 4
+  "I" + roman(n - 1)
+end
+
+def run -> int
+  (1..4000).map { |i| roman(i % 40).length }.sum
+end

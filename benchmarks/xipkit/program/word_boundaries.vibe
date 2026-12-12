@@ -1,0 +1,3 @@
+def run -> int
+  ("item items item4 subitem item. " * 2300).scan(/\bitem\b/).length
+end

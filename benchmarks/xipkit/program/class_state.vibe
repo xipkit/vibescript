@@ -1,0 +1,27 @@
+enum Light
+  Green
+  Amber
+  Red
+end
+
+class Signal
+  @phase: Light = :green
+
+  def tick -> int
+    if @phase == Light::Green
+      @phase = Light::Amber
+      8
+    elsif @phase == Light::Amber
+      @phase = Light::Red
+      2
+    else
+      @phase = Light::Green
+      6
+    end
+  end
+end
+
+def run -> int
+  signal = Signal.new
+  (1..5300).map { |i| signal.tick }.sum
+end

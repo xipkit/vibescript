@@ -1,0 +1,8 @@
+def run -> int
+  area = 0.0
+  for i in 0...24000
+    x = (i + 0.5) / 24000
+    area += 4.0 / (1.0 + x * x)
+  end
+  (area * 1000000 / 24000).to_i
+end

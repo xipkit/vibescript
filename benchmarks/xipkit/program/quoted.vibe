@@ -1,0 +1,4 @@
+def run -> int
+  text = 'a="one" b="two" c="three"' * 1400
+  text.scan(/"[^"]*"/).length
+end

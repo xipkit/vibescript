@@ -1,6 +1,6 @@
 def run -> int
   groups: hash<string, array<int>> = {}
-  for i in 0...480
+  for i in 0...3840
     key = "shard-#{i % 12}"
     groups[key] = [] if groups[key] == nil
     groups[key] << i

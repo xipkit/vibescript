@@ -1,0 +1,8 @@
+def run -> int
+  count = 0
+  for i in 1..2800
+    m = (i.odd? ? "v2.3" : "v2.3.1").match(/v(\d+)\.(\d+)(\.\d+)?/)
+    count += 1 if m != nil && m[3] != nil
+  end
+  count
+end

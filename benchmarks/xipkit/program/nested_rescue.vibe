@@ -1,0 +1,16 @@
+def run -> int
+  caught = 0
+  for n in 1..3600
+    begin
+      begin
+        raise "retry" if n % 2 == 0
+        raise ArgumentError, "bad"
+      rescue ArgumentError
+        caught += 2
+      end
+    rescue RuntimeError
+      caught += 1
+    end
+  end
+  caught
+end

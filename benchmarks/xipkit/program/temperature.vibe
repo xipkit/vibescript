@@ -1,0 +1,12 @@
+def run -> int
+  heat = 18.0
+  heater = false
+  active = 0
+  for t in 0...19000
+    heater = true if heat < 18.0
+    heater = false if heat > 22.0
+    heat += ((heater ? 50.0 : 6.0) - heat) * 0.02
+    active += 1 if heater
+  end
+  active
+end

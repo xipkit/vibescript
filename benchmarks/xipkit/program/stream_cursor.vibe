@@ -12,7 +12,7 @@ class Reader
 end
 
 def run -> int
-  reader = Reader.new((1..500).map { |n| n * n })
+  reader = Reader.new((1..1000).map { |n| n * n })
   sum = 0
   loop {
     next_row = reader.read

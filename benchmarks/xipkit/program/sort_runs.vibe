@@ -1,0 +1,4 @@
+def run -> int
+  data = (1..7700).map { |n| (n * 577) % 12001 }
+  data.sort.first(2300).sum
+end

@@ -1,0 +1,7 @@
+def run -> int
+  product = 1
+  for i in 2..2100
+    product *= i
+  end
+  product.to_s.chars.sum { |s| s.to_i }
+end

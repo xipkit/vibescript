@@ -1,6 +1,6 @@
 def run -> int
-  subscribers = (1..600).map { |n| "u#{n}" }
-  watchers = (400..800).map { |n| "u#{n}" }
-  muted = (1..200).map { |n| "u#{n * 3}" }
+  subscribers = (1..9000).map { |n| "u#{n}" }
+  watchers = (6000..12000).map { |n| "u#{n}" }
+  muted = (1..3000).map { |n| "u#{n * 3}" }
   subscribers.union(watchers).difference(muted).length
 end

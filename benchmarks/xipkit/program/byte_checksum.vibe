@@ -1,5 +1,5 @@
 def run -> int
-  message = "café🌍\n" * 400
+  message = "café🌍\n" * 2000
   h = 0
   message.each_byte { |b| h = (h * 31 + b) % 65521 }
   h

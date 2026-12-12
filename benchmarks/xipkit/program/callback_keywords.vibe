@@ -1,0 +1,10 @@
+def run -> int
+  total = 0
+  for n in 1..1500
+    blocks.keywords(n, code: n % 17) { |args, opts|
+      total += opts.as(hash<string, int>).fetch("code")
+      total
+    }
+  end
+  total
+end

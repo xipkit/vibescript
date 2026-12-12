@@ -1,0 +1,10 @@
+def run -> int
+  pending: hash<string, int> = {}
+  for n in 1..800
+    pending["T#{n}"] = n * 9
+  end
+  for payment in 1..600
+    pending.delete("T#{payment}")
+  end
+  pending.values.sum
+end

@@ -1,0 +1,11 @@
+def run -> int
+  original = { profile: { id: 42, score: 0 }, edits: 0 }
+  sum = 0
+  for i in 1..8100
+    copy = original
+    copy["profile"]["score"] = i
+    sum += copy["profile"]["score"]
+  end
+  assert original["profile"]["score"] == 0
+  sum
+end

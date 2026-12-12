@@ -1,0 +1,7 @@
+type Entry = { id: int, price: int, ... }
+
+def run(raw: string) -> int
+  rows = JSON.parse_as(raw, array<Entry>)
+  sorted = rows.sort { |a, b| a["price"] <=> b["price"] }
+  sorted.first(200).sum { |e| e["id"] }
+end

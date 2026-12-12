@@ -1,0 +1,12 @@
+def run -> int
+  sum = 0
+  for n in 1..5000
+    a = 65535
+    b = n
+    while b > 0
+      a, b = b, a % b
+    end
+    sum += a
+  end
+  sum
+end

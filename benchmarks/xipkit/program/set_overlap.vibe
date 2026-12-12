@@ -1,0 +1,5 @@
+def run -> int
+  a = (1..13000).map { |n| n * 3 }
+  b = (1..12500).map { |n| n * 2 }
+  a.difference(a.difference(b)).sum
+end

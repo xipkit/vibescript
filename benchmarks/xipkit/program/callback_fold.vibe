@@ -1,0 +1,9 @@
+def run -> int
+  total = 0
+  values = (1..4000).map { |n| n % 11 }
+  blocks.each(values) { |v|
+    total += v.as(int)
+    total
+  }
+  total
+end

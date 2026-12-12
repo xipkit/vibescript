@@ -1,0 +1,25 @@
+class Account
+  getter balance: int
+
+  def initialize(@balance: int)
+  end
+
+  def credit(n: int)
+    @balance += n
+  end
+
+  def transfer(other: Account, amount: int)
+    @balance -= amount
+    other.credit(amount)
+  end
+end
+
+def run -> int
+  debit = Account.new(1000000)
+  credit = Account.new(0)
+  for i in 1..4100
+    debit.transfer(credit, i % 183)
+  end
+  assert debit.balance + credit.balance == 1000000
+  debit.balance
+end

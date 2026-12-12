@@ -1,0 +1,12 @@
+type Interval = { lo: int, hi: int }
+
+module Windows
+  def self.contains?(window: Interval, n: int) -> bool
+    window["lo"] <= n && n < window["hi"]
+  end
+end
+
+def run -> int
+  range = { lo: 13, hi: 51 }
+  (1..7300).select { |i| Windows.contains?(range, i % 73) }.length
+end

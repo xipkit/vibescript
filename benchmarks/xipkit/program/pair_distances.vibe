@@ -1,0 +1,4 @@
+def run -> int
+  points = (1..160).map { |i| i * 7 % 63 }
+  points.combination(2).sum { |p| (p.fetch(0) - p.fetch(1)) ** 2 }
+end

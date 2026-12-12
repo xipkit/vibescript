@@ -1,0 +1,9 @@
+def run -> int
+  cutoff = Time.at(1700000000)
+  active = 0
+  for n in 1..8500
+    candidate = Time.at(1699990000 + n * 3)
+    active += 1 if candidate >= cutoff && candidate < 1.hours.after(cutoff)
+  end
+  active
+end

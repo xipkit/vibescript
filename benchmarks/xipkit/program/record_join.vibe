@@ -1,0 +1,9 @@
+type Bin = { zone: int, count: int }
+
+def run -> int
+  bins: hash<string, Bin> = {}
+  for n in 1..350
+    bins["b#{n}"] = { zone: n % 3, count: n }
+  end
+  (1..12200).map { |i| bins.fetch("b#{i % 350 + 1}")["count"] }.sum
+end

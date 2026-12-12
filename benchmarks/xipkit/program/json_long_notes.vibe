@@ -1,0 +1,7 @@
+def run -> int
+  note = "line\t東京 \"draft\"\n" * 40000
+  json = JSON.stringify({ note: note, size: note.length })
+  copy = JSON.parse_as(json, { note: string, size: int })
+  assert copy["note"] == note
+  json.length
+end

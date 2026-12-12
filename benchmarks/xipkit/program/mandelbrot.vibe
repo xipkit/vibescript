@@ -1,0 +1,15 @@
+def run -> int
+  total = 0
+  for row in 0...32
+    for col in 0...40
+      x = 0.0
+      y = 0.0
+      20.times {
+        break if x * x + y * y > 4.0
+        x, y = x*x - y*y + col * 0.075 - 2.0, 2.0*x*y + row * 0.0625 - 1.0
+        total += 1
+      }
+    end
+  end
+  total
+end

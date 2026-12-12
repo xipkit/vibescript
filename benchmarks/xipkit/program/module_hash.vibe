@@ -1,0 +1,13 @@
+module Fingerprint
+  PRIME = 65521
+
+  def self.update(state: int, char: int) -> int
+    (state * 251 + char) % PRIME
+  end
+end
+
+def run -> int
+  state = 1
+  ("receipt\n" * 1100).each_byte { |b| state = Fingerprint.update(state, b) }
+  state
+end

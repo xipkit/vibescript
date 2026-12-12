@@ -1,0 +1,13 @@
+type Rank = { id: int, score: int }
+
+module Leaderboard
+  def self.order(a: Rank, b: Rank) -> int
+    return a["id"] <=> b["id"] if a["score"] == b["score"]
+    b["score"] <=> a["score"]
+  end
+end
+
+def run -> int
+  data = (1..800).map { |i| { id: i, score: i % 30 } }
+  data.sort { |a, b| Leaderboard.order(a, b) }.first(200).sum { |r| r["id"] }
+end

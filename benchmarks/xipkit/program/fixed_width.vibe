@@ -1,0 +1,3 @@
+def run -> int
+  (1..3000).map { |i| format("%-16s%08d%06x", "R#{i}", i, i * 15) }.join("\n").length
+end

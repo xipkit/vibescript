@@ -1,0 +1,5 @@
+def run -> int
+  epoch = Time.utc(2023, 11, 5)
+  slots = (1..3000).map { |i| (i * 37 % 600).minutes.after(epoch) }
+  slots.sort.fetch(937).utc.strftime("%M").to_i
+end

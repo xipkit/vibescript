@@ -1,0 +1,7 @@
+def run -> int
+  pattern = /#(?<r>..)(?<g>..)(?<b>..)/
+  (1..1600).map { |n|
+    m = pattern.match("#32f5dc")
+    m == nil ? 0 : m.fetch("r").hex + m.fetch("g").hex + m.fetch("b").hex
+  }.sum
+end

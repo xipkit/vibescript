@@ -1,0 +1,193 @@
+[Elevation height rock sun slope frost]
+plate uplift box:2 diffuse:60
+fault uplift gradient:1:-1 abs scale:1:2 clip:0:300
+coast plate add:fault vote:590 box:1
+rangeField plate blend:uplift:35 sub:coast diffuse:115
+ridge rangeField relief:2 scale:1:3 add:plate basin:4
+cut ridge gradient:0:1 abs diffuse:42 floor:0
+bedrock fault blend:ridge:60 add:rangeField cost:95
+crags bedrock relief:1 sub:cut clip:0:240 edge:70
+scree crags vote:120 diffuse:35 sub:cut
+fracture fault slope rank:75 edge:72
+weathered crags flow:45 blend:fracture:31 patch:55 cost:20
+shelf bedrock light:3:-4 add:weathered patch:80 rank:50
+uplands shelf border:160 blend:ridge:52 diffuse:45
+rock bedrock blend:scree:27 add:ridge box:1 blend:uplands:18 patch:110
+valley rock basin:5 invert clip:0:255 diffuse:70
+bench valley edge:75 nearest:90:3 scale:20:1
+trough rock flow:67 blend:valley:40 rank:25 patch:75
+summit rock rank:90 slope border:72
+scarp summit blend:shelf:42 gradient:-1:1 abs patch:80
+peakline shelf warp:153 slope thin:65 blend:scarp:55
+moraine peakline flow:64 warp:80 blend:trough:44 diffuse:35
+height rock sub:bench blend:plate:24 sub:cut diffuse:85 sub:trough add:scarp rank:50 blend:rock:38 blend:moraine:14
+east height horizon:1 blend:valley:15
+north height horizon:-16 gradient:1:0 add:east
+reflected height light:-3:6 blend:east:45 patch:65
+glare height light:5:3 rank:75 blend:reflected:28
+sun height horizon:-1 blend:north:40 diffuse:32 clip:0:255 blend:glare:24
+terrain height slope patch:50 relief:1
+slope height relief:2 blend:fault:18 box:1 blend:terrain:36 warp:72
+shade height horizon:16 invert add:slope vote:205
+snowline height rank:75 gradient:0:-1 abs blend:shade:30 border:100
+windward rock light:1:4 patch:45 sub:sun floor:0
+ice snowline add:windward vote:95 patch:150
+frost height sub:sun blend:shade:21 vote:365 diffuse:64 blend:ice:32
+
+[Drainage surface river wetland aquifer flood]
+rain frost invert scale:1:3 add:slope diffuse:42
+melt frost scale:sun:255 box:1
+pool height basin:5 invert sub:slope clip:0:255
+runoff slope blend:rain:62 add:melt diffuse:90 basin:3
+catchment pool add:runoff sub:sun floor:0 vote:100
+silt rock gradient:1:1 abs blend:runoff:20 cost:37
+retention pool blend:catchment:43 add:rain diffuse:55 sub:silt
+groundwater retention box:2 blend:pool:38 cost:34
+aquifer groundwater sub:melt add:rain diffuse:48 clip:0:255
+drop height gradient:-1:0 add:runoff abs
+stream drop add:retention sub:slope diffuse:37 vote:140
+channel height basin:3 invert mask:stream:90 box:1
+tributary height flow:84 patch:65 floor:runoff
+bed channel blend:tributary:58 rank:75 flow:44
+rapids drop slope add:bed border:115 rank:62
+braid rapids blend:tributary:64 diffuse:81 patch:66
+cuts bed warp:94 gradient:1:-1 abs thin:23
+braided cuts floor:tributary warp:117 rank:60 patch:75
+river channel blend:stream:42 add:melt clip:0:255 diffuse:67 blend:braid:43 rank:50 blend:braided:29
+bank river nearest:135:3 scale:63:1 invert
+delta bank sub:slope add:silt vote:135 diffuse:75
+floodplain height flow:112 blend:bank:35 patch:71
+inlet river border:110 floor:floodplain rank:50
+estuary inlet gradient:1:0 abs blend:groundwater:46 slope
+springs aquifer flow:62 blend:estuary:50 diffuse:34
+wetland aquifer blend:bank:35 add:delta sub:slope vote:128 box:1 add:springs patch:90 blend:inlet:30
+inundation height basin:4 invert add:wetland sub:sun floor:0
+reservoir height flow:100
+spillway reservoir rank:75 blend:river:45 border:105
+watershed height light:3:-1 invert add:spillway patch:65
+exposure watershed sub:slope floor:0 spreadcost:42 rank:75
+flood inundation blend:river:33 add:rain diffuse:82 clip:0:255 blend:exposure:36 patch:72 warp:108
+washed flood flow:61 sub:silt rank:50
+deposits river slope blend:washed:42 patch:50
+surface height sub:silt blend:rock:12 add:melt diffuse:56 add:deposits patch:100
+
+[Cover woodland pasture marsh mineral settlement]
+water river floor:wetland vote:159
+shore water nearest:127:4 scale:50:1 invert
+fertility aquifer blend:shore:35 sub:flood floor:0 box:1
+grade surface relief:1 diffuse:24
+cold surface horizon:-16 invert add:grade diffuse:40
+timber fertility add:aquifer sub:grade sub:cold vote:110
+canopy timber box:2 blend:fertility:28 mask:surface:310
+burn canopy edge:65 sub:shore floor:0 diffuse:70
+stand canopy border:92 patch:120 rank:65
+clearcut burn slope blend:stand:36 vote:132
+saplings timber rank:25 blend:fertility:54 patch:77
+grove saplings sub:clearcut floor:0 border:70 blend:canopy:51
+cluster saplings warp:68 border:90 thin:92
+understory stand add:cluster patch:120 warp:135 blend:grove:53
+woodland canopy sub:burn cap:255 paint:water:128:0 blend:grove:26 patch:75 blend:saplings:31 clip:0:255 blend:understory:28
+meadow grade invert sub:woodland add:fertility vote:156
+orchard surface light:-3:2 add:fertility patch:56 rank:50
+field orchard sub:woodland border:90 blend:meadow:53 diffuse:37
+pasture meadow blend:fertility:24 diffuse:62 paint:flood:202:0 blend:field:37 rank:62 patch:60
+bog flood floor:water blend:shore:37 sub:grade vote:159
+reeds shore patch:87 floor:river flow:58
+mire reeds blend:wetland:58 rank:75 border:152
+marsh bog box:1 floor:wetland paint:river:210:0 blend:mire:28 patch:64 warp:82
+outcrop surface gradient:1:1 abs blend:grade:36
+ore outcrop relief:2 add:cold vote:135
+seam surface gradient:1:-1 abs patch:70 slope
+exposed seam add:outcrop border:109 blend:ore:56 rank:75
+mineral ore blend:outcrop:35 diffuse:58 paint:marsh:136:0 blend:exposed:31 patch:51
+shelter surface horizon:1 invert blend:cold:15 diffuse:65
+habitat pasture add:shelter sub:marsh sub:flood floor:0 box:1
+farming pasture rank:75 add:fertility patch:74
+sites farming sub:marsh floor:0 spreadcost:45 floor:habitat
+villages sites border:98 blend:habitat:71 patch:43
+settlement habitat blend:shore:27 add:fertility vote:115 diffuse:32 blend:villages:41 rank:60
+
+[Routes trail road bridge station access]
+town settlement vote:128
+local town nearest:200:3 scale:52:1
+barrier marsh add:mineral clip:0:255 diffuse:35
+logging woodland edge:64 add:pasture sub:marsh vote:105
+grade mineral relief:1 blend:barrier:38
+track grade blend:local:40 cost:14 add:barrier cost:29
+cut logging border:120 patch:72
+walk local add:grade spreadcost:27 add:marsh cost:12
+detour walk blend:track:60 spreadcost:28 rank:50
+footpath detour invert add:cut vote:154 patch:55
+trail track invert sub:marsh add:logging diffuse:52 clip:0:255 blend:footpath:32
+ford marsh edge:84 blend:settlement:40 vote:130
+toll barrier sub:ford floor:10 add:grade scale:1:4
+east local cost:toll add:grade cost:20
+west local blend:track:42 cost:18 add:marsh diffuse:35
+corridor east cap:west cost:toll invert clip:0:255
+rampCost grade slope patch:61 floor:toll
+trunk local spreadcost:rampCost add:barrier spreadcost:toll
+bypass trunk cap:east rank:50 floor:marsh spreadcost:35
+ring bypass border:126 blend:corridor:58 diffuse:47
+spine ring warp:105 thin:128 spreadcost:42
+junctions corridor border:125 thin:128 blend:spine:28 patch:68
+road corridor blend:trail:33 blend:town:19 blend:ring:25 blend:junctions:23 patch:75 blend:trail:26 clip:0:255
+crossing road mask:marsh:115 floor:ford diffuse:75
+abutment ford border:96 rank:80 blend:road:50
+span marsh gradient:-1:1 abs add:abutment patch:78
+bridge crossing mask:road:100 edge:75 blend:span:54 blend:crossing:30 blend:marsh:31 scale:road:255 patch:90
+junction road edge:120 blend:trail:25 add:town vote:160
+platform junction sub:marsh add:settlement diffuse:37
+crossroads road border:155 floor:junction rank:60
+service town nearest:186:3 scale:55:1 spreadcost:toll invert
+hub service blend:crossroads:50 patch:55 floor:settlement
+station platform vote:152 mask:road:120 blend:hub:37 rank:62
+transfer station nearest:220:4 scale:53:1 invert
+walkTime trail invert spreadcost:23 add:toll spreadcost:42
+driveTime road invert cost:17 add:rampCost spreadcost:22
+commute walkTime cap:driveTime invert patch:71
+access transfer blend:road:37 add:bridge sub:toll diffuse:45 clip:0:255 blend:commute:38 patch:83
+
+[Render red green blue symbols engraving maskPlate]
+background access box:2 diffuse:21
+contours background edge:25 blend:trail:18
+hillshade background gradient:1:-1 add:160 clip:0:255
+shadow access horizon:-1 invert diffuse:45
+light hillshade blend:background:36 sub:shadow floor:0
+casing road nearest:128:1 select:2:215:0
+gravel trail edge:70 blend:trail:41
+stops station nearest:200:2 select:2:255:0
+halo stops edge:128 floor:bridge diffuse:65
+labels station gradient:1:0 abs floor:halo
+symbols labels floor:stops paint:bridge:115:245
+ink contours add:shadow clip:0:255 box:1
+paper light blend:background:62 scale:1:2 add:115 sub:ink clip:0:255
+slopeTone background light:3:2 blend:shadow:18 patch:70
+stipple gravel border:99 blend:contours:62 rank:50
+glow stops box:1 diffuse:45 blend:halo:25
+outline road border:160 floor:symbols patch:66
+shadowEdge casing gradient:0:1 abs add:ink rank:50
+ochre slopeTone palette:51:139:212:255 blend:paper:55 sub:stipple patch:51
+rose ochre blend:glow:27 floor:outline diffuse:52
+accent glow warp:80 slope thin:52
+printed ink invert blend:paper:22 dither
+red paper blend:gravel:30 paint:casing:175:90 paint:road:128:244 paint:stops:240:210 paint:symbols:230:250 blend:rose:22 patch:43 floor:symbols clip:0:255 blend:printed:12 floor:accent
+midTone background rank:50 light:-2:5 blend:access:38
+groves access border:149 blend:midTone:46 patch:46
+moss groves palette:26:78:170:193 floor:light blend:paper:34
+routeTint trail slope rank:66 add:gravel diffuse:56
+mint moss blend:routeTint:28 sub:shadowEdge patch:72
+vegetation groves warp:132 add:midTone clip:0:255 dither
+green paper add:35 blend:access:21 paint:bridge:128:150 paint:labels:125:60 paint:road:170:184 clip:0:255 blend:mint:28 paint:labels:160:120 clip:0:255 blend:vegetation:17
+tint shadowEdge rank:80 blend:shadow:46 light:2:-4
+slate tint palette:64:110:153:224 blend:ink:21 patch:50
+highlight bridge border:110 blend:glow:42 rank:65
+sky slate blend:paper:38 floor:highlight diffuse:37
+flats slate warp:93 blend:tint:32 dither
+blue background invert blend:paper:56 paint:casing:180:67 paint:gravel:165:98 paint:halo:95:171 paint:symbols:210:60 blend:sky:40 patch:46 blend:flats:15
+luma red blend:green:65 blend:blue:13 warp:49
+detail luma slope thin:16 floor:outline
+halftone luma palette:0:75:183:255 dither
+etch detail border:96 blend:stipple:55 rank:60 dither
+engraving halftone sub:etch floor:0 paint:stops:220:255
+margin stops warp:122 edge:90 floor:accent
+maskPlate margin blend:detail:46 patch:65 blend:labels:23 scale:3:4 dither

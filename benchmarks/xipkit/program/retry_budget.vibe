@@ -11,5 +11,5 @@ def deliver(id: int) -> int
 end
 
 def run -> int
-  (1..200).map { |i| deliver(i) }.sum
+  (1..1600).map { |i| deliver(i) }.sum
 end

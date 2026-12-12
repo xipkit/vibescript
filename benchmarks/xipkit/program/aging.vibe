@@ -1,6 +1,6 @@
 def run -> array<int>
   buckets = [0, 0, 0, 0]
-  for invoice in 1..400
+  for invoice in 1..8000
     days = invoice % 120
     bucket = case days
              when 0..29 then 0

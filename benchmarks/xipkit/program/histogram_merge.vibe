@@ -1,0 +1,5 @@
+def run -> int
+  a = (1..5200).map { |i| (i % 100).to_s }.tally
+  b = (1..6400).map { |i| (i % 89).to_s }.tally
+  a.keys.sum { |k| a.fetch(k) * b.fetch(k, 0) }
+end

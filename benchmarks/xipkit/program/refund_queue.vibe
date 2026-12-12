@@ -1,0 +1,9 @@
+def run -> int
+  settled = 0
+  claims: array<int> = []
+  for n in 1..12000
+    claims << n * 35
+    settled += claims.fetch(n - 22) if n > 21 && n % 4 != 0
+  end
+  settled
+end

@@ -1,0 +1,7 @@
+def run -> int
+  pairs: array<[string, int]> = []
+  for n in 1..9500
+    pairs << ["k#{n % 532}", n]
+  end
+  pairs.to_h.values.sum
+end

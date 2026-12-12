@@ -1,0 +1,11 @@
+def run -> int
+  result = 0
+  for i in 1..6000
+    remain = i * 127
+    while remain > 0
+      remain, digit = remain.divmod(36)
+      result += digit
+    end
+  end
+  result
+end

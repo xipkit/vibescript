@@ -1,0 +1,12 @@
+def run -> int
+  annual = 0
+  for asset in 1..1600
+    value = 100000 + asset
+    12.times {
+      charge = (value * 15 + 500) // 1000
+      annual += charge
+      value -= charge
+    }
+  end
+  annual
+end

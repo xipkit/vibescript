@@ -1,0 +1,8 @@
+def run(raw: string) -> int
+  begin
+    JSON.parse(raw + "junk")
+    0
+  rescue
+    JSON.parse_as(raw, array<{ id: int, ... }>).last(1).fetch(0)["id"]
+  end
+end

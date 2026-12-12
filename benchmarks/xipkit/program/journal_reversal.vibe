@@ -1,0 +1,10 @@
+def run -> int
+  trial: hash<string, int> = {}
+  for id in 1..3500
+    key = "branch#{id % 24}"
+    amount = id * 13
+    trial[key] = trial.fetch(key, 0) + amount
+    trial[key] = trial.fetch(key) - amount if id % 5 == 0
+  end
+  trial.values.sum
+end

@@ -1,0 +1,8 @@
+def run -> int
+  totals: hash<string, int> = {}
+  (1..5200).each { |i|
+    key = (i % 8).to_s
+    totals[key] = totals.fetch(key, 0) + i
+  }
+  totals.fetch("5")
+end

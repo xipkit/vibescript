@@ -1,7 +1,7 @@
 def run -> int
   opened = 0
   errors = 0
-  for i in 0...300
+  for i in 0...4500
     begin
       opened += 1
       raise ArgumentError, "invalid" if i % 5 == 0

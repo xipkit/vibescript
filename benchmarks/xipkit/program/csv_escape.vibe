@@ -1,0 +1,4 @@
+def run -> int
+  cells = (1..3800).map { |i| "a,\"b#{i}\"" }
+  cells.map { |s| "\"" + s.gsub("\"", "\"\"") + "\"" }.join(",").length
+end

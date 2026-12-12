@@ -1,0 +1,4 @@
+def run -> int
+  days = (1..4500).map { |i| Time.at(1600000000 + i * 86400).utc.strftime("%a") }
+  days.uniq.length * days.tally.fetch("Fri")
+end

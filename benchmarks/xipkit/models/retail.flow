@@ -1,0 +1,282 @@
+[Demand baseline wholesale online bufferQty price]
+holiday calendarIndex bands:200:550:900 hold:7 scale:9:1
+walkins visitors winsor:9 cycle:7 calendar:7:24 forecast:72 ramp:320:175
+traffic clicks median trend:6 floor:0 blend:clicks:25 cycle:14 winsor:12
+orders walkins split:40 add:holiday round:5 calendar:14:26
+lost stockouts quantile:8:75 scale:1:8 smooth:4 trend:5 clip:0:100
+normal orders sub:holiday add:lost cycle:28 forecast:87 winsor:14
+baseLineTrend normal trend:9 blend:orders:37 calendar:7:12 ramp:80:50
+walkRisk walkins variance:14 scale:1:450 winsor:8 trend:6 forecast:70
+trafficRisk traffic robust:7 variance:10 scale:1:600 quantile:7:60
+deferred lost settle:5 intermittent:27 cycle:14 forecast:61
+coupon orders split:12 calendar:7:35 deliver:1:5:54 intermittent:44
+organic baseLineTrend sub:coupon add:deferred robust:7 cycle:14 trend:6
+baseline baseLineTrend blend:normal:51 floor:12 round:2 blend:organic:32 add:walkRisk cap:1400
+contracts wholesaleLeads hold:5 split:25 quantile:8:62 forecast:93
+repeatBuy contracts lag:7 cycle:14 trend:7 winsor:8 floor:0
+bulk repeatBuy settle:7 intermittent:35 trend:6 buffer:150:4
+wholesale contracts blend:repeatBuy:45 calendar:5:36 add:holiday floor:0 lot:50:12 blend:bulk:19 lot:36:12
+returns traffic split:3 deliver:3:8:73 winsor:7 forecast:68
+carts traffic split:37 add:holiday cycle:7 forecast:70 ramp:170:220
+abandoned carts split:25 quantile:10:55 blend:returns:24 trend:6
+converted carts sub:trafficRisk robust:6 cycle:7 forecast:60 floor:0
+online carts sub:abandoned add:returns floor:0 calendar:7:17 round:3 blend:converted:13 dispatch:650
+combined baseline add:online add:wholesale
+error combined delta abs winsor:9 quantile:14:90 forecast:52
+season combined cycle:7 sub:combined abs quantile:12:80
+spike combined trend:8 sub:baseline floor:0 spread:4 smooth:3
+risk spike tail:12:70 blend:trafficRisk:30 robust:7 forecast:63
+safety combined variance:7 scale:1:130 quantile:8:67 ramp:40:36
+unmet error sub:season scale:-1:1 covenant:0:3 scale:30:1
+bufferQty error add:season blend:spike:34 floor:40 round:12 add:safety blend:risk:25 round:6 add:unmet
+mix online ratio:combined winsor:7 cycle:7 trend:4 clip:0:10000
+discount mix tier:1300:3800:5:3:1 scale:1:90 add:holiday cap:210
+listPrice supplierCost winsor:13 quantile:11:65 add:500 forecast:86 round:25
+freight supplierCost robust:9 cycle:14 quantile:6:70 money:900
+promo discount settle:7 intermittent:33 calendar:14:15 cap:150
+anchor listPrice cycle:7 robust:8 forecast:55 round:5
+floorPrice supplierCost shock:35:15 variance:7 scale:1:500 quantile:8:80 add:325
+price listPrice sub:discount calendar:14:6 floor:375 ramp:120:95 round:5 add:freight sub:promo floor:325 round:5 blend:anchor:20 floor:floorPrice
+
+[Purchasing arrivals express payable reserved requested]
+shops baseline cycle:7 trend:7 blend:baseline:65 floor:0
+partners wholesale quantile:5:60 calendar:5:13 winsor:8 forecast:75 floor:0
+digital online forecast:63 trend:4 blend:online:50 clip:0:700
+requested shops add:partners add:digital round:2
+spikes requested variance:14 scale:1:170 robust:7 forecast:63
+delayed partners settle:5 intermittent:42 buffer:bufferQty:3 lot:24:12
+cover requested quantile:7:80 scale:3:1 add:bufferQty ramp:220:120 add:spikes add:delayed cap:4600
+seasonal requested cycle:14 forecast:77 clip:0:1300 buffer:cover:4
+central seasonal queue:750:5 bin:280:16 deliver:1:3:89
+contract seasonal split:60 lot:150:48 dispatch:620 cap:central bin:300:14
+regular contract deliver:3:6:78 stock:shops:1500
+alternates seasonal split:34 lot:30:12 queue:340:4 bin:130:18
+secondary seasonal sub:contract floor:0 lot:70:18 dispatch:370 floor:alternates cap:seasonal
+spot secondary deliver:1:4:87 stock:digital:900
+shortage requested sub:regular sub:spot floor:0 winsor:9 quantile:5:65
+expedite shortage split:24 buffer:bufferQty:2 lot:45:15 dispatch:220
+critical shortage tail:9:77 robust:6 buffer:120:2 queue:150:3
+priority critical bin:85:9 dispatch:125 deliver:1:2:87
+strike shortage shock:21:58 intermittent:42 buffer:115:3 bin:70:8
+express expedite deliver:1:2:94 blend:priority:32 queue:195:3 floor:strike
+cartons secondary lot:36:6 bin:120:19 queue:210:4
+pallets contract bin:220:16 dispatch:530 deliver:2:4:91
+volumes pallets add:cartons queue:740:5 bin:340:17
+dock contract deliver:3:6:78 add:secondary dispatch:1050 blend:volumes:49
+customs dock split:16 queue:110:7 deliver:3:7:76
+clearance dock split:84 deliver:1:3:88 queue:605:5
+inspection clearance add:customs bin:220:23 queue:700:5
+arrivals dock deliver:1:3:90 blend:inspection:64 dispatch:940
+booked partners add:shops split:39 lot:36:6 queue:365:5
+promised booked deliver:1:4:73 stock:partners:610 quantile:4:55
+reserved partners add:digital split:63 cap:arrivals quantile:3:40 floor:promised cap:arrivals
+whCost contract tier:180:420:480:410:390 round:25
+vendor secondary scale:price:2 add:whCost round:100
+urgent expedite tier:45:125:765:700:630 add:vendor
+freight dock tier:120:550:32:24:19 round:50 calendar:7:23
+rebate contract split:3 scale:55:1 settle:28
+fees express tier:45:125:100:76:52 money:7450 settle:5
+tariff customs scale:price:2 money:625 round:25 amortize:5
+prepaid vendor money:2500 paydown:whCost:7 settle:3
+claims prepaid ledger:rebate money:35 settle:14
+excess vendor sub:prepaid scale:-1:1 facility:600000:8 money:6
+payable urgent add:freight sub:rebate floor:0 round:5 add:fees add:tariff sub:prepaid floor:0 add:claims add:excess
+
+[Inventory sold stock waste backlog invoiceCost costOfSales refunds safetyCost turnover]
+standard arrivals bin:270:24 queue:850:4
+overflow arrivals sub:standard floor:0 queue:310:5 deliver:2:4:74
+receiving standard add:overflow dispatch:1000 add:express
+quality receiving split:5 queue:50:5
+passed quality split:78 deliver:2:5:80 queue:60:4
+damaged quality sub:passed floor:0
+cleared receiving sub:quality add:passed floor:0
+vip reserved cap:requested floor:0
+priority cleared cap:vip
+general cleared sub:priority
+unfilled requested sub:priority floor:0
+regular general split:88
+outlet general sub:regular
+walkDemand unfilled split:83
+pickup unfilled sub:walkDemand
+walkin regular fifo:walkDemand:6
+stale regular spoil:walkDemand:6
+missed walkDemand sub:walkin
+transfers missed split:40 queue:180:3 deliver:1:2:84
+collect pickup add:transfers
+local outlet fifo:collect:9
+oldOutlet outlet spoil:collect:9
+sold priority add:walkin add:local
+pending collect sub:local add:missed sub:transfers floor:0
+waiting pending split:35 stock:local:750
+escalations pending queue:175:4 bin:48:19 deliver:1:3:67
+backlog waiting add:escalations floor:0
+returns sold split:6 deliver:3:9:67
+repair returns split:81 queue:49:5 deliver:1:4:72
+refurb repair bin:12:20 queue:37:4
+donated stale split:27 cap:55
+waste stale sub:donated add:damaged add:oldOutlet
+withdrawn sold add:stale add:oldOutlet
+warehouse cleared ledger:withdrawn
+stock cleared stock:withdrawn:15000 cap:warehouse
+onShelf stock sub:backlog floor:0 cap:1300
+behind stock sub:onShelf floor:0
+lostSales pending intermittent:43 cycle:7 forecast:68 robust:6
+safety lostSales tail:8:72 ramp:55:48 stock:local:450
+storage behind tier:500:1000:4:7:10 settle:7
+carrying onShelf tier:450:950:3:6:11 amortize:7 add:storage
+clearance behind sub:safety floor:0 split:12 lot:25:5 bin:65:13
+liquidated clearance queue:120:5 deliver:1:3:81 fifo:lostSales:12
+returnCost returns tier:45:95:90:70:50 round:25 settle:7
+unitCost payable ratio:receiving scale:1:10000 clip:0:1250
+replacement unitCost robust:6 cycle:7 forecast:47 clip:100:1100
+counter regular average:walkin:replacement
+bulk priority average:priority:unitCost
+retail outlet average:local:unitCost
+slowMoving behind sub:liquidated floor:0 robust:7 cycle:14 forecast:57 floor:0
+markdown slowMoving scale:unitCost:1 money:25 settle:7
+costOfSales counter add:bulk add:retail add:returnCost add:markdown
+disposal waste scale:replacement:1 money:7200 amortize:7
+credit refurb scale:unitCost:1 money:6500 deliver:2:5:60
+salvage liquidated scale:replacement:1 money:4100 settle:7
+shrink waste average:waste:replacement winsor:8 amortize:3
+replacementRisk unitCost variance:14 tail:9:75 scale:1:4 money:60
+invoiceCost payable add:carrying add:disposal add:shrink sub:salvage sub:credit floor:0 add:replacementRisk
+refunds returns scale:945:1 add:returnCost money:9800 deliver:1:4:87
+
+turns sold mean:7 ratio:stock robust:9 cycle:14 forecast:70
+velocity sold quantile:7:60 floor:1
+age stock ratio:velocity scale:1:10000 winsor:7
+turnover turns sub:age floor:0 round:10
+breakage waste variance:7 tail:8:75 robust:9
+floorStock safety add:breakage cap:stock
+safetyCost floorStock scale:unitCost:1 money:1800 amortize:7
+
+[Cash receipts outflows cash tax margin arrears obligations debt expectedLoss floatCost coverageGap stockReserve impairment]
+basket sold tier:200:460:995:915:855 calendar:7:10 round:5
+discount basket money:500 add:backlog round:10
+net basket sub:discount floor:0
+taxable net split:79 round:100
+tax taxable money:625 round:5
+gross net add:tax
+card gross split:61
+wire gross split:26
+immediate gross sub:card sub:wire
+processing card money:280 settle:7
+clearing card deliver:1:3:92
+chargebacks clearing money:175 deliver:10:16:41
+processor clearing sub:processing sub:chargebacks settle:2
+fast wire money:6200 deliver:4:9:78
+slow wire money:3400 deliver:11:19:56
+terms fast add:slow
+overdue wire aging:terms:12
+secondNotice overdue split:47 deliver:5:10:60
+collections secondNotice queue:42000:10 money:8200
+arrears overdue sub:collections floor:0 amortize:7
+writeoff overdue money:6300 settle:14
+receipts immediate add:processor add:terms add:collections sub:refunds
+deposit invoiceCost split:27
+supplier invoiceCost sub:deposit deliver:7:12:86
+available receipts sub:deposit floor:0
+paid supplier paydown:available:9 settle:5
+unpaid supplier aging:paid:7
+lateFees unpaid money:275 settle:7
+rent stock tier:400:1200:6:4:3 add:7200 settle:28
+wages sold tier:350:600:85:122:170 add:18000
+withheld wages money:2175
+benefits wages money:815 amortize:7
+payroll wages sub:withheld settle:7
+remit withheld add:benefits settle:14 paydown:available:3
+loss waste scale:475:1 amortize:14
+remittance tax settle:28
+freight sold tier:250:600:32:28:20 round:100 settle:5
+marketing net money:325 amortize:14
+loyalty net split:2 deliver:7:15:65 money:7600
+capital costOfSales money:350 settle:28
+depreciation capital amortize:70
+insurance stock scale:550:1 money:45 settle:7
+operating rent add:wages add:benefits add:loss add:marketing add:freight add:insurance
+general marketing add:freight add:insurance add:loyalty add:capital
+people payroll add:remit add:rent
+vendors paid add:deposit add:lateFees
+outflows vendors add:people add:general add:remittance
+margin net sub:costOfSales sub:operating sub:refunds sub:processing sub:depreciation sub:writeoff
+liability receipts sub:outflows credit:60000:6 scale:-1:1 floor:0
+overdraft liability balance:0 cap:1200000 money:8
+obligations unpaid add:remittance add:overdraft add:lateFees
+cash receipts sub:outflows sub:overdraft credit:450000:7 balance:160000
+
+receivable wire ledger:terms
+disputed chargebacks ledger:collections money:475 settle:7
+vendorBalance supplier ledger:paid
+accrual wages ledger:payroll
+withholding withheld ledger:remit
+outstanding tax ledger:remittance
+excessFee vendorBalance money:9 settle:7
+financing receipts sub:outflows facility:450000:7
+fallback receipts shock:28:26 sub:people sub:vendors facility:300000:14
+debt financing floor:fallback add:vendorBalance add:accrual add:withholding
+floatCost debt money:8 add:excessFee add:disputed
+uncollected receivable sub:collections floor:0 shock:21:32 aging:terms:7
+delinquent overdue tail:7:75 money:1400
+provision uncollected robust:7 cycle:14 money:2500
+expectedLoss provision add:delinquent add:writeoff
+netCoverage receipts sub:outflows sub:floatCost
+defaults netCoverage covenant:0:4 scale:5000:1
+coverageGap outstanding add:expectedLoss add:defaults add:debt sub:cash
+
+turnRisk turnover covenant:700:5 scale:2500:1
+markdown safetyCost add:turnRisk tail:8:75 round:25
+insuranceClaim loss deliver:7:21:68 money:7200
+uncovered loss ledger:insuranceClaim money:45
+stockReserve markdown add:uncovered settle:7
+impairment stockReserve amortize:14 add:loss sub:insuranceClaim floor:0
+
+[Scenarios upside downside reserve exposure rating breach cushion draw severity recovery]
+realized receipts sub:outflows sub:obligations
+normal realized winsor:14 trend:7 cycle:14 forecast:82
+trendSales receipts robust:7 cycle:7 trend:8 forecast:60
+recoverable arrears intermittent:40 tail:9:65 money:5600
+high receipts quantile:14:85 cycle:7 calendar:28:14 forecast:70 blend:trendSales:44 add:recoverable
+collectionRisk arrears variance:7 scale:1:100000 robust:7 forecast:63
+low receipts quantile:10:25 winsor:8 forecast:40 ramp:50000:180000 sub:collectionRisk floor:0
+expenses outflows amortize:7 winsor:9 trend:6 forecast:63
+vendorRisk obligations robust:7 forecast:78 tail:7:85
+rising expenses cycle:7 variance:9 scale:1:500000 winsor:8
+stress expenses quantile:14:88 add:tax calendar:7:15 round:100 add:rising add:vendorRisk
+savings expenses money:850 amortize:7 settle:5
+optimistic high sub:expenses credit:680000:4 balance:150000 add:savings
+upside optimistic sub:cash trend:5 forecast:76 round:100
+late low split:45 deliver:4:16:52 amortize:4
+pessimistic low split:53 add:late sub:stress credit:200000:14 balance:50000
+overrun stress sub:low floor:0 paydown:receipts:7 tail:10:75
+downside cash sub:pessimistic floor:0 quantile:9:90 add:overrun
+deficit realized scale:-1:1 floor:0 quantile:14:75 peak:5
+dip cash drawdown winsor:12 forecast:89
+liquidity obligations sub:receipts floor:0 intermittent:32 tail:14:70
+runway deficit add:liquidity forecast:75 robust:9 quantile:8:65
+reserve deficit add:dip add:tax add:50000 round:500 floor:runway
+unpaid receipts sub:tax add:arrears split:18 deliver:10:21:62
+risk arrears add:obligations tail:11:80 robust:6 credit:300000:8
+exposure unpaid add:reserve add:downside sub:margin floor:0 add:risk
+ratio margin ratio:receipts winsor:12 median forecast:80
+coverage cash ratio:exposure quantile:7:40 ramp:1800:3500
+change normal delta abs quantile:10:80 scale:1:100
+rating coverage add:ratio sub:change bands:0:1500:4000
+available cash sub:debt sub:coverageGap
+pressure obligations add:floatCost add:expectedLoss add:stockReserve add:impairment
+debtService receipts sub:outflows ratio:pressure robust:7 forecast:58
+cashRule available ratio:pressure covenant:12000:3
+incomeRule debtService covenant:1300:5
+breach cashRule floor:incomeRule peak:5
+slowdown receipts shock:35:21 sub:outflows facility:500000:9
+supplyCut receipts sub:stress sub:floatCost facility:250000:13
+creditLoss receipts shock:42:35 sub:expectedLoss sub:expenses facility:350000:17
+draw slowdown floor:supplyCut floor:creditLoss sub:debt floor:0
+forecastLoss draw tail:14:77 add:expectedLoss robust:8 amortize:7
+cuts expenses money:1900 settle:7 paydown:receipts:4
+cushion reserve add:cuts sub:forecastLoss sub:coverageGap
+warning cushion covenant:0:3 add:breach
+cutoff warning streak:2 peak:14
+severity forecastLoss ratio:reserve add:cutoff bands:500:2500:7500 floor:breach
+remedy receipts sub:expenses add:cuts credit:120000:11 balance:0
+recovery remedy sub:draw trend:8 robust:6 forecast:71 round:100

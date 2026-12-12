@@ -1,0 +1,629 @@
+@trend period
+{id}_observations: array<int> = []
+---
+{id}_observations << x
+{id}_sum = 0
+{id}_moment = 0
+{id}_n = (i + 1).clamp(1, {period})
+for j in 0...{id}_n
+  {id}_past = {id}_observations.fetch(i - j)
+  {id}_sum += {id}_past
+  {id}_moment += j * {id}_past
+end
+if {id}_n > 1
+  {id}_center = {id}_sum // {id}_n
+  {id}_cross = 2 * {id}_moment - ({id}_n - 1) * {id}_sum
+  x = {id}_center - 3 * {id}_cross // ({id}_n * ({id}_n - 1))
+end
+
+@forecast damping
+{id}_level = 0
+{id}_trend = 0
+---
+if i == 0
+  {id}_level = x
+else
+  {id}_old = {id}_level
+  {id}_prediction = {id}_level + {id}_trend
+  if x > {id}_prediction
+    {id}_level = (2 * x + {id}_prediction) // 3
+  else
+    {id}_level = (x + 2 * {id}_prediction) // 3
+  end
+  {id}_trend = (3 * {id}_trend + {id}_level - {id}_old) // 4
+  {id}_trend = {id}_trend * {damping} // 100
+end
+x = {id}_level + {id}_trend
+
+@cycle period
+{id}_season: array<int> = []
+{id}_base = 0
+---
+{id}_slot = i % {period}
+if i == 0
+  {id}_base = x
+end
+{id}_base += (x - {id}_base) // {period}
+{id}_deviation = x - {id}_base
+if i < {period}
+  {id}_season << {id}_deviation
+else
+  {id}_prior = {id}_season.fetch({id}_slot)
+  {id}_season[{id}_slot] = (2 * {id}_prior + {id}_deviation) // 3
+  x = {id}_base + {id}_prior
+end
+
+@winsor width
+{id}_history: array<int> = []
+---
+{id}_history << x
+if i >= {width}
+  {id}_recent: array<int> = []
+  for j in 1..{width}
+    {id}_recent << {id}_history.fetch(i - j)
+  end
+  {id}_sorted = {id}_recent.sort
+  {id}_lower = {id}_sorted.fetch({width} // 4)
+  {id}_upper = {id}_sorted.fetch(3 * {width} // 4)
+  {id}_margin = {id}_upper - {id}_lower
+  x = x.clamp({id}_lower - {id}_margin, {id}_upper + {id}_margin)
+end
+
+@quantile width pct
+{id}_queue: array<int> = []
+---
+{id}_queue << x
+{id}_size = (i + 1).clamp(1, {width})
+{id}_sorted: array<int> = []
+for j in 0...{id}_size
+  {id}_sorted << {id}_queue.fetch(i - j)
+end
+{id}_rank = ({id}_size - 1) * {pct}
+{id}_lower = {id}_rank // 100
+{id}_ordered = {id}_sorted.sort
+x = {id}_ordered.fetch({id}_lower)
+if {id}_rank % 100 > 0
+  {id}_upper = {id}_ordered.fetch({id}_lower + 1)
+  x += ({id}_upper - x) * ({id}_rank % 100) // 100
+end
+
+@round unit
+{id}_sign = x < 0 ? -1 : 1
+{id}_whole, {id}_part = (x * {id}_sign).divmod({unit})
+if 2 * {id}_part > {unit}
+  {id}_whole += 1
+elsif 2 * {id}_part == {unit} && {id}_whole.odd?
+  {id}_whole += 1
+end
+x = {id}_sign * {id}_whole * {unit}
+
+@tier first second base middle top
+if x <= 0
+  x = 0
+elsif x <= {first}
+  x = x * {base}
+elsif x <= {second}
+  x = {first} * {base} + (x - {first}) * {middle}
+else
+  {id}_lower = {first} * {base}
+  {id}_rest = ({second} - {first}) * {middle}
+  x = {id}_lower + {id}_rest + (x - {second}) * {top}
+end
+
+@calendar days premium
+{id}_day = i % {days}
+if {id}_day == 0
+  x += x * {premium} // 100
+elsif {id}_day == {days} - 1
+  x -= x * {premium} // 200
+end
+
+@buffer target delivery
+{id}_stock = 0
+{id}_transit: array<int> = []
+{id}_open = 0
+---
+if i >= {delivery}
+  {id}_arrived = {id}_transit.fetch(i - {delivery})
+  {id}_stock += {id}_arrived
+  {id}_open -= {id}_arrived
+end
+{id}_stock -= x
+{id}_available = {id}_stock + {id}_open
+if {id}_available < {target}
+  x = {target} - {id}_available
+else
+  x = 0
+end
+{id}_open += x
+{id}_transit << x
+assert {id}_open >= 0
+
+@lot minimum multiple
+{id}_remaining = 0
+---
+{id}_remaining += x
+if {id}_remaining < {minimum}
+  x = 0
+else
+  x = ({id}_remaining + {multiple} - 1) // {multiple} * {multiple}
+  {id}_remaining -= x
+end
+
+@dispatch capacity
+{id}_pending = 0
+{id}_expired = 0
+---
+{id}_pending += x
+{id}_limit = {capacity}
+if i % 7 == 6
+  {id}_limit = {id}_limit // 2
+end
+x = {id}_pending.clamp(0, {id}_limit)
+{id}_pending -= x
+if {id}_pending > {id}_limit * 2
+  {id}_expired = {id}_pending - {id}_limit * 2
+  {id}_pending -= {id}_expired
+end
+
+@deliver fast slow reliability
+{id}_schedule: hash<string, int> = {{}}
+---
+{id}_days = i * 17 % 100 < {reliability} ? {fast} : {slow}
+{id}_target = i + {id}_days
+if {id}_target % 7 == 6
+  {id}_target += 1
+end
+{id}_key = {id}_target.to_s
+{id}_schedule[{id}_key] = {id}_schedule.fetch({id}_key, 0) + x
+x = {id}_schedule.fetch(i.to_s, 0)
+{id}_schedule.delete(i.to_s)
+
+@stock sales capacity
+{id}_onhand = 0
+---
+{id}_opening = {id}_onhand
+{id}_space = {capacity} - {id}_opening
+{id}_received = x.clamp(0, {id}_space)
+{id}_onhand += {id}_received
+{id}_sold = {sales}.clamp(0, {id}_onhand)
+{id}_onhand -= {id}_sold
+assert {id}_opening + {id}_received == {id}_onhand + {id}_sold
+x = {id}_onhand
+
+@fifo demand life
+{id}_batches: array<int> = []
+---
+{id}_batches << x
+{id}_needed = {demand}
+{id}_sold = 0
+{id}_first = i - {life} + 1
+{id}_first = 0 if {id}_first < 0
+for j in {id}_first..i
+  break if {id}_needed <= 0
+  {id}_count = {id}_batches.fetch(j)
+  next if {id}_count == 0
+  {id}_take = {id}_needed.clamp(0, {id}_count)
+  {id}_batches[j] = {id}_count - {id}_take
+  {id}_sold += {id}_take
+  {id}_needed -= {id}_take
+end
+x = {id}_sold
+
+@split share
+{id}_carry = 0
+---
+{id}_scaled = x * {share} + {id}_carry
+x = {id}_scaled // 100
+{id}_carry = {id}_scaled - x * 100
+assert {id}_carry >= 0 && {id}_carry < 100
+
+@settle cycle
+{id}_accrued = 0
+---
+{id}_accrued += x
+if (i + 1) % {cycle} == 0
+  x = {id}_accrued
+  {id}_accrued = 0
+else
+  x = 0
+end
+
+@balance start
+{id}_balance = {start}
+---
+{id}_balance += x
+x = {id}_balance
+
+@amortize days
+{id}_loans: array<int> = []
+{id}_due = 0
+---
+{id}_loans << x
+{id}_due += x // {days}
+if i >= {days}
+  {id}_old = {id}_loans.fetch(i - {days})
+  {id}_due -= {id}_old // {days}
+  x = {id}_due + {id}_old % {days}
+else
+  x = {id}_due
+end
+
+@credit limit rate
+{id}_owed = 0
+---
+if {id}_owed > 0
+  {id}_interest = ({id}_owed * {rate} + 5000) // 10000
+  x -= {id}_interest
+end
+if x < 0
+  {id}_draw = (-x).clamp(0, {limit} - {id}_owed)
+  {id}_owed += {id}_draw
+  x += {id}_draw
+else
+  {id}_repayment = x.clamp(0, {id}_owed)
+  x -= {id}_repayment
+  {id}_owed -= {id}_repayment
+end
+assert {id}_owed >= 0 && {id}_owed <= {limit}
+
+@drawdown
+{id}_best = 0
+{id}_since = 0
+---
+if x >= {id}_best
+  {id}_best = x
+  {id}_since = 0
+else
+  {id}_since += 1
+end
+x = {id}_best - x
+
+@ratio denominator
+{id}_base = {denominator}
+if {id}_base == 0
+  x = 0
+else
+  x = x * 10000 // {id}_base
+end
+
+@robust length
+{id}_history: array<int> = []
+---
+{id}_history << x
+if i >= {length}
+  {id}_recent: array<int> = []
+  for j in 1..{length}
+    {id}_recent << {id}_history.fetch(i - j)
+  end
+  {id}_center = {id}_recent.sort.fetch({length} // 2)
+  {id}_distance: array<int> = []
+  for observation in {id}_recent
+    {id}_gap = observation - {id}_center
+    {id}_distance << ({id}_gap < 0 ? -{id}_gap : {id}_gap)
+  end
+  {id}_mad = {id}_distance.sort.fetch({length} // 2)
+  {id}_max = 3 * {id}_mad + 1
+  if {id}_mad > 0
+    x = x.clamp({id}_center - {id}_max, {id}_center + {id}_max)
+  end
+end
+
+@intermittent alpha
+{id}_interval = 1
+{id}_size = 0
+{id}_idle = 0
+---
+{id}_idle += 1
+if x > 0
+  if {id}_size == 0
+    {id}_size = x * 100
+    {id}_interval = {id}_idle * 100
+  else
+    {id}_size += (100 * x - {id}_size) * {alpha} // 100
+    {id}_interval += (100 * {id}_idle - {id}_interval) * {alpha} // 100
+  end
+  {id}_idle = 0
+end
+if {id}_idle * 100 > 2 * {id}_interval
+  x = {id}_size // ({id}_idle * 100)
+else
+  x = {id}_size // {id}_interval
+end
+
+@variance period
+{id}_values: array<int> = []
+{id}_sum = 0
+{id}_squares = 0
+---
+{id}_values << x
+{id}_sum += x
+{id}_squares += x * x
+if i >= {period}
+  {id}_drop = {id}_values.fetch(i - {period})
+  {id}_sum -= {id}_drop
+  {id}_squares -= {id}_drop * {id}_drop
+end
+{id}_count = (i + 1).clamp(1, {period})
+if {id}_count == 1
+  x = 0
+else
+  {id}_centered = {id}_squares * {id}_count - {id}_sum * {id}_sum
+  x = {id}_centered // ({id}_count * ({id}_count - 1))
+  assert x >= 0
+end
+
+@bin size slots
+{id}_free: array<int> = []
+---
+if i % 7 == 0
+  {id}_free = []
+  for slot in 1..{slots}
+    {id}_free << {size}
+  end
+end
+{id}_order = x
+{id}_placed = 0
+while {id}_order > 0
+  {id}_piece = {id}_order.clamp(0, {size})
+  {id}_choice = -1
+  {id}_slack = {size} + 1
+  for slot in 0...{slots}
+    {id}_capacity = {id}_free.fetch(slot)
+    next if {id}_capacity < {id}_piece
+    if {id}_capacity - {id}_piece < {id}_slack
+      {id}_slack = {id}_capacity - {id}_piece
+      {id}_choice = slot
+    end
+  end
+  break if {id}_choice < 0
+  {id}_free[{id}_choice] = {id}_slack
+  {id}_placed += {id}_piece
+  {id}_order -= {id}_piece
+end
+assert {id}_placed + {id}_order == x
+x = {id}_placed
+
+@queue capacity maxage
+{id}_jobs: array<int> = []
+{id}_head = 0
+---
+{id}_jobs << x
+{id}_quota = {capacity}
+{id}_served = 0
+while {id}_head <= i && {id}_quota > 0
+  {id}_pending = {id}_jobs.fetch({id}_head)
+  if {id}_pending <= 0 || i - {id}_head >= {maxage}
+    {id}_head += 1
+    next
+  end
+  if {id}_pending <= {id}_quota
+    {id}_served += {id}_pending
+    {id}_quota -= {id}_pending
+    {id}_head += 1
+  else
+    {id}_jobs[{id}_head] = {id}_pending - {id}_quota
+    {id}_served += {id}_quota
+    break
+  end
+end
+x = {id}_served
+
+@spoil sales days
+{id}_lots: array<int> = []
+---
+{id}_lots << x
+{id}_sold = {sales}
+{id}_expired = 0
+if i >= {days}
+  {id}_expired = {id}_lots.fetch(i - {days})
+end
+for age in 0...{days}
+  {id}_index = i - {days} + 1 + age
+  next if {id}_index < 0
+  break if {id}_sold <= 0
+  {id}_left = {id}_lots.fetch({id}_index)
+  if {id}_left <= {id}_sold
+    {id}_lots[{id}_index] = 0
+    {id}_sold -= {id}_left
+  else
+    {id}_lots[{id}_index] = {id}_left - {id}_sold
+    {id}_sold = 0
+  end
+end
+x = {id}_expired
+
+@average sales cost
+{id}_units = 0
+{id}_value = 0
+---
+{id}_units += x
+{id}_value += x * {cost}
+if {id}_units == 0
+  x = 0
+else
+  {id}_shipped = {sales}.clamp(0, {id}_units)
+  if {id}_shipped == {id}_units
+    x = {id}_value
+  else
+    {id}_extended = {id}_value * {id}_shipped
+    x = ({id}_extended + {id}_units // 2) // {id}_units
+  end
+  {id}_units -= {id}_shipped
+  {id}_value -= x
+  assert {id}_value >= 0
+  assert {id}_units > 0 || {id}_value == 0
+end
+
+@paydown receipts horizon
+{id}_open: array<int> = []
+{id}_cash = 0
+{id}_first = 0
+---
+{id}_open << x
+{id}_cash += {receipts}
+{id}_paid = 0
+while {id}_first <= i
+  {id}_age = i - {id}_first
+  {id}_bill = {id}_open.fetch({id}_first)
+  if {id}_age >= {horizon}
+    {id}_paid += {id}_bill
+    {id}_cash -= {id}_bill
+    {id}_first += 1
+  elsif {id}_cash <= 0
+    break
+  elsif {id}_cash < {id}_bill
+    {id}_open[{id}_first] = {id}_bill - {id}_cash
+    {id}_paid += {id}_cash
+    {id}_cash = 0
+    break
+  else
+    {id}_cash -= {id}_bill
+    {id}_paid += {id}_bill
+    {id}_first += 1
+  end
+end
+x = {id}_paid
+
+@aging payments term
+{id}_invoices: array<int> = []
+{id}_unapplied = 0
+---
+{id}_invoices << x
+{id}_unapplied += {payments}
+{id}_overdue = 0
+for age in 0..{term}
+  {id}_offset = i - {term} + age
+  next if {id}_offset < 0
+  {id}_balance = {id}_invoices.fetch({id}_offset)
+  if {id}_unapplied > 0
+    {id}_take = {id}_unapplied.clamp(0, {id}_balance)
+    {id}_unapplied -= {id}_take
+    {id}_balance -= {id}_take
+    {id}_invoices[{id}_offset] = {id}_balance
+  end
+  if age == 0
+    {id}_overdue = {id}_balance
+  end
+end
+x = {id}_overdue
+
+@money rate
+{id}_total = money("0.00 USD")
+{id}_paid = money("0.00 USD")
+---
+{id}_line = money_cents(x, "USD")
+{id}_total += {id}_line
+{id}_target = {id}_total * {rate} / 10000
+{id}_charge = {id}_target - {id}_paid
+{id}_paid += {id}_charge
+assert {id}_paid == {id}_target
+x = {id}_charge.cents
+
+@tail period cutoff
+{id}_losses: array<int> = []
+---
+{id}_losses << x
+{id}_window: array<int> = []
+for j in 0...{period}
+  break if j > i
+  {id}_window << {id}_losses.fetch(i - j)
+end
+{id}_order = {id}_window.sort
+{id}_start = ({id}_order.length - 1) * {cutoff} // 100
+{id}_sum = 0
+{id}_observations = 0
+for j in {id}_start...{id}_order.length
+  {id}_sum += {id}_order.fetch(j)
+  {id}_observations += 1
+end
+assert {id}_observations > 0
+x = {id}_sum // {id}_observations
+
+@ledger paid
+{id}_debit = money("0.00 USD")
+{id}_credit = money("0.00 USD")
+{id}_open = money("0.00 USD")
+{id}_advance = money("0.00 USD")
+---
+{id}_invoice = money_cents(x, "USD")
+{id}_payment = money_cents({paid}, "USD")
+{id}_debit += {id}_invoice
+{id}_credit += {id}_payment
+{id}_available = {id}_advance + {id}_payment
+{id}_due = {id}_open + {id}_invoice
+if {id}_available > {id}_due
+  {id}_advance = {id}_available - {id}_due
+  {id}_open = money("0.00 USD")
+else
+  {id}_open = {id}_due - {id}_available
+  {id}_advance = money("0.00 USD")
+end
+assert {id}_open - {id}_advance == {id}_debit - {id}_credit
+x = {id}_open.cents
+
+@facility ceiling rate
+{id}_principal = 0
+{id}_fees = 0
+{id}_arrears = 0
+---
+{id}_interest = ({id}_principal * {rate} + 5000) // 10000
+{id}_fees += {id}_interest
+if i % 7 == 6
+  x -= {id}_fees
+  {id}_fees = 0
+end
+if x < 0
+  {id}_capacity = {ceiling} - {id}_principal
+  {id}_borrow = (-x).clamp(0, {id}_capacity)
+  {id}_principal += {id}_borrow
+  {id}_arrears += -x - {id}_borrow
+else
+  {id}_clear = x.clamp(0, {id}_arrears)
+  x -= {id}_clear
+  {id}_arrears -= {id}_clear
+  {id}_principal -= x.clamp(0, {id}_principal)
+end
+assert {id}_principal >= 0 && {id}_principal <= {ceiling}
+x = {id}_principal + {id}_arrears + {id}_fees
+
+@covenant minimum grace
+{id}_missed = 0
+{id}_good = 0
+{id}_frozen = false
+---
+if x < {minimum}
+  {id}_missed += 1
+  {id}_good = 0
+  if {id}_missed >= {grace}
+    {id}_frozen = true
+  end
+else
+  {id}_good += 1
+  if {id}_good >= 2 * {grace}
+    {id}_missed = 0
+    {id}_frozen = false
+  end
+end
+if {id}_frozen
+  x = 2
+elsif {id}_missed > 0
+  x = 1
+else
+  x = 0
+end
+
+@shock period severity
+{id}_remaining = 0
+{id}_loss = 0
+---
+if i % {period} == 0
+  {id}_remaining = {period} // 3
+  {id}_loss = {severity}
+end
+if {id}_remaining > 0
+  {id}_remaining -= 1
+elsif {id}_loss > 0
+  {id}_loss = {id}_loss * 4 // 5
+end
+x -= x * {id}_loss // 100

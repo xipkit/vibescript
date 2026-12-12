@@ -1,0 +1,11 @@
+def accepts(n: int) -> bool
+  n == 0 || rejects(n - 1)
+end
+
+def rejects(n: int) -> bool
+  n != 0 && accepts(n - 1)
+end
+
+def run -> int
+  (0...600).select { |i| accepts(i % 90) }.length
+end

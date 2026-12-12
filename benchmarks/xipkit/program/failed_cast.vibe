@@ -1,0 +1,12 @@
+def run -> int
+  rows: array<any> = [{ count: 10 }, { count: "3" }, {}]
+  total = 0
+  for i in 1..3500
+    begin
+      total += rows.fetch(i % 3).as({ count: int })["count"]
+    rescue
+      total -= 1
+    end
+  end
+  total
+end

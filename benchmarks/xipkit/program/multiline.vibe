@@ -1,0 +1,4 @@
+def run -> int
+  events = "DEBUG sent\nWARN warn\nERROR lost\n" * 2500
+  events.scan(/(?m)^(WARN|ERROR) .+$/).length
+end

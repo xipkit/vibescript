@@ -1,0 +1,5 @@
+def run -> int
+  value = 17
+  40000.times { |i| value = (value * 48271 + i) % 2147483647 }
+  value
+end

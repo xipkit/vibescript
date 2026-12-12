@@ -1,0 +1,4 @@
+def run -> int
+  invoices = (1..8200).map { |i| { gross: i * 321, rate: i.even? ? 120 : 105 } }
+  invoices.sum { |r| r["gross"] - (r["gross"] * 100 + r["rate"] // 2) // r["rate"] }
+end

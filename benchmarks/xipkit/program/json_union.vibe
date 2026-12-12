@@ -1,7 +1,7 @@
 def run -> int
   raw = '[5,"8",null,3,"12",false]'
   total = 0
-  for i in 1..200
+  for i in 1..1000
     items = JSON.parse(raw).as(array<any>)
     items.each { |item|
       if item.is_type?(:int)

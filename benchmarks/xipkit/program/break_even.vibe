@@ -1,0 +1,4 @@
+def run -> int
+  thresholds = (1..14000).map { |i| (50000 + i * 9) // (i % 35 + 1) }
+  thresholds.partition { |n| n > 3000 }.map { |items| items.sum }.fetch(1)
+end

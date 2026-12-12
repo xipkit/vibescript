@@ -1,0 +1,5 @@
+def run -> int
+  cap = money("75.00 USD")
+  claims = (1..6000).map { |i| money_cents(i * 3, "USD") }
+  claims.sum(money("0.00 USD")) { |m| m > cap ? cap : m }.cents
+end

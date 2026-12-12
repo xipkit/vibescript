@@ -1,11 +1,15 @@
 def run -> int
-  value = "42"
-  for depth in 1..90
-    value = "{\"child\":" + value + "}"
+  total = 0
+  for leaf in 1..50
+    value = leaf.to_s
+    for depth in 1..90
+      value = "{\"child\":" + value + "}"
+    end
+    node = JSON.parse(value)
+    90.times {
+      node = node.as(hash<string, any>).fetch("child")
+    }
+    total += node.as(int)
   end
-  node = JSON.parse(value)
-  90.times {
-    node = node.as(hash<string, any>).fetch("child")
-  }
-  node.as(int)
+  total
 end

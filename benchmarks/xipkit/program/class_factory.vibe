@@ -1,0 +1,16 @@
+class Batch
+  @@number: int = 0
+  getter number: int
+
+  def initialize(@number: int)
+  end
+
+  def self.create -> Batch
+    @@number += 1
+    Batch.new(@@number)
+  end
+end
+
+def run -> int
+  (1..3500).map { |i| Batch.create.number }.sum
+end

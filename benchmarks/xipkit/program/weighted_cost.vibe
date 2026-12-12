@@ -1,0 +1,12 @@
+def run -> int
+  units = 0
+  basis = 0
+  for lot in 1..17000
+    units += 15
+    basis += 15 * (lot % 37 + 600)
+    sold = lot % 16
+    basis -= (basis * sold + units // 2) // units
+    units -= sold
+  end
+  basis
+end

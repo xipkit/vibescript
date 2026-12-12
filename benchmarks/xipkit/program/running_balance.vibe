@@ -1,0 +1,6 @@
+def run -> int
+  entries = (1..10500).map { |i| { amount: i * 5, debit: i % 3 != 0 } }
+  balance = 0
+  entries.each { |e| balance += e["debit"] ? e["amount"] : -e["amount"] }
+  balance
+end

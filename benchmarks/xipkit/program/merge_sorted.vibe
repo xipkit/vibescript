@@ -1,0 +1,16 @@
+def run -> int
+  left = (1..9000).map { |i| i * 3 }
+  right = (1..9000).map { |i| i * 5 }
+  a = 0
+  b = 0
+  checksum = 0
+  while a < left.length && b < right.length
+    if left.fetch(a) < right.fetch(b)
+      a += 1
+    else
+      b += 1
+    end
+    checksum += a - b
+  end
+  checksum
+end

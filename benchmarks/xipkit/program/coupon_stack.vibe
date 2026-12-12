@@ -1,0 +1,11 @@
+def run -> int
+  net = money("0.00 CAD")
+  for i in 1..3000
+    gross = money_cents(500 + i, "CAD")
+    for rate in [7, 13, 5]
+      gross -= gross * rate / 100
+    end
+    net += gross
+  end
+  net.cents
+end

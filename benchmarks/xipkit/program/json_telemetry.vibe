@@ -1,0 +1,6 @@
+def run -> int
+  devices = (1..850).map { |id|
+    { sensor: id, values: (1..20).map { |i| { tick: i, v: i * id } } }
+  }
+  JSON.stringify(devices).length
+end

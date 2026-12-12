@@ -1,0 +1,6 @@
+def run -> int
+  grid = (0...128).map { |y| (0...128).map { |x| y * 128 + x } }
+  data = JSON.stringify(grid)
+  copy = JSON.parse_as(data, array<array<int>>)
+  copy.sum { |row| row.sum }
+end

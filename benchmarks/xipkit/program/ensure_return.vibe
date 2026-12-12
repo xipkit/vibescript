@@ -1,0 +1,13 @@
+def divide(n: int, d: int) -> int
+  begin
+    return n // d
+  rescue
+    return -1
+  ensure
+    assert n > 0
+  end
+end
+
+def run -> int
+  (1..6500).map { |i| divide(i, i % 3) }.sum
+end

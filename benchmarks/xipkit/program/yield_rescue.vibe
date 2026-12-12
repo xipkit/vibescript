@@ -1,0 +1,12 @@
+def guarded(n: int, &block: int -> int) -> int
+  yield(n)
+rescue ArgumentError
+  0
+end
+
+def run -> int
+  (1..3200).map { |i| guarded(i) { |x|
+    raise ArgumentError, "negative" if x.odd?
+    x
+  } }.sum
+end

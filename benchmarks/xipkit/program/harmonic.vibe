@@ -1,0 +1,11 @@
+def run -> int
+  partial = 0.0
+  correction = 0.0
+  for n in 1..25000
+    y = 1.0 / n - correction
+    nextSum = partial + y
+    correction = (nextSum - partial) - y
+    partial = nextSum
+  end
+  (partial * 1000000).to_i
+end

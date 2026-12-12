@@ -1,0 +1,4 @@
+def run -> int
+  dictionary: hash<string, int> = { p1: 100, p3: 450 }
+  (1..4500).map { |i| dictionary.fetch("p#{i % 5}") rescue 0 }.sum
+end

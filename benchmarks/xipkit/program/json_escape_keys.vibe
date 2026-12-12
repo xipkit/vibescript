@@ -1,0 +1,6 @@
+def run -> int
+  keys = (1..6000).map { |i| "\"\\u0061#{i}\\n\":#{i}" }
+  source = "{" + keys.join(",") + "}"
+  parsed = JSON.parse_as(source, hash<string, int>)
+  parsed.fetch("a2121\n") + JSON.stringify(parsed).length
+end

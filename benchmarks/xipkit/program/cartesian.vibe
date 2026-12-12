@@ -1,0 +1,4 @@
+def run -> int
+  xs = (1..120).map { |n| n }
+  xs.product(xs).sum { |pair| pair.fetch(0) * pair.fetch(1) }
+end

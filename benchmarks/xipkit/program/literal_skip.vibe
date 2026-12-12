@@ -1,4 +1,9 @@
-def run -> int?
+def run -> int
+  total = 0
   text = "INFO heartbeat ok\n" * 4000 + "ERROR worker-18 crashed"
-  text =~ /ERROR worker-\d+/
+  for offset in 1..600
+    hit = text.match(/ERROR worker-\d+/, offset)
+    total += hit.begin(0).as(int) if hit != nil
+  end
+  total
 end

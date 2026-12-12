@@ -1,0 +1,15 @@
+class Bucket
+  @tokens: int = 50
+
+  def take(n: int) -> bool
+    @tokens += 2
+    return false if n > @tokens
+    @tokens -= n
+    true
+  end
+end
+
+def run -> int
+  limiter = Bucket.new
+  (1..6500).select { |i| limiter.take(i % 9) }.length
+end

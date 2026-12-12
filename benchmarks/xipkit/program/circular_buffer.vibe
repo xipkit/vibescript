@@ -17,7 +17,7 @@ end
 def run -> int
   window = Window.new
   high = 0
-  for i in 1..800
+  for i in 1..2400
     window.add(i * 7 % 23)
     high = window.total if window.total > high
   end

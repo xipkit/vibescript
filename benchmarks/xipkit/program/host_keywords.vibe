@@ -1,0 +1,6 @@
+def run -> int
+  (1..1400).map { |i|
+    row = host.echo(i, region: "us", key: "id-#{i}").as(array<any>)
+    row.fetch(1).as(hash<string, string>).fetch("key").length
+  }.sum
+end

@@ -1,0 +1,8 @@
+def run -> int
+  names: hash<string, string> = {}
+  for i in 1..4300
+    names["item#{i}"] = "group#{i % 9}"
+  end
+  names.delete_if { |key, value| value.end_with?("3") }
+  names.keys.sort.join(",").length
+end

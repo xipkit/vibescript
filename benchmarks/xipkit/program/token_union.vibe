@@ -1,0 +1,4 @@
+def run -> int
+  ops = Regex.union("==", "!=", "<=", ">=", "&&", "||", "=>")
+  ("a==b && c!=d || x=>y " * 1000).scan(ops).length
+end

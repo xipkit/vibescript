@@ -1,0 +1,4 @@
+def run -> int
+  words = (1..10000).map { |i| "keyword#{i % 63}".to_sym }
+  words.map { |s| s.to_s }.tally.values.sum
+end

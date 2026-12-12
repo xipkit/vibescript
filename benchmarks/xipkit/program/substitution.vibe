@@ -1,10 +1,10 @@
 def run -> int
-  text = "AB123/BC456/DE789 " * 100
+  text = "AB123/BC456/DE789 " * 1800
   total = 0
   redacted = text.gsub(/\d+/) { |s|
     total += s.to_i
     "#"
   }
-  assert redacted == "AB#/BC#/DE# " * 100
+  assert redacted == "AB#/BC#/DE# " * 1800
   total
 end

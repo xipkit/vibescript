@@ -14,64 +14,55 @@ import sys
 import tempfile
 from pathlib import Path
 
-import fixtures
-import json_fixtures
 import xipkit_inputs
+import xipkit_models
 from compare import equal_json
 
 ROOT = Path(__file__).resolve().parents[1]
 SUITE = ROOT / "benchmarks/xipkit"
-# Site fixtures include Time.at formatted in the local zone used by the goldens.
+# Keep time workloads independent of the caller’s environment.
 ZONE = "America/Detroit"
+SIZES = ("small", "medium", "large", "middle", "really-large")
 
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def line_count(source):
+    return sum(bool(s.strip()) and not s.lstrip().startswith("#") for s in source.splitlines())
+
+
 def size(source):
-    lines = sum(bool(s.strip()) and not s.lstrip().startswith("#") for s in source.splitlines())
-    return "small" if lines < 20 else "medium" if lines < 350 else "large"
+    lines = line_count(source)
+    for limit, label in zip((20, 350, 1000, 9000), SIZES):
+        if lines < limit:
+            return label
+    return SIZES[-1]
 
 
 def catalog():
     cases = {}
-    for group, factory in [("core", fixtures.benchmark_cases), ("api", json_fixtures.benchmark_cases)]:
-        for case in factory():
-            if case["name"].endswith("/metered"):
-                cases[group + "/" + case["name"].removesuffix("/metered")] = case
-    for case in fixtures.site_benchmark_cases():
-        if case["accounting"]:
-            cases[case["name"].removesuffix(".vibe/metered")] = case
-    for path in (ROOT / "corpus/glue").glob("*/*_test.vibe"):
-        name = path.parent.name
-        cases["glue/" + name] = dict(
-            source=path.read_text(), function="test_" + name, args=[], expected=None,
-            allow_require=True, module_paths=[str(path.parent)],
-        )
     answers = json.loads((SUITE / "answers.json").read_text())
+    document = xipkit_inputs.document()
     for group in ("program", "app"):
         for path in (SUITE / group).glob("*.vibe"):
             name = group + "/" + path.stem
             case = dict(source=path.read_text(), args=[], expected=answers[name])
+            if path.stem.startswith("feed_"):
+                case["args"] = [document]
             if group == "app":
                 case["args"] = [xipkit_inputs.payload(path.stem)]
                 case["expected"] = json.dumps(answers[name], separators=(",", ":"))
             if path.stem.startswith("host_"):
                 case["capability_probe"] = True
-                case["globals"] = {"settings": {"limit": 300, "wait": 10}, "failures": 0}
+                case["globals"] = {"settings": {"limit": 4500, "wait": 10}, "failures": 0}
             if path.stem.startswith("callback_"):
                 case["block_probe"] = True
             cases[name] = case
+    for name, source, data in xipkit_models.workloads():
+        cases[name] = dict(source=source, args=[data], expected=answers[name], step_limit=50_000_000)
     return cases
-
-
-def material(case):
-    """Include all required modules, independent of the checkout location."""
-    inputs = {k: v for k, v in case.items() if k not in ("module_paths", "iterations")}
-    for directory in case.get("module_paths", []):
-        inputs["modules"] = {p.name: p.read_text() for p in sorted(Path(directory).glob("*.vibe"))}
-    return inputs
 
 
 def load():
@@ -86,8 +77,7 @@ def load():
         if name not in available:
             raise ValueError(f"unknown program: {name}")
         case = available[name]
-        inputs = material(case)
-        source = "\n".join(inputs["modules"].values()) if "modules" in inputs else case["source"]
+        source = case["source"]
         if not re.fullmatch(r"[a-z0-9_-]+(,[a-z0-9_-]+)*", tags):
             raise ValueError(f"invalid tags: {name}")
         if name in selected or size(source) != category:
@@ -95,9 +85,11 @@ def load():
         if source in sources:
             raise ValueError(f"duplicate source: {name} and {sources[source]}")
         sources[source] = name
-        fingerprint = digest(json.dumps(inputs, sort_keys=True).encode())
-        metadata = dict(size=category, tags=tags.split(","), sha256=fingerprint)
+        fingerprint = digest(json.dumps(case, sort_keys=True).encode())
+        metadata = dict(size=category, lines=line_count(source), tags=tags.split(","), sha256=fingerprint)
         selected[name] = (dict(case, name=name), metadata)
+    if missing := available.keys() - selected.keys():
+        raise ValueError(f"unlisted programs: {sorted(missing)}")
     return selected
 
 
@@ -149,7 +141,7 @@ def measure(selected, binary, path, args):
         check(case, row)
         name = row.pop("name")
         del row["result_json"]
-        results[name] = dict(selected[name][1], **row, samples_ns=[])
+        results[name] = dict(selected[name][1], **row, samples_ns=[], compile_samples_ns=[])
         case["iterations"] = 3
     print(f"Validated {len(results)} programs", file=sys.stderr)
     if args.validate:
@@ -169,11 +161,13 @@ def measure(selected, binary, path, args):
                 n = max(1, math.ceil(args.target_ms * 1e6 / row["ns_per_call"]))
                 case["iterations"] = result["iterations"] = n
             else:
+                result["compile_samples_ns"].append(row["compile_ns"])
                 result["samples_ns"].append(round(row["ns_per_call"], 2))
         shift = max(1, len(cases) // args.rounds)
         cases = cases[shift:] + cases[:shift]
     for item in results.values():
         item.update(summarize(item["samples_ns"]))
+        item["compile_median_ns"] = statistics.median(item["compile_samples_ns"])
     noisy = sum(item["median_over_min"] > 1.2 for item in results.values())
     print(f"{noisy}/{len(results)} medians > 1.2x best sample", file=sys.stderr)
     return results
@@ -193,6 +187,9 @@ def compare(before, after):
         changes[name] = dict(time_pct=round(pct, 3), max_mad_pct=spread,
                              within_noise=abs(pct) <= 3 * spread,
                              peak_bytes_delta=item["tracked_peak_bytes"] - prev["tracked_peak_bytes"])
+        if "compile_median_ns" in item and prev.get("compile_median_ns"):
+            ratio = item["compile_median_ns"] / prev["compile_median_ns"]
+            changes[name]["compile_pct"] = round(100 * (ratio - 1), 3)
     return dict(sorted(changes.items(), key=lambda pair: -abs(pair[1]["time_pct"])))
 
 
@@ -217,10 +214,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument("--validate", action="store_true", help="check answers with the gate profile")
+    actions.add_argument("--source", metavar="ID", help="print the exact Vibescript passed to the compiler")
     actions.add_argument("--list", action="store_true")
     actions.add_argument("--compare", nargs=2, type=Path, metavar=("BEFORE", "AFTER"))
     parser.add_argument("--tag")
-    parser.add_argument("--size", choices=["small", "medium", "large"])
+    parser.add_argument("--size", choices=SIZES)
     parser.add_argument("--match", help="substring of program ID")
     parser.add_argument("--rounds", type=int, default=7)
     parser.add_argument("--target-ms", type=int, default=10)
@@ -240,6 +238,11 @@ def main():
                 and (not args.match or args.match in name)}
     if not selected:
         parser.error("no matching programs")
+    if args.source:
+        if args.source not in selected:
+            parser.error("program not in selection")
+        sys.stdout.write(selected[args.source][0]["source"])
+        return
     if args.list:
         print(json.dumps({name: meta for name, (_, meta) in selected.items()}, indent=2))
         return

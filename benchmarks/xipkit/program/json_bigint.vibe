@@ -1,5 +1,5 @@
 def run -> int
-  values = (1..160).map { |n| 10 ** 32 + n }
+  values = (1..3000).map { |n| 10 ** 32 + n }
   raw = JSON.stringify(values)
   copy = JSON.parse_as(raw, array<int>)
   assert copy == values

@@ -1,0 +1,4 @@
+def run -> int
+  reference = { row: 2, labels: ["x", "y"] }
+  (1..9000).select { |i| { row: i % 5, labels: ["x", "y"] } == reference }.length
+end

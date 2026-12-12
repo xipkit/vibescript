@@ -1,0 +1,9 @@
+def recover(n: int, &block: int -> int) -> int
+  yield(n)
+rescue
+  -1
+end
+
+def run -> int
+  (1..4500).map { |i| recover(i) { |v| 150 // (v % 5) } }.sum
+end

@@ -1,0 +1,5 @@
+def run -> int
+  units = (1..5400).map { |n| n % 9 }
+  prices = units.map { |n| n * 67 }
+  units.zip(prices).sum { |pair| pair.fetch(0).as(int) * pair.fetch(1).as(int) }
+end

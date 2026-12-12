@@ -1,0 +1,8 @@
+def paths(a: int, b: int) -> int
+  return 1 if a == 0 || b == 0
+  paths(a - 1, b) + paths(a, b - 1)
+end
+
+def run -> int
+  paths(8, 8)
+end

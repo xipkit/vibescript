@@ -1,6 +1,6 @@
 def run -> int
   stamps = ["2025-01-01T00:00:00Z", "2024-12-31T19:00:00-05:00", "2025-01-01T09:00:00+09:00"]
-  dates = (0...300).map { |i| Time.parse(stamps.fetch(i % 3)).utc.iso8601 }
+  dates = (0...3000).map { |i| Time.parse(stamps.fetch(i % 3)).utc.iso8601 }
   assert dates.uniq.length == 1
   dates.tally.fetch("2025-01-01T00:00:00Z")
 end

@@ -1,0 +1,8 @@
+def run -> int
+  fees: hash<string, int> = {}
+  for i in 1..4200
+    merchant = "M#{i % 15}"
+    fees[merchant] = fees.fetch(merchant, 0) + 30 + (i * 29 + 500) // 1000
+  end
+  fees.keys.sort.sum { |key| fees.fetch(key) }
+end

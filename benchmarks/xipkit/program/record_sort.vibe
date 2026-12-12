@@ -1,0 +1,7 @@
+type Runner = { bib: int, seconds: int }
+
+def run -> int
+  race = (1..1300).map { |i| { bib: i, seconds: i * 341 % 1739 } }
+  ranked = race.sort { |a, b| a["seconds"] <=> b["seconds"] }
+  ranked.first(100).sum { |r| r["bib"] }
+end

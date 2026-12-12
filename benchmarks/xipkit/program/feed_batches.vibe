@@ -1,0 +1,6 @@
+def run(raw: string) -> int
+  rows = JSON.parse_as(raw, array<{ active: bool, id: int, ... }>)
+  packets: array<string> = []
+  rows.each_slice(128) { |part| packets << JSON.stringify({ count: part.length, rows: part }) }
+  packets.join("\n").length
+end

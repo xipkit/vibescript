@@ -1,0 +1,8 @@
+def decorate(s: string, &block?: string -> string) -> string
+  return yield(s) if block_given?
+  s.upcase
+end
+
+def run -> int
+  (1..4600).map { |n| decorate("row") + decorate(n.to_s) { |v| "##{v}" } }.join("").length
+end

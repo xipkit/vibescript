@@ -1,6 +1,6 @@
 def run -> int
   total = 0
-  for i in 1..120
+  for i in 1..1200
     pair = host.echo(i, retries: i % 5, wait: settings["wait"]).as(array<any>)
     options = pair.fetch(1).as(hash<string, int>)
     total += options.values.sum

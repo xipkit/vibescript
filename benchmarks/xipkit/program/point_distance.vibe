@@ -1,0 +1,16 @@
+class Point
+  getter x: int
+  getter y: int
+
+  def initialize(@x: int, @y: int)
+  end
+
+  def distance(other: Point) -> int
+    (@x - other.x) ** 2 + (@y - other.y) ** 2
+  end
+end
+
+def run -> int
+  origin = Point.new(5, 7)
+  (1..2800).map { |i| Point.new(i, i % 11).distance(origin) }.sum
+end

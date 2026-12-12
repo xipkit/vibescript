@@ -1,5 +1,5 @@
 def run -> int
   epoch = Time.utc(2024, 1, 1)
-  stamps = (0...366).map { |i| i.days.after(epoch).strftime("%Y-%m") }
+  stamps = (0...4383).map { |i| i.days.after(epoch).strftime("%Y-%m") }
   stamps.tally.fetch("2024-02")
 end

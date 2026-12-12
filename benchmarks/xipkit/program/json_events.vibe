@@ -1,0 +1,9 @@
+def run -> int
+  events = (1..3000).map { |i| JSON.stringify({ seq: i, kind: i.odd? ? "add" : "remove" }) }
+  total = 0
+  for line in events
+    event = JSON.parse_as(line, { seq: int, kind: string })
+    total += event["seq"] if event["kind"] == "add"
+  end
+  total
+end

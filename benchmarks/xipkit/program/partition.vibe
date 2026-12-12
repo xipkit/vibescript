@@ -1,0 +1,5 @@
+def run -> int
+  data = (1..12500).map { |i| i * 7 % 1200 }
+  low, high = data.partition { |i| i < 340 }
+  high.sum - low.sum
+end

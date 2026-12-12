@@ -1,0 +1,11 @@
+module Draw
+  def self.pull(pool: array<int>, n: int) -> int
+    pool.shuffle.first(n).sum
+  end
+end
+
+def run -> int
+  srand(816)
+  pool = (1..70).map { |n| n }
+  (1..2500).map { |i| Draw.pull(pool, i % 28) }.sum
+end

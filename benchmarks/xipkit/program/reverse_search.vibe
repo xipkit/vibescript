@@ -1,0 +1,4 @@
+def run -> int
+  url = "dir/資料/" * 2000 + "item"
+  (1..180).map { |i| url.rindex("/", -i).as(int) }.sum
+end

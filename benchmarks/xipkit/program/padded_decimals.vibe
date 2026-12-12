@@ -1,0 +1,4 @@
+def run -> int
+  tokens = (1..3800).map { |i| "   1234567890123456789012345#{i}  " }
+  tokens.sum { |s| s.to_i } % 1000003
+end

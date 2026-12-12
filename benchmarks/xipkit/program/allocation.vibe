@@ -1,0 +1,11 @@
+def run -> int
+  last = 0
+  for i in 1..6500
+    bill = money_cents(i * 51, "EUR")
+    part = bill / 9
+    tail = bill - part * 8
+    assert tail >= part
+    last += tail.cents
+  end
+  last
+end

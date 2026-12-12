@@ -1,0 +1,9 @@
+def run -> int
+  ways = (0..3000).map { |i| i == 0 ? 1 : 0 }
+  for coin in [1, 2, 5, 10, 25, 50]
+    for n in coin..3000
+      ways[n] = ways.fetch(n) + ways.fetch(n - coin)
+    end
+  end
+  ways.fetch(3000)
+end

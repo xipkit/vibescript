@@ -1,0 +1,5 @@
+def run -> int
+  values = (1..25000).map { |i| i % 4 == 0 ? i : nil }
+  raw = JSON.stringify(values)
+  JSON.parse_as(raw, array<int?>).compact.sum
+end

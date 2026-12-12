@@ -1,0 +1,15 @@
+class Cache
+  @store: hash<string, int> = {}
+
+  def get(key: string) -> int
+    value = @store[key]
+    return value if value != nil
+    @store[key] = key.length
+    key.length
+  end
+end
+
+def run -> int
+  cache = Cache.new
+  (1..4100).map { |n| cache.get("doc#{n % 120}") }.sum
+end

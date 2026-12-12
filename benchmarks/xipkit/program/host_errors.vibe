@@ -1,5 +1,5 @@
 def run -> int
-  for i in 1..160
+  for i in 1..3200
     begin
       host.checked(i % 4)
     rescue

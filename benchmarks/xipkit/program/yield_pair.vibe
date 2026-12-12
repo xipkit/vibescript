@@ -1,0 +1,12 @@
+def walk(count: int, &block: (int, int) -> int) -> int
+  sum = 0
+  for i in 1..count
+    sum += yield(i - 1, i)
+  end
+  sum
+end
+
+def run -> int
+  base = 5
+  walk(19000) { |a, b| (a + base) * b }
+end

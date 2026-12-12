@@ -1,7 +1,7 @@
 def run -> int
   raw = "[1.2e3,-1.25,3.75,0.5]"
   total = 0.0
-  300.times {
+  3000.times {
     total += JSON.parse_as(raw, array<float>).sum(0.0)
   }
   total.to_i

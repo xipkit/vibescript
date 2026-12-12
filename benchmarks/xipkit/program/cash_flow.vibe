@@ -1,7 +1,7 @@
 def run -> int
   balance = 0
   low = 0
-  for day in 1..365
+  for day in 1..21900
     balance += 3400 if day % 7 == 0
     balance -= 16000 if day % 30 == 1
     low = balance if balance < low

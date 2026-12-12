@@ -1,0 +1,4 @@
+def run -> int
+  phones = (1..2400).map { |i| "+1 (313) 555-#{i}" }
+  phones.sum { |s| s.gsub(/[^0-9]/, "").length }
+end

@@ -1,0 +1,8 @@
+def run -> int
+  options: hash<string, int> = { r0: 42, r4: 65, r7: 80 }
+  total = 0
+  for n in 1..9500
+    total += options.fetch("r#{n % 9}", n)
+  end
+  total
+end

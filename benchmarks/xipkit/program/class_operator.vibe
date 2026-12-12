@@ -1,0 +1,18 @@
+class Scale
+  getter value: int
+
+  def initialize(@value: int)
+  end
+
+  def *(weight: int) -> Scale
+    Scale.new(@value * weight % 65537)
+  end
+end
+
+def run -> int
+  product = Scale.new(1)
+  for n in 1..3600
+    product = product * n
+  end
+  product.value
+end

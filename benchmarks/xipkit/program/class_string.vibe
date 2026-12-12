@@ -1,0 +1,15 @@
+class Address
+  @box: int
+  @town: string
+
+  def initialize(@box: int, @town: string)
+  end
+
+  def to_s -> string
+    "Box #{@box}, #{@town}"
+  end
+end
+
+def run -> int
+  (1..2500).map { |i| Address.new(i, "Plymouth").to_s }.join("\n").length
+end

@@ -1,10 +1,10 @@
 def run -> int
   base = Time.at(1700000000)
   within = 0
-  for i in 1..400
+  for i in 1..8000
     wait = i.minutes + 30.seconds
     scheduled = wait.after(base)
-    within += 1 if scheduled < 3.hours.after(base)
+    within += 1 if scheduled < 48.hours.after(base)
   end
   within
 end

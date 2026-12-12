@@ -1,0 +1,443 @@
+@gradient dx dy
+{id}_left = x
+{id}_right = x
+{id}_up = x
+{id}_down = x
+if i % 16 > 0
+  {id}_left = {grid}.fetch(i - 1)
+end
+if i % 16 < 15
+  {id}_right = {grid}.fetch(i + 1)
+end
+if i >= 16
+  {id}_up = {grid}.fetch(i - 16)
+end
+if i + 16 < {grid}.length
+  {id}_down = {grid}.fetch(i + 16)
+end
+x = (({id}_right - {id}_left) * {dx} + ({id}_down - {id}_up) * {dy}) // 2
+
+@box radius
+{id}_sum = 0
+{id}_weight = 0
+{id}_column = i % 16
+for dy in -{radius}..{radius}
+  {id}_row = (i // 16 + dy) * 16
+  next if {id}_row < 0 || {id}_row >= {grid}.length
+  for dx in -{radius}..{radius}
+    {id}_col = {id}_column + dx
+    next if {id}_col < 0 || {id}_col > 15
+    {id}_cell = {grid}.fetch({id}_row + {id}_col)
+    {id}_w = 1 + 2 * {radius} * {radius} - dx * dx - dy * dy
+    {id}_sum += {id}_w * {id}_cell
+    {id}_weight += {id}_w
+  end
+end
+x = {id}_sum // {id}_weight
+
+@relief radius
+{id}_max = x
+{id}_min = x
+for d in 1..{radius}
+  for step in [-16, -1, 1, 16]
+    {id}_p = i + d * step
+    next if {id}_p < 0 || {id}_p >= {grid}.length
+    next if step == 1 && i % 16 + d >= 16
+    next if step == -1 && i % 16 < d
+    {id}_value = {grid}.fetch({id}_p)
+    if {id}_value > {id}_max
+      {id}_max = {id}_value
+    elsif {id}_value < {id}_min
+      {id}_min = {id}_value
+    end
+  end
+end
+x = {id}_max - {id}_min
+
+@nearest threshold distance
+{id}_best = {distance} + 1
+for d in 0..{distance}
+  for dx in -d..d
+    {id}_column = i % 16 + dx
+    next if {id}_column < 0 || {id}_column >= 16
+    {id}_y = d - (dx < 0 ? -dx : dx)
+    {id}_north = i + dx - 16 * {id}_y
+    {id}_south = i + dx + 16 * {id}_y
+    if {id}_north >= 0 && {grid}.fetch({id}_north) >= {threshold}
+      {id}_best = d
+      break
+    end
+    if {id}_south < {grid}.length && {grid}.fetch({id}_south) >= {threshold}
+      {id}_best = d
+      break
+    end
+  end
+  break if {id}_best == d
+end
+x = {id}_best
+
+@diffuse tolerance
+{id}_net = 0
+{id}_contacts = 0
+for offset in [-16, -1, 1, 16]
+  next if i % 16 == 0 && offset == -1
+  next if i % 16 == 15 && offset == 1
+  {id}_near = i + offset
+  next if {id}_near < 0 || {id}_near >= {grid}.length
+  {id}_diff = {grid}.fetch({id}_near) - x
+  if {id}_diff < -{tolerance}
+    {id}_net -= {tolerance}
+  elsif {id}_diff > {tolerance}
+    {id}_net += {tolerance}
+  else
+    {id}_net += {id}_diff
+  end
+  {id}_contacts += 1
+end
+x += {id}_net // ({id}_contacts + 1)
+
+@basin depth
+{id}_lowest = i
+{id}_spill = x
+for hop in 1..{depth}
+  {id}_old = {id}_lowest
+  for dir in [-1, 1, -16, 16]
+    {id}_candidate = {id}_old + dir
+    next if {id}_candidate < 0 || {id}_candidate >= {grid}.length
+    next if dir == -1 && {id}_old % 16 == 0
+    next if dir == 1 && {id}_old % 16 == 15
+    {id}_height = {grid}.fetch({id}_candidate)
+    if {id}_height < {id}_spill
+      {id}_lowest = {id}_candidate
+      {id}_spill = {id}_height
+    end
+  end
+  break if {id}_old == {id}_lowest
+end
+x -= {id}_spill
+
+@edge step
+{id}_level = x // {step}
+{id}_strength = 0
+if i >= 16
+  {id}_above = {grid}.fetch(i - 16) // {step}
+  if {id}_above != {id}_level
+    {id}_strength += 96
+  end
+end
+if i % 16 > 0
+  {id}_left = {grid}.fetch(i - 1) // {step}
+  if {id}_left != {id}_level
+    {id}_strength += 128
+  end
+end
+x = {id}_strength
+
+@vote minimum
+{id}_yes = 0
+{id}_no = 0
+for dy in -1..1
+  for dx in -1..1
+    next if i % 16 + dx < 0 || i % 16 + dx > 15
+    {id}_point = i + 16 * dy + dx
+    next if {id}_point < 0 || {id}_point >= {grid}.length
+    if {grid}.fetch({id}_point) >= {minimum}
+      {id}_yes += 1
+    else
+      {id}_no += 1
+    end
+  end
+end
+if {id}_yes > {id}_no
+  x = 255
+elsif {id}_yes < {id}_no
+  x = 0
+else
+  x = 128
+end
+
+@horizon direction
+{id}_angle = 0
+{id}_blocker = 0
+for d in 1..5
+  {id}_pos = i + {direction} * d
+  break if {id}_pos < 0 || {id}_pos >= {grid}.length
+  break if {direction} == 1 && i % 16 + d > 15
+  break if {direction} == -1 && i % 16 < d
+  {id}_rise = {grid}.fetch({id}_pos) - x
+  if {id}_rise > d * {id}_angle
+    {id}_blocker = d
+    {id}_angle = {id}_rise // d
+  end
+end
+if {id}_blocker == 0
+  x = 255
+else
+  x = (255 - {id}_angle * 2 + {id}_blocker).clamp(0, 255)
+end
+
+@cost toll
+{id}_best = x
+if i >= 16
+  {id}_north = {grid}.fetch(i - 16) + {toll}
+  if {id}_north < {id}_best
+    {id}_best = {id}_north
+  end
+end
+if i % 16 != 0
+  {id}_west = {grid}.fetch(i - 1) + {toll}
+  {id}_best = {id}_west if {id}_west < {id}_best
+end
+if i + 16 < {grid}.length
+  {id}_south = {grid}.fetch(i + 16) + {toll}
+  {id}_best = {id}_south if {id}_south < {id}_best
+end
+if i % 16 != 15
+  {id}_east = {grid}.fetch(i + 1) + {toll}
+  {id}_best = {id}_east if {id}_east < {id}_best
+end
+x = {id}_best
+
+@mask layer threshold
+if {layer} < {threshold}
+  x = 0
+end
+
+@paint layer threshold value
+if {layer} >= {threshold}
+  x = {value}
+end
+
+@invert
+x = 255 - x
+
+@rank percentile
+{id}_neighbors: array<int> = []
+for y in -1..1
+  {id}_row = i // 16 + y
+  next if {id}_row < 0 || {id}_row * 16 >= {grid}.length
+  for col in -1..1
+    {id}_column = i % 16 + col
+    next if {id}_column < 0 || {id}_column > 15
+    {id}_sample = {grid}.fetch({id}_row * 16 + {id}_column)
+    {id}_neighbors << {id}_sample
+  end
+end
+{id}_ordered = {id}_neighbors.sort
+{id}_index = ({id}_ordered.length - 1) * {percentile} // 100
+x = {id}_ordered.fetch({id}_index)
+
+@flow limit
+{id}_discharge = 0
+for dy in -1..1
+  for dx in -1..1
+    next if dx == 0 && dy == 0
+    next if i % 16 + dx < 0 || i % 16 + dx > 15
+    {id}_source = i + dy * 16 + dx
+    next if {id}_source < 0 || {id}_source >= {grid}.length
+    {id}_up = {grid}.fetch({id}_source)
+    next if {id}_up <= x
+    {id}_share = 1
+    for dir in [-16, 16, -1, 1]
+      {id}_alt = {id}_source + dir
+      next if {id}_alt < 0 || {id}_alt >= {grid}.length || {id}_alt == i
+      next if dir == 1 && {id}_source % 16 == 15
+      next if dir == -1 && {id}_source % 16 == 0
+      if {grid}.fetch({id}_alt) < {id}_up
+        {id}_share += 1
+      end
+    end
+    {id}_amount = ({id}_up - x).clamp(0, {limit})
+    {id}_discharge += {id}_amount // {id}_share
+  end
+end
+x = {id}_discharge
+
+@slope
+{id}_gx = 0
+{id}_gy = 0
+for dy in -1..1
+  for dx in -1..1
+    next if dy == 0 && dx == 0
+    {id}_col = (i % 16 + dx).clamp(0, 15)
+    {id}_row = (i // 16 + dy).clamp(0, {grid}.length // 16 - 1)
+    {id}_sample = {grid}.fetch({id}_row * 16 + {id}_col)
+    {id}_gx += {id}_sample * dx * (dy == 0 ? 2 : 1)
+    {id}_gy += {id}_sample * dy * (dx == 0 ? 2 : 1)
+  end
+end
+{id}_gx = -{id}_gx if {id}_gx < 0
+{id}_gy = -{id}_gy if {id}_gy < 0
+if {id}_gx > {id}_gy
+  x = ({id}_gx * 3 + {id}_gy) // 12
+else
+  x = ({id}_gy * 3 + {id}_gx) // 12
+end
+
+@patch tolerance
+{id}_similar = 0
+{id}_sum = 0
+{id}_weight = 0
+for dy in -1..1
+  for dx in -1..1
+    {id}_pos = i + dy * 16 + dx
+    next if {id}_pos < 0 || {id}_pos >= {grid}.length
+    next if i % 16 + dx < 0 || i % 16 + dx > 15
+    {id}_candidate = {grid}.fetch({id}_pos)
+    {id}_error = {id}_candidate - x
+    {id}_error = -{id}_error if {id}_error < 0
+    if {id}_error < {tolerance}
+      {id}_similar += 1
+      {id}_w = {tolerance} - {id}_error
+      {id}_weight += {id}_w
+      {id}_sum += {id}_candidate * {id}_w
+    end
+  end
+end
+if {id}_similar > 2
+  x = {id}_sum // {id}_weight
+end
+
+@border threshold
+{id}_transitions = 0
+{id}_last = false
+{id}_first = true
+{id}_active = 0
+for offset in [-16, -15, 1, 17, 16, 15, -1, -17, -16]
+  {id}_index = i + offset
+  {id}_dx = (offset + 17) % 16 - 1
+  next if i % 16 + {id}_dx < 0 || i % 16 + {id}_dx > 15
+  next if {id}_index < 0 || {id}_index >= {grid}.length
+  {id}_current = {grid}.fetch({id}_index) >= {threshold}
+  if !{id}_first && {id}_last != {id}_current
+    {id}_transitions += 1
+  end
+  {id}_active += 1 if {id}_current
+  {id}_last = {id}_current
+  {id}_first = false
+end
+if {id}_transitions > 2
+  x = 255
+elsif {id}_active > 0 && {id}_transitions > 0
+  x = 128
+else
+  x = 0
+end
+
+@light horizontal vertical
+{id}_east = x
+{id}_south = x
+{id}_north = x
+{id}_west = x
+if i % 16 < 15
+  {id}_east = {grid}.fetch(i + 1)
+end
+if i % 16 > 0
+  {id}_west = {grid}.fetch(i - 1)
+end
+if i + 16 < {grid}.length
+  {id}_south = {grid}.fetch(i + 16)
+end
+if i >= 16
+  {id}_north = {grid}.fetch(i - 16)
+end
+{id}_dx = {id}_east - {id}_west
+{id}_dy = {id}_south - {id}_north
+{id}_projection = {id}_dx * {horizontal} + {id}_dy * {vertical}
+{id}_norm = 256 + ({id}_dx * {id}_dx + {id}_dy * {id}_dy) // 128
+x = (132 + 64 * {id}_projection // {id}_norm).clamp(0, 255)
+
+@spreadcost friction
+{id}_minimum = x
+for dy in -1..1
+  for dx in -1..1
+    next if dy == 0 && dx == 0
+    {id}_u = i % 16 + dx
+    {id}_v = i // 16 + dy
+    next if {id}_u < 0 || {id}_u > 15 || {id}_v < 0
+    {id}_from = {id}_v * 16 + {id}_u
+    next if {id}_from >= {grid}.length
+    {id}_fee = {friction}
+    if dx != 0 && dy != 0
+      {id}_fee = {id}_fee * 141 // 100
+    end
+    {id}_option = {grid}.fetch({id}_from) + {id}_fee
+    if {id}_option < {id}_minimum
+      {id}_minimum = {id}_option
+    end
+  end
+end
+x = {id}_minimum
+
+@palette dark low high bright
+x = x.clamp(0, 255)
+if x < 64
+  x = {dark} + ({low} - {dark}) * x // 64
+elsif x < 192
+  x = {low} + ({high} - {low}) * (x - 64) // 128
+else
+  x = {high} + ({bright} - {high}) * (x - 192) // 63
+end
+
+@thin threshold
+if x >= {threshold}
+  {id}_vertical = false
+  {id}_horizontal = false
+  if i >= 16 && i + 16 < {grid}.length
+    {id}_above = {grid}.fetch(i - 16)
+    {id}_below = {grid}.fetch(i + 16)
+    {id}_vertical = x > {id}_above && x >= {id}_below
+  end
+  if i % 16 > 0 && i % 16 < 15
+    {id}_left = {grid}.fetch(i - 1)
+    {id}_right = {grid}.fetch(i + 1)
+    {id}_horizontal = x > {id}_left && x >= {id}_right
+  end
+  if !{id}_vertical && !{id}_horizontal
+    x = 0
+  end
+else
+  x = 0
+end
+
+@warp strength
+{id}_u = i % 16
+{id}_v = i // 16
+{id}_east = {grid}.fetch({id}_v * 16 + ({id}_u + 1).clamp(0, 15))
+{id}_last = {grid}.length // 16 - 1
+{id}_south = {grid}.fetch(({id}_v + 1).clamp(0, {id}_last) * 16 + {id}_u)
+{id}_ox = (x - {id}_east).clamp(-{strength}, {strength})
+{id}_oy = (x - {id}_south).clamp(-{strength}, {strength})
+{id}_cx = ({id}_u * 256 + {id}_ox).clamp(0, 15 * 256)
+{id}_cy = ({id}_v * 256 + {id}_oy).clamp(0, {id}_last * 256)
+{id}_x0 = {id}_cx // 256
+{id}_y0 = {id}_cy // 256
+{id}_x1 = ({id}_x0 + 1).clamp(0, 15)
+{id}_y1 = ({id}_y0 + 1).clamp(0, {id}_last)
+{id}_a = {grid}.fetch({id}_y0 * 16 + {id}_x0)
+{id}_b = {grid}.fetch({id}_y0 * 16 + {id}_x1)
+{id}_c = {grid}.fetch({id}_y1 * 16 + {id}_x0)
+{id}_d = {grid}.fetch({id}_y1 * 16 + {id}_x1)
+{id}_top = {id}_a + ({id}_b - {id}_a) * ({id}_cx % 256) // 256
+{id}_bottom = {id}_c + ({id}_d - {id}_c) * ({id}_cx % 256) // 256
+x = {id}_top + ({id}_bottom - {id}_top) * ({id}_cy % 256) // 256
+
+@dither
+{id}_err: array<int> = []
+---
+{id}_carry = 0
+if i % 16 != 0
+  {id}_carry += {id}_err.fetch(i - 1) * 7
+end
+if i >= 16
+  {id}_carry += {id}_err.fetch(i - 16) * 5
+  if i % 16 != 15
+    {id}_carry += {id}_err.fetch(i - 15) * 3
+  end
+  if i % 16 != 0
+    {id}_carry += {id}_err.fetch(i - 17)
+  end
+end
+{id}_adjusted = x + {id}_carry // 16
+x = {id}_adjusted >= 128 ? 255 : 0
+{id}_err << ({id}_adjusted - x)
