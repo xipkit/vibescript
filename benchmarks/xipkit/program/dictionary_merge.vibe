@@ -1,0 +1,9 @@
+def run -> int
+  a: hash<string, int> = {}
+  b: hash<string, int> = {}
+  for i in 1..3000
+    a[i.to_s] = i
+    b[(i * 2).to_s] = i + 1
+  end
+  a.merge(b) { |key, old, value| old - value }.values.sum
+end

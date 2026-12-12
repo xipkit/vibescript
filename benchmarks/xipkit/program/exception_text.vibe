@@ -1,0 +1,11 @@
+def run -> int
+  size = 0
+  for i in 1..2700
+    begin
+      raise ArgumentError, "invalid row #{i}"
+    rescue ArgumentError => e
+      size += e.message.length
+    end
+  end
+  size
+end

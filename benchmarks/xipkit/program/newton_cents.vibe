@@ -1,0 +1,15 @@
+def run -> int
+  checksum = 0
+  for n in 1..650
+    value = n * 10 ** 40
+    root = 10 ** 22
+    loop {
+      nextRoot = (root + value // root) // 2
+      break if nextRoot >= root
+      root = nextRoot
+    }
+    assert root * root <= value
+    checksum += root % 100
+  end
+  checksum
+end

@@ -1,0 +1,15 @@
+class Ticket
+  getter id: int
+
+  def initialize(@id: int)
+  end
+
+  def ==(other: Ticket) -> bool
+    @id == other.id
+  end
+end
+
+def run -> int
+  target = Ticket.new(12)
+  (1..3600).select { |i| Ticket.new(i % 23) == target }.length
+end

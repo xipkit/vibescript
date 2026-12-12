@@ -1,0 +1,9 @@
+def run -> int
+  data = [10, 20, 30, 40]
+  total = 0
+  for i in 1..5000
+    v = data.fetch(i % 7) rescue -1
+    total += v
+  end
+  total
+end

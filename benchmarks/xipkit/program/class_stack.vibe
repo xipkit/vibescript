@@ -1,0 +1,19 @@
+class Stack
+  @values: array<int> = []
+
+  def push(n: int)
+    @values << n
+  end
+
+  def pop -> int
+    @values.pop.as(int)
+  end
+end
+
+def run -> int
+  stack = Stack.new
+  for i in 1..820
+    stack.push(i)
+  end
+  (1..820).map { |n| stack.pop * n }.sum
+end

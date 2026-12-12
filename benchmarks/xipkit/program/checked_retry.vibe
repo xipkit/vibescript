@@ -1,0 +1,14 @@
+def run -> int
+  total = 0
+  for i in 1..1500
+    remaining = i % 5
+    begin
+      raise "busy" if remaining > 0
+      total += i
+    rescue
+      remaining -= 1
+      retry
+    end
+  end
+  total
+end

@@ -1,0 +1,4 @@
+def run -> int
+  ids = (1..15000).map { |i| "job:#{i * 31 % 2513}" }
+  ids.uniq.join("|").length
+end

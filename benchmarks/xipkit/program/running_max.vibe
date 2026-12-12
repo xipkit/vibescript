@@ -1,0 +1,9 @@
+def run -> int
+  high = 0
+  series = (1..20000).map { |i|
+    n = (i * 597) % 65521
+    high = n if n > high
+    high
+  }
+  series.sum
+end

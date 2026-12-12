@@ -1,0 +1,5 @@
+def run -> int
+  pivot = 127
+  records = (1..1800).map { |i| i * 337 % 2100 }
+  records.sort { |a, b| (a - pivot) ** 2 <=> (b - pivot) ** 2 }.first(64).sum
+end

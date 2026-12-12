@@ -1,0 +1,5 @@
+def run(raw: string) -> int
+  labels = JSON.parse_as(raw, array<{ name: string, ... }>)
+  names = labels.map { |r| r["name"].upcase }
+  JSON.stringify(names).length
+end

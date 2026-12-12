@@ -1,0 +1,5 @@
+def run -> int
+  rows = (1..11300).map { |i| "term#{i % 73}" }
+  groups = rows.group_by { |word| word }
+  groups.keys.sort.sum { |k| groups.fetch(k).length * k.length }
+end

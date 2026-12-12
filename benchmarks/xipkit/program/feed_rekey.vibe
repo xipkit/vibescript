@@ -1,0 +1,10 @@
+def run(raw: string) -> int
+  rows = JSON.parse_as(raw, array<hash<string, any>>)
+  total = 0
+  for row in rows
+    row["code"] = row.delete("sku")
+    row.delete("stock")
+    total += JSON.stringify(row).length
+  end
+  total
+end

@@ -1,0 +1,4 @@
+def run -> int
+  text = "prefix" + "az12345" * 300
+  (1..36).select { |i| (i % 9 == 0 ? text + "Q" : text).match?(/az[0-9]+Q/) }.length
+end

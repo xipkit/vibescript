@@ -1,0 +1,9 @@
+def run -> int
+  total = 0.0
+  for n in 1..3000
+    guess = 10.0
+    8.times { guess = (guess + n / guess) / 2.0 }
+    total += guess
+  end
+  (total * 100).to_i
+end

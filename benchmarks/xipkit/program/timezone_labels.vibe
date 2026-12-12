@@ -1,0 +1,3 @@
+def run -> int
+  (1..2800).map { |i| Time.at(1650000000 + i * 3600).utc.strftime("%Y-%m-%d %H:%M %z") }.uniq.length
+end

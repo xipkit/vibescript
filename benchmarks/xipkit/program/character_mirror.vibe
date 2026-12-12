@@ -1,0 +1,4 @@
+def run -> int
+  chars = ("色🌍éabcd " * 7200).chars
+  chars.reverse.join("").codepoints.sum
+end

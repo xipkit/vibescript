@@ -1,0 +1,12 @@
+def run -> int
+  flags = (0..14000).map { |i| i > 1 }
+  for p in 2..118
+    next if !flags.fetch(p)
+    n = p * p
+    while n <= 14000
+      flags[n] = false
+      n += p
+    end
+  end
+  flags.count(true)
+end

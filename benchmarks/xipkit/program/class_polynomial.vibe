@@ -1,0 +1,19 @@
+class Polynomial
+  @coefficients: array<int>
+
+  def initialize(@coefficients: array<int>)
+  end
+
+  def evaluate(x: int) -> int
+    result = 0
+    for a in @coefficients
+      result = result * x + a
+    end
+    result
+  end
+end
+
+def run -> int
+  curve = Polynomial.new([2, 0, -7, 3, 1])
+  (1..3800).map { |n| curve.evaluate(n % 100) }.sum
+end

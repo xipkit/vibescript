@@ -1,0 +1,6 @@
+type Price = { price: int, discount?: int, ... }
+
+def run(raw: string) -> int
+  items = JSON.parse_as(raw, array<Price>)
+  items.sum { |p| p["price"] * (100 - p.fetch("discount", 0)) // 100 }
+end

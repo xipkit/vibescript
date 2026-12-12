@@ -1,0 +1,14 @@
+def run -> int
+  path = ("home/" + "./src/../lib/a/../../" * 1400).split("/")
+  parts: array<string> = []
+  for part in path
+    next if part == "."
+    if part == ".."
+      parts.pop
+    else
+      parts << part
+    end
+  end
+  assert parts == ["home"]
+  parts.join("/").length
+end

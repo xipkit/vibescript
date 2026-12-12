@@ -1,0 +1,11 @@
+def run -> int
+  count = 0
+  for n in 1..2700
+    begin
+      host.fail
+    rescue
+      count += 1
+    end
+  end
+  count
+end

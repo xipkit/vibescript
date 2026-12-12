@@ -1,0 +1,7 @@
+def run -> int
+  n = 1
+  for k in 1..2500
+    n = n * (5001 - k) // k
+  end
+  n % 1000000007
+end

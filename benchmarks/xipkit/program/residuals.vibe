@@ -1,0 +1,10 @@
+def run -> int
+  paid = 0
+  carry = 0
+  for n in 1..13000
+    whole, carry = (n * 137 + carry).divmod(365)
+    paid += whole
+  end
+  assert paid * 365 + carry == 13000 * 13001 * 137 // 2
+  paid
+end

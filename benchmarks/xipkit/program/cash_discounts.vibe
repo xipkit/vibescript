@@ -1,0 +1,9 @@
+def run -> int
+  epoch = Time.utc(2025, 1, 1)
+  total = 0
+  for n in 1..9000
+    date = (n % 40).days.after(epoch)
+    total += (n * 98 + 50) // 100 if date < 10.days.after(epoch)
+  end
+  total
+end

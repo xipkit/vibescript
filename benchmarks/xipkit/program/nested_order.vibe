@@ -1,0 +1,6 @@
+def run -> int
+  orders = (1..800).map { |i|
+    { customer: { id: i }, lines: (1..5).map { |j| { qty: j, cost: i + j } } }
+  }
+  orders.sum { |o| o["lines"].sum { |l| l["qty"] * l["cost"] } }
+end

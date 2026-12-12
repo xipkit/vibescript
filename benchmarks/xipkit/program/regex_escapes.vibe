@@ -1,0 +1,4 @@
+def run -> int
+  fragments = (1..5600).map { |i| Regex.escape("[#{i}].*+(foo)?$") }
+  fragments.join("|").length
+end

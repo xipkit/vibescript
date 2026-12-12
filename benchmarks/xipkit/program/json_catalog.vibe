@@ -1,0 +1,4 @@
+def run -> int
+  rows = (1..4000).map { |i| { id: i, group: "G#{i % 40}", title: "Limited edition #{i}", cents: i * 299 } }
+  JSON.stringify({ version: 4, products: rows }).length
+end

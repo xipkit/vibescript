@@ -1,0 +1,13 @@
+def run -> int
+  held = money("0.00 GBP")
+  released = held
+  for n in 1..11000
+    amount = money_cents(599 + n, "GBP")
+    held += amount
+    if n % 13 == 0
+      released += held
+      held = money("0.00 GBP")
+    end
+  end
+  released.cents - held.cents
+end

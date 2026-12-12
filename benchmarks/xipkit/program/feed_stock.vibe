@@ -1,0 +1,4 @@
+def run(raw: string) -> int
+  items = JSON.parse_as(raw, array<{ stock: array<int>, ... }>)
+  items.sum { |p| p["stock"].sum }
+end

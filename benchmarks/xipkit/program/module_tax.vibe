@@ -1,0 +1,9 @@
+module Tax
+  def self.inclusive(value: int, *, rate: int = 20) -> int
+    value + (value * rate + 50) // 100
+  end
+end
+
+def run -> int
+  (1..7200).map { |n| Tax.inclusive(n, rate: n % 23) }.sum
+end

@@ -1,0 +1,7 @@
+def run -> int
+  cursor = Time.utc(2024, 1, 1)
+  for i in 1..16000
+    cursor = (i.minutes + 15.seconds).after(cursor)
+  end
+  cursor.to_i
+end

@@ -1,0 +1,12 @@
+def count_if(items: array<int>, &block: int -> bool) -> int
+  count = 0
+  for item in items
+    count += 1 if yield(item)
+  end
+  count
+end
+
+def run -> int
+  divisor = 17
+  count_if((1..15800).map { |i| i }) { |n| n % divisor == 0 }
+end

@@ -1,0 +1,4 @@
+def run -> int
+  words = ["École", "straße", "ÉCOLE", "Omaha"]
+  (0...5000).select { |i| words.fetch(i % 4).match?(/(?i)^école$/) }.length
+end

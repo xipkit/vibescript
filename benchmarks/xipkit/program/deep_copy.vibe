@@ -1,0 +1,11 @@
+def run -> int
+  counters: hash<string, array<int>> = { a: [1, 2, 3], b: [4, 5] }
+  total = 0
+  for i in 1..7200
+    candidate = counters
+    candidate["a"] << i
+    total += candidate.fetch("a").sum
+  end
+  assert counters.fetch("a").length == 3
+  total
+end

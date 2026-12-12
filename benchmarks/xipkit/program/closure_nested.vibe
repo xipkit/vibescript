@@ -1,0 +1,7 @@
+def run -> int
+  total = 0
+  (1..300).each { |r|
+    (1..75).each { |c| total += r * c if c < r }
+  }
+  total
+end

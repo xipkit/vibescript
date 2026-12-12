@@ -1,0 +1,4 @@
+def run -> int
+  fields = ["42", "-", " 4 ", "17x", "0"]
+  (0...5200).map { |i| fields.fetch(i % 5).to_i rescue 10 }.sum
+end

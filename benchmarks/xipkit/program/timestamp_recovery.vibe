@@ -1,0 +1,11 @@
+def run -> int
+  failures = 0
+  for i in 1..3400
+    begin
+      Time.parse(i.odd? ? "2026-11-01T01:30:00-04:00" : "not a date")
+    rescue
+      failures += 1
+    end
+  end
+  failures
+end

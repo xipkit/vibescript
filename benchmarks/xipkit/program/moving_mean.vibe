@@ -1,0 +1,6 @@
+def run -> int
+  inputs = (1..11000).map { |i| i % 57 }
+  total = 0
+  inputs.each_cons(7) { |window| total += window.sum // 7 }
+  total
+end

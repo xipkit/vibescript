@@ -1,0 +1,14 @@
+enum Action
+  Credit
+  Debit
+end
+
+type Entry = { action: Action, cents: int }
+
+def run -> int
+  log: array<Entry> = []
+  for i in 1..3800
+    log << { action: i.even? ? Action::Credit : Action::Debit, cents: i * 15 }
+  end
+  log.select { |e| e["action"] == Action::Debit }.sum { |e| e["cents"] }
+end

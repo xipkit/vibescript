@@ -1,0 +1,6 @@
+def run(raw: string) -> int
+  tree = JSON.parse(raw)
+  encoded = JSON.stringify(tree)
+  assert JSON.parse(encoded) == tree
+  encoded.length
+end

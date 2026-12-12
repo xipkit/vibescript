@@ -1,0 +1,4 @@
+def run -> int
+  text = "商品１２３ price42 €٤٢ " * 1300
+  text.scan(/\p{Nd}+/).length
+end

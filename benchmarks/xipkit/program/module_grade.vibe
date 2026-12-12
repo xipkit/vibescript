@@ -1,0 +1,15 @@
+module Ranking
+  module Score
+    def self.points(n: int) -> int
+      (n * 3 + 50).clamp(0, 100)
+    end
+  end
+
+  def self.grade(raw: int) -> int
+    Ranking::Score.points(raw) // 10
+  end
+end
+
+def run -> int
+  (1..5400).map { |i| Ranking.grade(i % 40 - 20) }.sum
+end

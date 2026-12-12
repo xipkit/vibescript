@@ -1,0 +1,5 @@
+def run -> int
+  day = Time.utc(2024, 6, 1)
+  endTime = 17.hours.after(day)
+  (1..15000).select { |n| (n % 1440).minutes.after(day) < endTime }.length
+end

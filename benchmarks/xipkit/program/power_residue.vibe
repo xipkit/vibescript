@@ -1,0 +1,8 @@
+def run -> int
+  modulus = 2 ** 127 - 1
+  seed = 3
+  for i in 1..6200
+    seed = (seed * seed + i) % modulus
+  end
+  seed % 65537
+end

@@ -1,0 +1,4 @@
+def run -> int
+  stamps = (1..3300).map { |n| Time.at(1600000000 + n * 60).utc.iso8601 }
+  stamps.join(",").length
+end

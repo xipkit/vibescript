@@ -1,0 +1,13 @@
+def run -> int
+  longest = 0
+  for seed in 1..800
+    n = seed
+    steps = 0
+    while n != 1
+      n = n.even? ? n // 2 : 3 * n + 1
+      steps += 1
+    end
+    longest = steps if steps > longest
+  end
+  longest
+end

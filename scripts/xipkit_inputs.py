@@ -60,3 +60,16 @@ def triage():
 def payload(name):
     factory = {"close_books": close_books, "fulfillment": fulfillment, "triage": triage}[name]
     return json.dumps(factory(), separators=(",", ":"))
+
+
+def document():
+    """A product feed with optional discounts, Unicode, escapes and nested inventory."""
+    products = []
+    for i in range(2048):
+        row = dict(id=i, sku=f"SKU-{i:06}", name=f'茶 "{i}"\nCafé', active=i % 5 != 0,
+                   price=100 + i * 37 % 5000, stock=[i % 11, i % 19, i % 23],
+                   vendor=dict(code=f"V{i % 32}", region=["MI", "ON", "NY"][i % 3]))
+        if i % 3 == 0:
+            row["discount"] = i % 20
+        products.append(row)
+    return json.dumps(products, ensure_ascii=False, separators=(",", ":"))

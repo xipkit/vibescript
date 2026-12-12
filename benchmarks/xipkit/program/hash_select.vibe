@@ -1,0 +1,8 @@
+def run -> int
+  table: hash<string, int> = {}
+  for n in 1..7500
+    table[n.to_s] = n % 23
+  end
+  table.keep_if { |k, v| v > 10 }
+  table.values.sum
+end

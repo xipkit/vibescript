@@ -1,0 +1,8 @@
+def transfer(n: int, a: int, b: int, spare: int) -> int
+  return 0 if n == 0
+  transfer(n - 1, a, spare, b) + a * 10 + b + transfer(n - 1, spare, b, a)
+end
+
+def run -> int
+  transfer(13, 1, 3, 2)
+end

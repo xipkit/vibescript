@@ -1,0 +1,10 @@
+module Units
+  def self.duration(seconds: int) -> string
+    minutes, rest = seconds.divmod(60)
+    format("%02d:%02d", minutes, rest)
+  end
+end
+
+def run -> int
+  (1..3800).map { |n| Units.duration(n * 13) }.join(",").length
+end

@@ -1,0 +1,9 @@
+def run -> int
+  stack: array<int> = []
+  total = 0
+  for i in 1..12000
+    stack << i
+    total += stack.pop.as(int) if i % 3 != 0
+  end
+  total
+end

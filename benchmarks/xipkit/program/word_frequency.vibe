@@ -1,0 +1,5 @@
+def run -> int
+  text = "red blue green orange red blue purple orange " * 4200
+  counts = text.split(" ").tally
+  counts.values.sum { |n| n * n }
+end

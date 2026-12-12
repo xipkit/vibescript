@@ -1,0 +1,8 @@
+def run -> int
+  result = 0
+  for i in 1..3200
+    v = host.checked(i % 5).as(int) rescue 9
+    result += v
+  end
+  result
+end

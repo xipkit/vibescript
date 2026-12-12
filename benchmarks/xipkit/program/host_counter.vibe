@@ -1,0 +1,7 @@
+def run -> int
+  total = 0
+  for i in 1..5000
+    total += host.next.as(int) if i % 3 != 0
+  end
+  total
+end

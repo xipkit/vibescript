@@ -1,0 +1,4 @@
+def run -> int
+  text = "café 東京🍵" * 1400
+  (1..180).map { |i| text.index("🍵", i * 49).as(int) }.sum
+end

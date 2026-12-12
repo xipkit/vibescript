@@ -1,0 +1,4 @@
+def run -> int
+  lines = (1..2400).map { |i| format("INV-%06d,%d.%02d", i, i // 100, i % 100) }
+  lines.join("\r\n").length
+end

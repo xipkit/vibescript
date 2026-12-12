@@ -1,0 +1,5 @@
+def run -> int
+  counts = (0...256).map { |i| 0 }
+  ("héllo! 日" * 1300).each_byte { |b| counts[b] = counts.fetch(b) + 1 }
+  counts.sum { |n| n * n }
+end

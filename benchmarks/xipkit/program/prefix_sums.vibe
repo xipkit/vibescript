@@ -1,0 +1,7 @@
+def run -> int
+  series: array<int> = [0]
+  for i in 1..22000
+    series << series.fetch(i - 1) + i % 31
+  end
+  series.sum
+end

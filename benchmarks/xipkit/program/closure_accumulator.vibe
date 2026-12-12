@@ -1,0 +1,8 @@
+def run -> int
+  seen = 0
+  offsets = (1..31000).map { |n|
+    seen += n % 12
+    seen
+  }
+  offsets.fetch(5000) + seen
+end

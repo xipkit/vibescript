@@ -1,0 +1,6 @@
+type Product = { sku: string, cost: int, ... }
+
+def run -> int
+  data: array<any> = [{ sku: "a", cost: 100, old: true }, { sku: "b", cost: 250 }]
+  (1..5100).map { |i| data.fetch(i % 2).as(Product)["cost"] }.sum
+end

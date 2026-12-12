@@ -1,0 +1,9 @@
+def run -> int
+  cells = (0...70).map { |n| (0...70).map { |i| 0 } }
+  for i in 0...70
+    for j in 0...70
+      cells[i][j] = (i + j) % 70
+    end
+  end
+  cells.sum { |row| row.fetch(25) }
+end

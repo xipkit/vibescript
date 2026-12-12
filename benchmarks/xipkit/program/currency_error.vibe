@@ -1,0 +1,13 @@
+def run -> int
+  balance = money("0.00 USD")
+  bad = 0
+  for line in 1..5600
+    begin
+      nextBalance = balance + money_cents(line, line % 3 == 0 ? "EUR" : "USD")
+      balance = nextBalance
+    rescue
+      bad += 1
+    end
+  end
+  balance.cents + bad
+end

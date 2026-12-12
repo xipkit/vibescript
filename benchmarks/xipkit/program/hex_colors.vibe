@@ -1,0 +1,4 @@
+def run -> int
+  colors = ["ff3344 ", "00cc66", "AB_DC_EF", "112233"]
+  (1..14000).map { |i| colors.fetch(i % 4).hex }.sum
+end

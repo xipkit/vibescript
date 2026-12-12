@@ -1,0 +1,7 @@
+def run -> int
+  dict: hash<string, string> = {}
+  for i in 1..3400
+    dict["record-#{i}"] = "alpha/" * 45
+  end
+  JSON.parse_as(JSON.stringify(dict), hash<string, string>).values.sum { |s| s.length }
+end

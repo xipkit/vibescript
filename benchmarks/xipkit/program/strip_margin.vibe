@@ -1,0 +1,4 @@
+def run -> int
+  raw = "  \t  résumé   \r\n" * 12000
+  raw.split("\n").sum { |s| s.strip.length }
+end

@@ -1,0 +1,4 @@
+def run -> int
+  fields = [" -3.125e2 ", "0x1.8p+1", "+0.75", "8.000"]
+  (0...12800).map { |i| fields.fetch(i % 4).to_f }.sum(0.0).to_i
+end

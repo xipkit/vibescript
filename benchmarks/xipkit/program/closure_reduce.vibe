@@ -1,0 +1,5 @@
+def run -> int
+  modulus = 997
+  ids = (1..21500).map { |n| n % 300 }
+  ids.reduce(13) { |sum, n| (sum * 33 + n) % modulus }
+end

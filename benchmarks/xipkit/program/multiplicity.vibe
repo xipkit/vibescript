@@ -1,0 +1,5 @@
+def run -> int
+  a = (1..14000).map { |i| i % 272 }
+  b = (1..5900).map { |i| i % 170 }
+  a.difference(b).sum + b.union(a).length
+end

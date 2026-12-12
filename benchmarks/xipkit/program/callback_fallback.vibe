@@ -1,0 +1,4 @@
+def run -> int
+  rows = (1..2000).map { |i| i.even? ? "24" : "bad" }
+  rows.map { |r| blocks.recover(r) { |s| s.as(string).to_i } }.count("recovered")
+end

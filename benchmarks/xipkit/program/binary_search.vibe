@@ -1,0 +1,10 @@
+def locate(goal: int, left: int, right: int) -> int
+  return left if left == right
+  mid = (left + right) // 2
+  return locate(goal, left, mid) if mid * mid >= goal
+  locate(goal, mid + 1, right)
+end
+
+def run -> int
+  (1..1800).map { |i| locate(i * 720, 0, 4096) }.sum
+end

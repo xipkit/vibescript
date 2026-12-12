@@ -1,0 +1,4 @@
+def run -> int
+  grid = (1..150).map { |i| (1..150).map { |j| i * j } }
+  (0...150).map { |col| grid.map { |row| row.fetch(col) }.max.as(int) }.sum
+end

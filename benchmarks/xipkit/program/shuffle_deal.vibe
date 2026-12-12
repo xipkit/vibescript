@@ -1,0 +1,5 @@
+def run -> int
+  srand(733)
+  deck = (1..52).map { |n| n }
+  (1..3100).map { |i| deck.shuffle.first(5).sum }.sum
+end

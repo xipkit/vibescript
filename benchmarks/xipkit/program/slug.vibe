@@ -1,0 +1,4 @@
+def run -> int
+  names = (1..3800).map { |i| "  Straße #{i} Über ".strip.downcase.split(" ").join("-") }
+  names.join("/").length
+end

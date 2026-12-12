@@ -1,0 +1,9 @@
+def partition_cost(size: int) -> int
+  return 0 if size <= 1
+  pivot = size // 3
+  size + partition_cost(pivot) + partition_cost(size - pivot - 1)
+end
+
+def run -> int
+  partition_cost(19000)
+end

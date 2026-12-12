@@ -1,0 +1,5 @@
+def run -> int
+  threshold = 37
+  values = (1..26000).select { |n| n % 100 >= threshold }
+  values.map { |n| n - threshold }.sum
+end

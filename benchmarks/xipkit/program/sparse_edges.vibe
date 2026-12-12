@@ -1,0 +1,9 @@
+def run -> int
+  edges: hash<string, array<int>> = {}
+  for n in 1..3200
+    key = (n % 41).to_s
+    edges[key] = [] if edges[key] == nil
+    edges[key] << n % 83
+  end
+  edges.values.sum { |v| v.uniq.length }
+end

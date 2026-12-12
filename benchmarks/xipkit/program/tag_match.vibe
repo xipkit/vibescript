@@ -1,0 +1,5 @@
+def run -> int
+  pattern = /<([a-z]+)>([^<]+)/
+  text = "<b>bold</b><p>hello</p>" * 900
+  text.scan(pattern).length
+end

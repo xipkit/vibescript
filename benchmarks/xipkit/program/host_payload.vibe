@@ -1,0 +1,10 @@
+def run -> int
+  sum = 0
+  for i in 1..1200
+    record = { id: i, tags: ["a", "b"] }
+    reply = host.echo(record).as(array<any>)
+    args = reply.fetch(0).as(array<{ id: int, tags: array<string> }>)
+    sum += args.fetch(0)["id"]
+  end
+  sum
+end

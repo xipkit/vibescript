@@ -1,0 +1,5 @@
+def run -> int
+  gap = " \t\r\n" * 52
+  text = "[" + (gap + "null,") * 4200 + "true]"
+  (1..6).map { |i| JSON.parse(text).as(array<any>).length }.sum
+end

@@ -1,0 +1,9 @@
+def run(raw: string) -> int
+  items = JSON.parse_as(raw, array<{ id: int, sku: string, ... }>)
+  index: hash<string, int> = {}
+  for p in items
+    index[p["sku"]] = p["id"]
+  end
+  assert index.length == items.length
+  JSON.stringify(index).length
+end

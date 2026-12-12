@@ -1,0 +1,4 @@
+def run -> int
+  source = "name = 4 # value\n# full line\n" * 1700
+  source.gsub(/#[^\n]*/, "").length
+end

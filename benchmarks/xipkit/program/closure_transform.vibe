@@ -1,0 +1,9 @@
+def run -> int
+  prefix = "no."
+  serial = 0
+  labels = (1..12500).map { |n|
+    serial += n % 5
+    "#{prefix}#{serial}"
+  }
+  labels.uniq.length
+end

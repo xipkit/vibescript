@@ -46,10 +46,13 @@ def size(source):
 def catalog():
     cases = {}
     answers = json.loads((SUITE / "answers.json").read_text())
+    document = xipkit_inputs.document()
     for group in ("program", "app"):
         for path in (SUITE / group).glob("*.vibe"):
             name = group + "/" + path.stem
             case = dict(source=path.read_text(), args=[], expected=answers[name])
+            if path.stem.startswith("feed_"):
+                case["args"] = [document]
             if group == "app":
                 case["args"] = [xipkit_inputs.payload(path.stem)]
                 case["expected"] = json.dumps(answers[name], separators=(",", ":"))

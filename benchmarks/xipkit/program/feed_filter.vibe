@@ -1,0 +1,5 @@
+def run(raw: string) -> int
+  all = JSON.parse(raw).as(array<hash<string, any>>)
+  available = all.select { |row| row.fetch("active").as(bool) }
+  JSON.stringify(available).length
+end

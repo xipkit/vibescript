@@ -1,0 +1,10 @@
+def run -> int
+  profit = money("0.00 USD")
+  for n in 1..4500
+    euros = money_cents(n * 123, "EUR")
+    ask = money_cents(euros.cents * 113, "USD") / 100
+    bid = money_cents(euros.cents * 111, "USD") / 100
+    profit += ask - bid
+  end
+  profit.cents
+end

@@ -1,0 +1,9 @@
+module Pipe
+  def self.twice(x: int, &block: int -> int) -> int
+    yield(yield(x))
+  end
+end
+
+def run -> int
+  (1..4400).map { |i| Pipe.twice(i) { |x| x * 2 + 1 } }.sum
+end

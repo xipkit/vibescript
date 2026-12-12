@@ -1,0 +1,4 @@
+def run -> int
+  sales = (1..2700).map { |i| { day: Time.at(i * 86400).utc, cents: i * 7 } }
+  sales.select { |r| r["day"].strftime("%m") == "02" }.sum { |r| r["cents"] }
+end

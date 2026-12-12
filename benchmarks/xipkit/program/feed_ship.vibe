@@ -1,0 +1,6 @@
+type Parcel = { vendor: { region: string, ... }, stock: array<int>, ... }
+
+def run(raw: string) -> int
+  rows = JSON.parse_as(raw, array<Parcel>)
+  rows.select { |r| r["vendor"]["region"] == "ON" }.sum { |r| r["stock"].fetch(1) }
+end

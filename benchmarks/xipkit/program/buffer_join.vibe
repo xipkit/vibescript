@@ -1,0 +1,7 @@
+def run -> int
+  fragments: array<string> = []
+  for i in 0...13000
+    fragments << "col#{i}=#{i * 17}"
+  end
+  fragments.join("&").length
+end

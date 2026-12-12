@@ -1,0 +1,7 @@
+def run -> int
+  labels = (1..2000).map { |i| "release/2.#{i}.0" }
+  labels.sum { |s|
+    match = s.match(/(\d+)\.(\d+)\.(\d+)$/)
+    match == nil ? -1 : match.fetch(2).to_i
+  }
+end

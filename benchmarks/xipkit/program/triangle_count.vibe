@@ -1,0 +1,11 @@
+def run -> int
+  hits = 0
+  for a in 1..350
+    for b in a..400
+      c = 660 - a - b
+      break if c < b
+      hits += 1 if a + b > c
+    end
+  end
+  hits
+end

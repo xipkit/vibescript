@@ -1,0 +1,12 @@
+def run -> int
+  paid = 0
+  for loan in 1..160
+    principal = money_cents(120000 + loan * 45, "USD")
+    48.times {
+      fee = principal * 45 / 10000
+      principal -= money("20.00 USD")
+      paid += fee.cents
+    }
+  end
+  paid
+end

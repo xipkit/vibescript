@@ -1,0 +1,8 @@
+type Pair = [int, string]
+
+
+def run -> int
+  text = "[" + "[1,\"test\"]," * 8500 + "[2,\"last\"]]"
+  pairs = JSON.parse_as(text, array<Pair>)
+  pairs.sum { |p| p.fetch(1).as(string).length }
+end

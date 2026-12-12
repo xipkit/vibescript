@@ -1,0 +1,4 @@
+def run -> int
+  lines = ("us|orders|200|1700\neu|export|429|360\n" * 2100).split("\n")
+  lines.sum { |s| s.split("|").fetch(3).to_i }
+end

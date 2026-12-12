@@ -1,0 +1,14 @@
+class Cell
+  property counter: int
+
+  def initialize(@counter: int)
+  end
+end
+
+def run -> int
+  shared = Cell.new(0)
+  references = (1..4000).map { |n| shared }
+  references.each { |cell| cell.counter += 1 }
+  assert shared.counter == references.length
+  shared.counter
+end

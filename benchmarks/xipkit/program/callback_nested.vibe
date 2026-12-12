@@ -1,0 +1,9 @@
+def run -> int
+  total = 0
+  for i in 1..1400
+    blocks.once(i) { |x|
+      blocks.once(i + 1) { |y| total += x.as(int) * y.as(int) }
+    }
+  end
+  total
+end

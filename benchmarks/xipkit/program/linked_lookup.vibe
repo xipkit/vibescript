@@ -1,0 +1,21 @@
+class Link
+  @prior: Link?
+  @id: int
+
+  def initialize(@prior: Link?, @id: int)
+  end
+
+  def has?(key: int) -> bool
+    return true if key == @id
+    nextLink = @prior
+    nextLink != nil && nextLink.has?(key)
+  end
+end
+
+def run -> int
+  last = Link.new(nil, 0)
+  for n in 1..50
+    last = Link.new(last, n)
+  end
+  (1..360).select { |i| last.has?(i % 80) }.length
+end

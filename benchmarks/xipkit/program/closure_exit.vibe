@@ -1,0 +1,10 @@
+def search(target: int) -> int
+  (1..100).each { |a|
+    (1..10).each { |b| return a if a * b == target }
+  }
+  -1
+end
+
+def run -> int
+  (1..170).map { |n| search(n) }.sum
+end

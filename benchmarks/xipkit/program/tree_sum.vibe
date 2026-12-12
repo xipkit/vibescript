@@ -1,0 +1,9 @@
+def fold(values: array<int>, lo: int, hi: int) -> int
+  return values.fetch(lo) if hi == lo + 1
+  mid = (hi + lo) // 2
+  fold(values, lo, mid) + fold(values, mid, hi)
+end
+
+def run -> int
+  fold((0...8192).map { |i| i % 17 }, 0, 8192)
+end
