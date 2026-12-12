@@ -13,7 +13,7 @@ end
 def run -> int
   versions: array<array<string>> = []
   history = History.new
-  for i in 1..120
+  for i in 1..900
     history.add("v#{i}")
     versions << history.names if i % 4 == 0
   end

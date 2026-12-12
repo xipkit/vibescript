@@ -1,6 +1,6 @@
 def run -> int
   extras = 0
-  for i in 1..400
+  for i in 1..4800
     bill = money_cents(i * 37 + 5, "USD")
     portion = bill / 7
     remainder = bill - portion * 7

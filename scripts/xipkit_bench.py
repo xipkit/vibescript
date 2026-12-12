@@ -59,7 +59,7 @@ def catalog():
                 case["expected"] = json.dumps(answers[name], separators=(",", ":"))
             if path.stem.startswith("host_"):
                 case["capability_probe"] = True
-                case["globals"] = {"settings": {"limit": 300, "wait": 10}, "failures": 0}
+                case["globals"] = {"settings": {"limit": 4500, "wait": 10}, "failures": 0}
             if path.stem.startswith("callback_"):
                 case["block_probe"] = True
             cases[name] = case

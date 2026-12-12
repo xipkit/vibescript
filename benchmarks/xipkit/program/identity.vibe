@@ -9,7 +9,7 @@ end
 def run -> int
   labels = [Label.new, Label.new, Label.new]
   views = labels.dup
-  for i in 0...600
+  for i in 0...4800
     label = views.fetch(i % 3)
     label.weight += i
   end

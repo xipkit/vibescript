@@ -1,5 +1,5 @@
 def run -> int
-  batch = (1..500).map { |i| i * 2 }
+  batch = (1..4000).map { |i| i * 2 }
   offset = 5
   blocks.each(batch) { |v| v.as(int) + offset }.as(array<int>).sum
 end

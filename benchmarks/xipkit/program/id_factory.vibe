@@ -9,7 +9,7 @@ class Ticket
 end
 
 def run -> string
-  keys = (1..300).map { |i| Ticket.new(i.even? ? "VIBE" : "XIP").key }
-  assert keys.uniq.length == 300
-  keys.fetch(299)
+  keys = (1..3000).map { |i| Ticket.new(i.even? ? "VIBE" : "XIP").key }
+  assert keys.uniq.length == 3000
+  keys.fetch(2999)
 end

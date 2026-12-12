@@ -1,7 +1,7 @@
 def run -> int
   names: array<string?> = [" A ", nil, " Bob", "", "Zoë "]
   length = 0
-  for i in 0...800
+  for i in 0...16000
     n = names[i % 5]&.strip&.length
     length += n if n != nil
   end

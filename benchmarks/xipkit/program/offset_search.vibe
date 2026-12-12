@@ -1,5 +1,5 @@
 def run -> int
-  text = "αβγ ★ " * 150
+  text = "αβγ ★ " * 300
   offset = 0
   total = 0
   pattern = /★/

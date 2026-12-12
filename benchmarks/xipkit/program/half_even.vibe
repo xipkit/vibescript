@@ -6,5 +6,5 @@ def rounded(n: int, d: int) -> int
 end
 
 def run -> int
-  (-400..800).map { |n| rounded(n, 8) }.sum
+  (-4000..2400).map { |n| rounded(n, 8) }.sum
 end

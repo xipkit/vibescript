@@ -1,5 +1,5 @@
 def run -> int
   pattern = Regex.union("C++", "node.js", "F#", "A/B")
   lines = ["C++ build", "nodeXjs", "A/B", "F", "js"]
-  (0...1000).select { |i| pattern.match?(lines.fetch(i % 5)) }.length
+  (0...4000).select { |i| pattern.match?(lines.fetch(i % 5)) }.length
 end

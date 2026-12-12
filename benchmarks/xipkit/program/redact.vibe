@@ -1,5 +1,5 @@
 def run -> int
-  text = "email=ada@example.net event=click\n" * 300
+  text = "email=ada@example.net event=click\n" * 600
   masked = Regex.replace_all(text, "email=([^@ ]+)@([^ ]+)", "email=***@$2")
   assert !masked.include?("ada")
   masked.length

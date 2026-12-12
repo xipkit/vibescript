@@ -1,7 +1,7 @@
 def run -> int
-  target = money("10.00 USD")
+  target = money("500.00 USD")
   missing = 0
-  for i in 0..300
+  for i in 0..10000
     deposit = money_cents(i * 7, "USD")
     next if deposit >= target
     missing += (target - deposit).cents

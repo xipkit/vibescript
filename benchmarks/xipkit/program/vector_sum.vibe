@@ -12,7 +12,7 @@ end
 
 def run -> array<int>
   point = Vector.new(0, 0)
-  for i in 1..300
+  for i in 1..1500
     point = point + Vector.new(i, i % 6)
   end
   [point.x, point.y]

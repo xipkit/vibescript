@@ -15,7 +15,7 @@ end
 def run -> int
   node = Node.new(nil, 0)
   total = 0
-  for i in 1..40
+  for i in 1..120
     node = Node.new(node, i)
     total += node.sum
   end

@@ -1,6 +1,6 @@
 def run -> int
   recoveries = 0
-  for i in 1..100
+  for i in 1..1500
     result = blocks.recover(i) { |n|
       raise "rejected" if n.as(int).odd?
       "ok"

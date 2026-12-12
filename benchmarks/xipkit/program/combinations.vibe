@@ -1,4 +1,4 @@
 def run -> int
-  items = (1..20).map { |i| i }
-  items.combination(3).select { |group| group.sum == 30 }.length
+  items = (1..46).map { |i| i }
+  items.combination(3).select { |group| group.sum == 69 }.length
 end

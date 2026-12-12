@@ -1,7 +1,7 @@
 def run -> int
   score = 0
   paths = ["/repos/abc/issues/1", "/users/ada", "/repos/x", "/health"]
-  for i in 0...600
+  for i in 0...4200
     score += case paths.fetch(i % 4)
              when /^\/repos\/\w+\/issues\/\d+$/ then 5
              when /^\/users\/\w+$/ then 2

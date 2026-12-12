@@ -1,5 +1,5 @@
 def run -> int
-  lines = (1..250).map { |i| i % 10 == 0 ? "bad" : "{\"ms\":#{i}}" }
+  lines = (1..3000).map { |i| i % 10 == 0 ? "bad" : "{\"ms\":#{i}}" }
   total = 0
   bad = 0
   for line in lines
@@ -10,6 +10,6 @@ def run -> int
       bad += 1
     end
   end
-  assert bad == 25
+  assert bad == 300
   total
 end

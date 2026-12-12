@@ -27,7 +27,7 @@ end
 
 def run -> int
   worker = Worker.new
-  for i in 1..600
+  for i in 1..4200
     worker.tick(i % 3 == 0)
   end
   worker.completed

@@ -1,5 +1,5 @@
 def run -> int
-  rows = (1..300).map { |i| { note: "line\n\"#{i}\"\t\\", valid: i.odd? } }
+  rows = (1..8000).map { |i| { note: "line\n\"#{i}\"\t\\", valid: i.odd? } }
   encoded = JSON.stringify(rows)
   assert encoded.include?("\\n")
   encoded.length

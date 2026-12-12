@@ -10,5 +10,5 @@ end
 
 def run -> int
   fields: array<int | string | bool> = [1, false, " ON ", -3, true]
-  (0...500).map { |i| label(fields.fetch(i % 5)) }.tally.fetch("on")
+  (0...5000).map { |i| label(fields.fetch(i % 5)) }.tally.fetch("on")
 end
