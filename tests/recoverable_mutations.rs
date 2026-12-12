@@ -14,6 +14,91 @@ fn result(source: &str) -> serde_json::Value {
 }
 
 #[test]
+fn rescued_additions_preserve_money_locals() {
+    for assignment in [
+        r#"balance += money("0.50 EUR")"#,
+        r#"balance = balance + money("0.50 EUR")"#,
+    ] {
+        let source = format!(
+            r#"
+def run -> array<int | string>
+  balance = money("1.00 USD")
+  message = begin
+    {assignment}
+    ""
+  rescue RuntimeError => error
+    error.message
+  end
+  [balance.cents, message]
+end
+run
+"#
+        );
+        assert_eq!(
+            result(&source),
+            serde_json::json!([100, "money currency mismatch"]),
+            "{assignment}"
+        );
+    }
+}
+
+#[test]
+fn a_rejected_addition_preserves_the_latest_value_of_its_target() {
+    let source = r#"
+def run -> array<int | string>
+  balance = money("1.00 USD")
+  message = begin
+    balance += begin
+      balance = money("2.00 USD")
+      money("0.50 EUR")
+    end
+    ""
+  rescue RuntimeError => error
+    error.message
+  end
+  [balance.cents, message]
+end
+run
+"#;
+    assert_eq!(
+        result(source),
+        serde_json::json!([200, "money currency mismatch"])
+    );
+}
+
+#[test]
+fn a_rejected_addition_preserves_a_root_binding() {
+    let mut engine = Engine::new();
+    engine.declare_global("balance", "money").unwrap();
+    let script = engine
+        .compile(
+            r#"
+def run -> int
+  begin
+    balance += money("0.50 EUR")
+  rescue RuntimeError
+    balance += money("0.25 USD")
+  end
+  balance.cents
+end
+"#,
+        )
+        .unwrap();
+    let input = Value::money(100, "USD").unwrap();
+    let output = script
+        .call(
+            "run",
+            &[],
+            CallOptions {
+                globals: [("balance".to_owned(), input)].into(),
+                ..CallOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(output.value.as_int(), Some(125));
+}
+
+#[test]
 fn rejected_updates_preserve_local_and_nested_bindings() {
     for (source, expected) in [
         (

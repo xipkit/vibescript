@@ -173,9 +173,13 @@ fn float_modulo(a: f64, b: f64) -> f64 {
     }
 }
 
-pub(crate) fn binary(ctx: &mut CallContext, op: &str, a: Value, b: Value) -> Result<Value> {
+pub(crate) fn binary(ctx: &mut CallContext, op: &str, mut a: Value, b: Value) -> Result<Value> {
+    if op == "+" {
+        add(ctx, &mut a, &b)?;
+        return Ok(a);
+    }
     if op == "//" {
-        return floor_division(ctx, a, b);
+        return floor_division(ctx, &a, &b);
     }
     if op == "%"
         && let Kind::Bytes(pattern) = &a.0
@@ -224,104 +228,121 @@ pub(crate) fn binary(ctx: &mut CallContext, op: &str, a: Value, b: Value) -> Res
         }
         return crate::sets::binary(ctx, op, &a, &b);
     }
-    if op == "+"
-        && matches!(a.0, Kind::Array(_))
+    arithmetic(ctx, op, &a, &b)
+}
+
+/// Adds to the left operand, preserving its value on failure.
+pub(crate) fn add(ctx: &mut CallContext, a: &mut Value, b: &Value) -> Result<()> {
+    if matches!(a.0, Kind::Array(_))
         && let Some(values) = b.as_array()
     {
-        return a.push(ctx, values);
+        return a.extend_array(ctx, values);
     }
-    if op == "+" && (matches!(a.0, Kind::Bytes(_)) || matches!(b.0, Kind::Bytes(_))) {
-        let scalar = |v: &Value| {
-            matches!(
-                v.0,
-                Kind::Bytes(_)
-                    | Kind::Symbol(_)
-                    | Kind::Int(_)
-                    | Kind::Big(_)
-                    | Kind::Float(_)
-                    | Kind::Bool(_)
-                    | Kind::Money(_)
-                    | Kind::Duration(_)
-                    | Kind::Time(_)
-                    | Kind::Zoned(_)
-                    | Kind::EnumMember(_)
-                    | Kind::Regex(_)
-                    | Kind::Range(_)
-            )
-        };
-        if !scalar(&a) || !scalar(&b) {
-            return Err(unsupported(op));
-        }
-        let a = if matches!(a.0, Kind::Bytes(_)) {
-            a
-        } else {
-            to_string(ctx, &a)?
-        };
+    if matches!(a.0, Kind::Bytes(_)) {
+        let right;
         let b = if matches!(b.0, Kind::Bytes(_)) {
             b
         } else {
-            to_string(ctx, &b)?
+            right = string_operand(ctx, b)?;
+            &right
         };
-        let b_bytes = b.require_bytes()?;
-        let a_len = a.require_bytes()?.len();
-        let Some(length) = a_len.checked_add(b_bytes.len()) else {
-            return ctx.fail(ErrorKind::Memory, "concatenation size overflow");
-        };
-        if length <= crate::value::Bytes::INLINE_CAPACITY {
-            let a_bytes = a.require_bytes()?;
-            let mut inline = [0u8; crate::value::Bytes::INLINE_CAPACITY];
-            for (slot, &byte) in inline.iter_mut().zip(a_bytes.iter().chain(b_bytes)) {
-                *slot = byte;
-            }
-            if !a_bytes.is_empty() {
-                ctx.work_bytes(a_bytes.len())?;
-            }
-            if !b_bytes.is_empty() {
-                ctx.work_bytes(b_bytes.len())?;
-            }
-            ctx.checkpoint()?;
-            let bytes = inline
-                .get(..length)
-                .and_then(crate::value::Bytes::inline)
-                .ok_or(crate::checked::violation(
-                    "inline concatenation must fit inline capacity",
-                ))?;
-            return Ok(Value(Kind::Bytes(bytes)));
-        }
-        let Kind::Bytes(a_storage) = a.0 else {
-            return Err(Error::from(crate::checked::violation(
-                "expected string operand",
-            )));
-        };
-        let a_storage = match a_storage.try_append_in_place(ctx, b_bytes)? {
-            Ok(appended) => return Ok(Value(Kind::Bytes(appended))),
-            Err(unmodified) => unmodified,
-        };
-        // Reserve the full length up front, so one allocation holds the
-        // result instead of growing through a second that copies `a` again.
-        let mut out = Buffer::with_capacity(ctx, length)?;
-        out.extend(ctx, a_storage.data())?;
-        out.extend(ctx, b_bytes)?;
-        return Value::from_bytes(ctx, out);
+        return concatenate(ctx, a, b.require_bytes()?);
     }
-    if crate::time::stamp(&a).is_some() || crate::time::stamp(&b).is_some() {
-        return crate::time::binary(ctx, op, &a, &b);
+    if let Kind::Bytes(b) = &b.0 {
+        let mut left = string_operand(ctx, a)?;
+        concatenate(ctx, &mut left, b.data())?;
+        *a = left;
+    } else {
+        *a = arithmetic(ctx, "+", a, b)?;
+    }
+    Ok(())
+}
+
+fn string_operand(ctx: &mut CallContext, value: &Value) -> Result<Value> {
+    if matches!(
+        value.0,
+        Kind::Symbol(_)
+            | Kind::Int(_)
+            | Kind::Big(_)
+            | Kind::Float(_)
+            | Kind::Bool(_)
+            | Kind::Money(_)
+            | Kind::Duration(_)
+            | Kind::Time(_)
+            | Kind::Zoned(_)
+            | Kind::EnumMember(_)
+            | Kind::Regex(_)
+            | Kind::Range(_)
+    ) {
+        to_string(ctx, value)
+    } else {
+        Err(unsupported("+"))
+    }
+}
+
+fn concatenate(ctx: &mut CallContext, a: &mut Value, b_bytes: &[u8]) -> Result<()> {
+    let a_len = a.require_bytes()?.len();
+    let Some(length) = a_len.checked_add(b_bytes.len()) else {
+        return ctx.fail(ErrorKind::Memory, "concatenation size overflow");
+    };
+    if length <= crate::value::Bytes::INLINE_CAPACITY {
+        let a_bytes = a.require_bytes()?;
+        let mut inline = [0u8; crate::value::Bytes::INLINE_CAPACITY];
+        for (slot, &byte) in inline.iter_mut().zip(a_bytes.iter().chain(b_bytes)) {
+            *slot = byte;
+        }
+        if !a_bytes.is_empty() {
+            ctx.work_bytes(a_bytes.len())?;
+        }
+        if !b_bytes.is_empty() {
+            ctx.work_bytes(b_bytes.len())?;
+        }
+        ctx.checkpoint()?;
+        let bytes = inline
+            .get(..length)
+            .and_then(crate::value::Bytes::inline)
+            .ok_or(crate::checked::violation(
+                "inline concatenation must fit inline capacity",
+            ))?;
+        *a = Value(Kind::Bytes(bytes));
+        return Ok(());
+    }
+    let Kind::Bytes(a_storage) = &mut a.0 else {
+        return Err(Error::from(crate::checked::violation(
+            "expected string operand",
+        )));
+    };
+    if a_storage.try_append_in_place(ctx, b_bytes)? {
+        return Ok(());
+    }
+    // Reserve the full length up front, so one allocation holds the
+    // result instead of growing through a second that copies `a` again.
+    let mut out = Buffer::with_capacity(ctx, length)?;
+    out.extend(ctx, a_storage.data())?;
+    out.extend(ctx, b_bytes)?;
+    *a = Value::from_bytes(ctx, out)?;
+    Ok(())
+}
+
+fn arithmetic(ctx: &mut CallContext, op: &str, a: &Value, b: &Value) -> Result<Value> {
+    if crate::time::stamp(a).is_some() || crate::time::stamp(b).is_some() {
+        return crate::time::binary(ctx, op, a, b);
     }
     if matches!(a.0, Kind::Money(_)) || matches!(b.0, Kind::Money(_)) {
-        return crate::money::binary(op, &a, &b);
+        return crate::money::binary(op, a, b);
     }
     if matches!(a.0, Kind::Duration(_)) || matches!(b.0, Kind::Duration(_)) {
-        return crate::duration::binary(op, &a, &b);
+        return crate::duration::binary(op, a, b);
     }
     if op == "/" && a.is_integer() && b.is_integer() {
-        return crate::integer::true_divide(ctx, &a, &b);
+        return crate::integer::true_divide(ctx, a, b);
     }
     integers(ctx, op, a, b)
 }
 
 /// Applies `op` to two numbers, or a string and a count, once the special
 /// operands above are ruled out. `//` floors two integers here.
-fn integers(ctx: &mut CallContext, op: &str, a: Value, b: Value) -> Result<Value> {
+fn integers(ctx: &mut CallContext, op: &str, a: &Value, b: &Value) -> Result<Value> {
     match (&a.0, &b.0) {
         (Kind::Int(a), Kind::Int(b)) => {
             let n = match op {
@@ -351,7 +372,7 @@ fn integers(ctx: &mut CallContext, op: &str, a: Value, b: Value) -> Result<Value
         }
         (Kind::Big(_), Kind::Int(0)) if op == "%" => Err(zero_division(op)),
         (Kind::Int(_) | Kind::Big(_), Kind::Int(_) | Kind::Big(_)) => {
-            crate::integer::binary(ctx, op, &a, &b)
+            crate::integer::binary(ctx, op, a, b)
         }
         (
             Kind::Int(_) | Kind::Big(_) | Kind::Float(_),
@@ -380,7 +401,7 @@ fn integers(ctx: &mut CallContext, op: &str, a: Value, b: Value) -> Result<Value
         }
         (Kind::Bytes(s), Kind::Int(_) | Kind::Float(_)) if op == "*" => {
             // A float count truncates toward zero, so a fraction above -1 repeats zero times.
-            let n = crate::sequence::integer(&b).map_err(|_| unsupported(op))?;
+            let n = crate::sequence::integer(b).map_err(|_| unsupported(op))?;
             let n = usize::try_from(n).map_err(|_| negative_repetition())?;
             let len = s
                 .data()
@@ -411,7 +432,7 @@ fn integers(ctx: &mut CallContext, op: &str, a: Value, b: Value) -> Result<Value
 /// and a float operand gives the floored float quotient, which like float `/`
 /// is infinite or NaN for a zero divisor. Money and durations keep their own
 /// division.
-fn floor_division(ctx: &mut CallContext, a: Value, b: Value) -> Result<Value> {
+fn floor_division(ctx: &mut CallContext, a: &Value, b: &Value) -> Result<Value> {
     match (&a.0, &b.0) {
         (Kind::Int(_) | Kind::Big(_), Kind::Int(_) | Kind::Big(_)) => integers(ctx, "//", a, b),
         (

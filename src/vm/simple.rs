@@ -142,15 +142,12 @@ pub(super) fn run(
                     Some(value) => {
                         discard(a);
                         discard(b);
+                        storage.addresses.refresh(ctx, slot, &value, &[])?;
+                        store(storage, slot, copy(&value))?;
                         value
                     }
-                    None => {
-                        *storage.locals.at_mut(slot)? = None;
-                        ops::binary(ctx, "+", a, b)?
-                    }
+                    None => add_local(ctx, storage, slot, a, b)?,
                 };
-                storage.addresses.refresh(ctx, slot, &value, &[])?;
-                store(storage, slot, copy(&value))?;
                 push(ctx, stack, value)?;
             }
             Op::Binary(op, number) => {
