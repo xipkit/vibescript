@@ -114,12 +114,15 @@ impl<T: Element + Clone> Heap<T> {
         capacity: usize,
     ) -> Result<&'a mut Self> {
         if Arc::get_mut(heap).is_none() {
-            let mut buffer = Buffer::with_capacity(ctx, capacity)?;
-            buffer.extend(ctx, &heap.buffer.data)?;
-            let (depth, at_max) = (usize::from(heap.depth), heap.at_max as usize);
-            *heap = Self::new(ctx, buffer, depth, at_max)?;
+            *heap = heap.copy_with_capacity(ctx, capacity)?;
         }
         Ok(Arc::get_mut(heap).ok_or(crate::checked::violation("array must be uniquely owned"))?)
+    }
+
+    fn copy_with_capacity(&self, ctx: &mut CallContext, capacity: usize) -> Result<Arc<Self>> {
+        let mut buffer = Buffer::with_capacity(ctx, capacity)?;
+        buffer.extend(ctx, &self.buffer.data)?;
+        Self::new(ctx, buffer, usize::from(self.depth), self.at_max as usize)
     }
 }
 
@@ -627,18 +630,30 @@ impl Value {
         Hash::make_mut(ctx, &mut hash)?.insert(ctx, key, value)?;
         Ok(Self(Kind::Hash(hash)))
     }
-    pub(crate) fn push(self, ctx: &mut CallContext, values: &[Value]) -> Result<Self> {
-        self.push_capacity(ctx, values, false)
+    pub(crate) fn push(mut self, ctx: &mut CallContext, values: &[Value]) -> Result<Self> {
+        self.extend_array(ctx, values)?;
+        Ok(self)
     }
 
     /// Appends after dropping an unused alias, retaining the exact capacity
     /// that copying that alias would have allocated.
-    pub(crate) fn push_exact(self, ctx: &mut CallContext, values: &[Value]) -> Result<Self> {
-        self.push_capacity(ctx, values, true)
+    pub(crate) fn push_exact(mut self, ctx: &mut CallContext, values: &[Value]) -> Result<Self> {
+        self.push_capacity(ctx, values, true)?;
+        Ok(self)
     }
 
-    fn push_capacity(self, ctx: &mut CallContext, values: &[Value], exact: bool) -> Result<Self> {
-        let Kind::Array(mut heap) = self.0 else {
+    /// Extends an array, preserving its contents if metering interrupts the append.
+    pub(crate) fn extend_array(&mut self, ctx: &mut CallContext, values: &[Value]) -> Result<()> {
+        self.push_capacity(ctx, values, false)
+    }
+
+    fn push_capacity(
+        &mut self,
+        ctx: &mut CallContext,
+        values: &[Value],
+        exact: bool,
+    ) -> Result<()> {
+        let Kind::Array(heap) = &mut self.0 else {
             return Err(Error::new(ErrorKind::Type, "expected array"));
         };
         let mut depth = usize::from(heap.depth);
@@ -657,10 +672,15 @@ impl Value {
             return ctx.guard(ErrorKind::Recursion, "value nesting too deep");
         }
         if !values.is_empty() {
-            let Some(capacity) = heap.buffer.data.len().checked_add(values.len()) else {
+            let original_len = heap.buffer.data.len();
+            let Some(capacity) = original_len.checked_add(values.len()) else {
                 return ctx.fail(ErrorKind::Memory, "array size overflow");
             };
-            let writable = Heap::make_mut(ctx, &mut heap, capacity)?;
+            let mut copy = (Arc::get_mut(heap).is_none())
+                .then(|| heap.copy_with_capacity(ctx, capacity))
+                .transpose()?;
+            let writable = Arc::get_mut(copy.as_mut().unwrap_or(heap))
+                .ok_or(crate::checked::violation("array must be uniquely owned"))?;
             if exact {
                 if writable.buffer.data.capacity() > capacity {
                     let mut buffer = Buffer::with_capacity(ctx, capacity)?;
@@ -670,10 +690,16 @@ impl Value {
                     writable.buffer.ensure(ctx, capacity)?;
                 }
             }
-            writable.buffer.extend(ctx, values)?;
+            if let Err(error) = writable.buffer.extend(ctx, values) {
+                writable.buffer.data.truncate(original_len);
+                return Err(error);
+            }
             (writable.depth, writable.at_max) = pack_depth_count(depth, at_max);
+            if let Some(copy) = copy {
+                *heap = copy;
+            }
         }
-        Ok(Self(Kind::Array(heap)))
+        Ok(())
     }
     pub(crate) fn keep_array_range(
         self,

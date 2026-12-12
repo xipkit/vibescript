@@ -331,31 +331,42 @@ impl Bytes {
     }
 
     /// Appends `suffix` in place when this handle is the sole, unshared owner
-    /// charged to `ctx`. Returns `Ok(Err(self))` when copying is required.
+    /// charged to `ctx`. Returns `Ok(false)` when copying is required and
+    /// preserves the original bytes on error.
     pub(crate) fn try_append_in_place(
-        self,
+        &mut self,
         ctx: &mut CallContext,
         suffix: &[u8],
-    ) -> Result<std::result::Result<Self, Self>> {
-        let Repr::Owned(packed) = self.0 else {
-            return Ok(Err(self));
+    ) -> Result<bool> {
+        let repr = std::mem::replace(
+            &mut self.0,
+            Repr::Short {
+                len: 0,
+                data: [0; 13],
+            },
+        );
+        let Repr::Owned(packed) = repr else {
+            self.0 = repr;
+            return Ok(false);
         };
         let mut arc = packed.into_arc();
-        let can_mutate = Arc::get_mut(&mut arc)
-            .is_some_and(|owned| owned.data.shared.get().is_none() && ctx.owns(&owned.charge));
-        if !can_mutate {
-            return Ok(Err(Self(Repr::Owned(PackedArc::from_arc(arc)))));
-        }
-        let Some(owned) = Arc::get_mut(&mut arc) else {
-            return Ok(Err(Self(Repr::Owned(PackedArc::from_arc(arc)))));
+        let result = match Arc::get_mut(&mut arc) {
+            Some(owned) if owned.data.shared.get().is_none() && ctx.owns(&owned.charge) => {
+                Self::append(owned, ctx, suffix).map(|()| true)
+            }
+            _ => Ok(false),
         };
+        self.0 = Repr::Owned(PackedArc::from_arc(arc));
+        result
+    }
+
+    fn append(owned: &mut Owned, ctx: &mut CallContext, suffix: &[u8]) -> Result<()> {
         let old_len = owned.data.original.len();
         let Some(new_len) = old_len.checked_add(suffix.len()) else {
             return ctx.fail(ErrorKind::Memory, "concatenation size overflow");
         };
         if suffix.is_empty() {
-            ctx.checkpoint()?;
-            return Ok(Ok(Self(Repr::Owned(PackedArc::from_arc(arc)))));
+            return ctx.checkpoint();
         }
         let old_cap = owned.data.original.capacity();
         if new_len > old_cap {
@@ -385,13 +396,16 @@ impl Bytes {
             Charge::merge(&mut owned.charge, storage);
         }
         for chunk in suffix.chunks(CHUNK) {
-            ctx.work_bytes(chunk.len())?;
+            if let Err(error) = ctx.work_bytes(chunk.len()) {
+                owned.data.original.truncate(old_len);
+                return Err(error);
+            }
             owned.data.original.extend_from_slice(chunk);
         }
         if owned.data.original.capacity() > owned.data.original.len() {
             ctx.mark_grown_string();
         }
-        Ok(Ok(Self(Repr::Owned(PackedArc::from_arc(arc)))))
+        Ok(())
     }
 
     /// Shrinks a uniquely-owned buffer with spare capacity back to its exact
@@ -677,16 +691,16 @@ mod tests {
         let mut ctx = CallContext::new(Default::default());
         let mut buf = Buffer::with_capacity(&mut ctx, 16).unwrap();
         buf.extend(&mut ctx, b"0123456789abcdef").unwrap();
-        let bytes = Bytes::new(&mut ctx, buf).unwrap();
+        let mut bytes = Bytes::new(&mut ctx, buf).unwrap();
         assert!(!ctx.has_grown_strings());
 
-        let bytes = bytes.try_append_in_place(&mut ctx, b"gh").unwrap().unwrap();
+        assert!(bytes.try_append_in_place(&mut ctx, b"gh").unwrap());
         assert_eq!(bytes.data(), b"0123456789abcdefgh");
         assert!(ctx.has_grown_strings());
         let ptr_after_grow = bytes.data().as_ptr();
 
         // Subsequent append fits in amortized capacity without reallocating.
-        let mut bytes = bytes.try_append_in_place(&mut ctx, b"ij").unwrap().unwrap();
+        assert!(bytes.try_append_in_place(&mut ctx, b"ij").unwrap());
         assert_eq!(bytes.data(), b"0123456789abcdefghij");
         assert_eq!(bytes.data().as_ptr(), ptr_after_grow);
         assert!(ctx.has_grown_strings());
@@ -706,24 +720,18 @@ mod tests {
         let mut ctx = CallContext::new(Default::default());
         let mut buf = Buffer::with_capacity(&mut ctx, 16).unwrap();
         buf.extend(&mut ctx, b"0123456789abcdef").unwrap();
-        let bytes = Bytes::new(&mut ctx, buf).unwrap();
+        let mut bytes = Bytes::new(&mut ctx, buf).unwrap();
 
         // Aliased handle (strong_count == 2) must not mutate in place.
         let alias = bytes.clone();
-        let bytes = bytes
-            .try_append_in_place(&mut ctx, b"x")
-            .unwrap()
-            .unwrap_err();
+        assert!(!bytes.try_append_in_place(&mut ctx, b"x").unwrap());
         assert_eq!(alias.data(), b"0123456789abcdef");
         drop(alias);
 
         // Promoted handle (shared OnceLock initialized) must not mutate in place
         // even when strong_count == 1 on the Owned handle.
         let shared = bytes.share(None);
-        let bytes = bytes
-            .try_append_in_place(&mut ctx, b"x")
-            .unwrap()
-            .unwrap_err();
+        assert!(!bytes.try_append_in_place(&mut ctx, b"x").unwrap());
         assert_eq!(shared.data(), b"0123456789abcdef");
         drop(shared);
         drop(bytes);
@@ -732,11 +740,8 @@ mod tests {
         let mut other = CallContext::new(Default::default());
         let mut buf = Buffer::with_capacity(&mut other, 16).unwrap();
         buf.extend(&mut other, b"0123456789abcdef").unwrap();
-        let foreign = Bytes::new(&mut other, buf).unwrap();
-        let foreign = foreign
-            .try_append_in_place(&mut ctx, b"x")
-            .unwrap()
-            .unwrap_err();
+        let mut foreign = Bytes::new(&mut other, buf).unwrap();
+        assert!(!foreign.try_append_in_place(&mut ctx, b"x").unwrap());
         assert_eq!(foreign.data(), b"0123456789abcdef");
         drop(foreign);
         assert_eq!(ctx.stats().retained_memory_bytes, 0);
@@ -748,16 +753,13 @@ mod tests {
         let mut ctx = CallContext::new(Default::default());
         let mut buf = Buffer::with_capacity(&mut ctx, 32).unwrap();
         buf.extend(&mut ctx, &[b'a'; 32]).unwrap();
-        let bytes = Bytes::new(&mut ctx, buf).unwrap();
+        let mut bytes = Bytes::new(&mut ctx, buf).unwrap();
         // Currently used = 32 + header_bytes. Exact growth to 36 reserves 36 bytes
         // transiently (total 68 + header_bytes), while 2x growth would need 64.
         let exact_limit = 32 + Bytes::header_bytes() + 36;
         ctx.options.limits.memory_bytes = Some(exact_limit);
 
-        let bytes = bytes
-            .try_append_in_place(&mut ctx, b"bbbb")
-            .unwrap()
-            .unwrap();
+        assert!(bytes.try_append_in_place(&mut ctx, b"bbbb").unwrap());
         assert_eq!(bytes.data().len(), 36);
         assert!(!ctx.has_grown_strings());
         assert_eq!(
@@ -769,6 +771,12 @@ mod tests {
         ctx.options.limits.memory_bytes = Some(36 + Bytes::header_bytes() + 39);
         let err = bytes.try_append_in_place(&mut ctx, b"cccc").unwrap_err();
         assert_eq!(err.kind, ErrorKind::Memory);
+        assert_eq!(bytes.data().len(), 36);
+        assert_eq!(
+            ctx.stats().retained_memory_bytes,
+            36 + Bytes::header_bytes()
+        );
+        drop(bytes);
         assert_eq!(ctx.stats().retained_memory_bytes, 0);
     }
 
@@ -778,11 +786,11 @@ mod tests {
         let mut ctx = CallContext::new(Default::default());
         let mut buf = Buffer::with_capacity(&mut ctx, 16).unwrap();
         buf.extend(&mut ctx, b"0123456789abcdef").unwrap();
-        let bytes = Bytes::new(&mut ctx, buf).unwrap();
-        let grown = bytes.try_append_in_place(&mut ctx, b"gh").unwrap().unwrap();
+        let mut bytes = Bytes::new(&mut ctx, buf).unwrap();
+        assert!(bytes.try_append_in_place(&mut ctx, b"gh").unwrap());
         assert!(ctx.has_grown_strings());
-        let clones: Vec<_> = (0..8).map(|_| grown.clone()).collect();
-        drop(grown);
+        let clones: Vec<_> = (0..8).map(|_| bytes.clone()).collect();
+        drop(bytes);
         crate::threads::parallel(clones.into_iter().map(|clone| {
             move || {
                 assert_eq!(clone.data(), b"0123456789abcdefgh");

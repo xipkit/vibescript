@@ -20,6 +20,8 @@ use crate::{
 use std::sync::Arc;
 
 #[cfg(test)]
+mod addition_tests;
+#[cfg(test)]
 mod address_tests;
 #[cfg(feature = "tokio")]
 pub(crate) mod asynchronous;
@@ -2082,14 +2084,13 @@ impl Run {
                         };
                         continue;
                     }
-                    *storage.locals.at_mut(n as usize)? = None;
-                    let value = ops::binary(ctx, "+", a, b)?;
-                    if let Some(name) = root_local {
+                    let value = if let Some(name) = root_local {
+                        let value = ops::binary(ctx, "+", a, b)?;
                         requires::set(ctx, storage, name, &value)?;
+                        value
                     } else {
-                        storage.addresses.refresh(ctx, n as usize, &value, &[])?;
-                        *storage.locals.at_mut(n as usize)? = Some(value.clone());
-                    }
+                        add_local(ctx, storage, n as usize, a, b)?
+                    };
                     stack.push(ctx, value)?;
                 }
                 Op::Shovel(site, last) => {
@@ -4103,6 +4104,36 @@ fn address_guard<'a>(
         resolve_type(program, ctx, frames, storage, None, name, false)
     })
     .map(Some)
+}
+
+/// Adds and publishes a local, reusing its buffer when the stack's left
+/// operand is a copy of that value and there are no addresses to refresh.
+fn add_local(
+    ctx: &mut CallContext,
+    storage: &mut Storage,
+    slot: usize,
+    a: Value,
+    b: Value,
+) -> Result<Value> {
+    let local = storage.locals.at_mut(slot)?;
+    if storage.addresses.len() == 0
+        && let Some(current) = local
+        && match (&current.0, &a.0) {
+            (Kind::Array(current), Kind::Array(left)) => Arc::ptr_eq(current, left),
+            (Kind::Bytes(current), Kind::Bytes(left)) => {
+                !current.is_inline() && current.same_storage(left)
+            }
+            _ => false,
+        }
+    {
+        drop(a);
+        ops::add(ctx, current, &b)?;
+        return Ok(current.clone());
+    }
+    let value = ops::binary(ctx, "+", a, b)?;
+    storage.addresses.refresh(ctx, slot, &value, &[])?;
+    *local = Some(value.clone());
+    Ok(value)
 }
 
 fn normalize_type(
