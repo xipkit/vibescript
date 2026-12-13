@@ -85,7 +85,8 @@ project. The [CLI guide](docs/cli.md) has the details.
 ## Validation
 
 Vibescript requires **Rust 1.88** or later. [CI](.github/workflows/ci.yml)
-uses **Rust 1.98.1** for the main gate on pull requests and pushes to `master`.
+checks compilation on the minimum version and runs the test suites on
+**Rust 1.98.1** for pull requests and pushes to `master`.
 
 ### Local gate
 
@@ -107,7 +108,8 @@ macOS arm64.
 These jobs run separately from `./scripts/check`.
 
 - On Linux, CI runs `cargo check --locked --workspace` with **Rust 1.88.0**,
-  once with all features and once with default features disabled.
+  once with all features and once with default features disabled. The same job
+  checks the WASI witness for `wasm32-wasip1` with its own lock file.
 - On **Windows**, CI tests filesystem module loading and file identity in
   `vibes fmt` and `vibes fix`, then installs the CLI and runs `vibes.exe --version`.
 - Both **WASI** jobs run on Linux. `python3 scripts/check-wasi` runs Clippy for
