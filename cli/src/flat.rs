@@ -380,13 +380,15 @@ fn implicit_root(input: &Input) -> Option<&Path> {
 fn module_paths(root: Option<&Path>, extras: &[PathBuf]) -> Result<Vec<PathBuf>, Failure> {
     let mut paths = Vec::new();
     for path in root.into_iter().chain(extras.iter().map(PathBuf::as_path)) {
-        let canonical = canonical(path).map_err(|error| {
+        let open_error = |error| {
             Failure::Failed(format!(
                 "cannot open module path {}: {error}",
                 path.display()
             ))
-        })?;
-        if !canonical.is_dir() {
+        };
+        let canonical = canonical(path).map_err(open_error)?;
+        let metadata = fs::metadata(&canonical).map_err(open_error)?;
+        if !metadata.is_dir() {
             return Err(Failure::Failed(format!(
                 "module path {} is not a directory",
                 path.display()
@@ -496,6 +498,27 @@ mod tests {
             other => panic!("{other:?}"),
         };
         assert_eq!(paths, [PathBuf::from(root), PathBuf::from("fallback")]);
+    }
+
+    #[test]
+    fn missing_module_path_reports_the_filesystem_error() {
+        let missing = Path::new(env!("CARGO_MANIFEST_DIR")).join("missing-for-test");
+        let error = fs::metadata(&missing).unwrap_err();
+        let expected = format!("cannot open module path {}: {error}", missing.display());
+        assert_eq!(
+            module_paths(None, &[missing]).unwrap_err().to_string(),
+            expected
+        );
+    }
+
+    #[test]
+    fn regular_file_is_not_a_module_directory() {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let expected = format!("module path {} is not a directory", file.display());
+        assert_eq!(
+            module_paths(None, &[file]).unwrap_err().to_string(),
+            expected
+        );
     }
 
     #[test]
