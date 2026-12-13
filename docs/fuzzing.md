@@ -27,7 +27,7 @@ Install [rustup](https://rustup.rs/) and a C++ compiler. The fuzz toolchain
 and `cargo-fuzz` version are pinned separately from the normal build:
 
 ```sh
-rustup toolchain install nightly-2026-10-02 --profile minimal --component rustfmt
+rustup toolchain install nightly-2026-10-02 --profile minimal --component rustfmt --component clippy
 ./scripts/cargo install cargo-fuzz --version 0.13.2 --locked --root "$PWD/.cache/cargo-fuzz"
 export PATH="$PWD/.cache/cargo-fuzz/bin:$PATH"
 export RUSTUP_TOOLCHAIN=nightly-2026-10-02
@@ -53,6 +53,21 @@ minimize an input with the same toolchain and feature flags:
 
 A fixed finding should become a small regression test in the normal suite,
 and its minimized input a file in `fuzz/seeds`, named for what it exercises.
+
+## Fuzz crate checks
+
+The `Fuzz` workflow runs formatting and Clippy checks on the fuzz crate, and
+a failing check blocks the pull request. Run them with the same toolchain
+before pushing a change to `fuzz/`:
+
+```sh
+./scripts/cargo fmt --manifest-path fuzz/Cargo.toml --check
+./scripts/cargo clippy --locked --manifest-path fuzz/Cargo.toml -- -D warnings
+./scripts/cargo clippy --locked --manifest-path fuzz/Cargo.toml --no-default-features -- -D warnings
+```
+
+The last command is the portable build's lint. The minimal toolchain profile
+omits Clippy, so the install line above includes `--component clippy`.
 
 ## Checker runs
 
