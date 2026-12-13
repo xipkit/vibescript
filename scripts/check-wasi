@@ -132,6 +132,11 @@ def main():
         return result
 
     cargo = [ROOT / "scripts/cargo", "--offline"]
+    witness_manifest = ["--manifest-path", WITNESS / "Cargo.toml"]
+    witness_bins = ["--locked", "--target", TARGET, "--bins", *witness_manifest]
+    run("fmt witness", [*cargo, "fmt", "--check", *witness_manifest])
+    run("clippy witness", [*cargo, "clippy", *witness_bins, "--", "-D", "warnings"])
+
     for features in [["--features", "simd,allocation-stats"], ["--no-default-features"]]:
         run("clippy " + " ".join(features), [*cargo, "clippy", "--locked", "--workspace", "--target", TARGET, "--all-targets", *features, "--", "-D", "warnings"])
 
@@ -159,7 +164,7 @@ def main():
         run(f"tests under {name}", [*cargo, "test", "--locked", "--workspace", "--target", TARGET, "--no-fail-fast", "--config", config, "--", *skips])
 
     run("build vibes", [*cargo, "build", "--locked", "--target", TARGET, "-p", "vibes"])
-    run("build witness", [*cargo, "build", "--locked", "--target", TARGET, "--bins", "--manifest-path", WITNESS / "Cargo.toml"])
+    run("build witness", [*cargo, "build", *witness_bins])
     binaries = ROOT / "target" / TARGET / "debug"
     out = ROOT / ".cache/wasi-tests"
     out.mkdir(parents=True, exist_ok=True)
