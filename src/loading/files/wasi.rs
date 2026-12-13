@@ -70,9 +70,10 @@ impl Dir {
     }
 
     pub(super) fn entries(&self) -> io::Result<ReadDir> {
-        rustix::fs::Dir::read_from(&self.0)
-            .map(ReadDir)
-            .map_err(Into::into)
+        // Dir::read_from reopens "." with F_GETFL flags. Node 26 returns
+        // 0x8000, which wasi-libc interprets as O_TRUNC on the new open.
+        let directory = self.open_dir_nofollow(OsStr::new("."))?;
+        Ok(ReadDir(rustix::fs::Dir::new(directory.0)?))
     }
 }
 

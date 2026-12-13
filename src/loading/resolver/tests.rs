@@ -416,27 +416,28 @@ fn origins_do_not_conflate_delimiters_in_roots_and_names() {
 
 #[test]
 fn cached_source_validation_uses_spelling_mtime_and_size_without_reading_contents() {
+    use std::time::{Duration, SystemTime};
+
     let directory = Directory::new();
     let path = directory.write("tool.vibe", b"abc");
+    // Start with a time the host can restore. Node's WASI reads nanoseconds
+    // but rounds to whole seconds when setting a file's modification time.
+    let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.set_modified(SystemTime::UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_789))
+        .unwrap();
     let resolver = Resolver::new(std::slice::from_ref(&directory.0), &[], &[], 100).unwrap();
     let mut ctx = CallContext::new(CallOptions::default());
     let candidate = candidate(&resolver, &mut ctx, b"tool");
     let source = resolver.read(&mut ctx, &candidate).unwrap().unwrap();
     assert!(resolver.valid(&mut ctx, &candidate, source.stamp).unwrap());
-    let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
-    file.set_times(
-        fs::FileTimes::new()
-            .set_modified(source.stamp.modified + std::time::Duration::from_secs(5)),
-    )
-    .unwrap();
+    file.set_modified(source.stamp.modified + Duration::from_secs(5))
+        .unwrap();
     assert!(!resolver.valid(&mut ctx, &candidate, source.stamp).unwrap());
     directory.write("tool.vibe", b"xyz");
-    file.set_times(fs::FileTimes::new().set_modified(source.stamp.modified))
-        .unwrap();
+    file.set_modified(source.stamp.modified).unwrap();
     assert!(resolver.valid(&mut ctx, &candidate, source.stamp).unwrap());
     directory.write("tool.vibe", b"longer");
-    file.set_times(fs::FileTimes::new().set_modified(source.stamp.modified))
-        .unwrap();
+    file.set_modified(source.stamp.modified).unwrap();
     assert!(!resolver.valid(&mut ctx, &candidate, source.stamp).unwrap());
     drop(file);
     fs::remove_file(&path).unwrap();

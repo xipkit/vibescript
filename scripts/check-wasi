@@ -3,7 +3,7 @@
 
 Uses the pinned Rust toolchain and Wasmtime under .cache/toolchains when they
 are present, and otherwise `rustc` (with the wasm32-wasip1 target installed)
-and `wasmtime` from PATH. With --node, the suite and witness also run under
+and `wasmtime` from PATH. With --node, the suite, CLI and witness also run under
 Node's WASI implementation.
 """
 
@@ -22,15 +22,11 @@ WITNESS = ROOT / "tests/platforms/wasi"
 TARGET = "wasm32-wasip1"
 TOOLCHAIN = ROOT / ".cache/toolchains/rust-1.98.1-wasi/install"
 WASMTIME = ROOT / ".cache/toolchains/wasmtime-v48.0.2/wasmtime-v48.0.2-aarch64-macos/wasmtime"
-# Node's WASI layer drops sub-second file times, which the first test
-# restores, and refuses to create symbolic links, which the others need.
+# Node refuses to create the link targeting "../../outside/file.vibe"
+# and resolves children by path after their directory has been renamed.
 NODE_SKIPS = [
-    "cached_source_validation_uses_spelling_mtime_and_size_without_reading_contents",
     "files::tests::candidates_reject_replacement",
     "files::tests::keeps_the_opened_root",
-    "files::tests::an_evicted_root_rejects_replacement",
-    "files::tests::operands_resolve_links_before_parents",
-    "files::tests::canonicalize_expands_links_before_parents_and_ends_only_at_files",
 ]
 
 
@@ -98,7 +94,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--toolchain", type=Path, help="Rust install prefix with the wasm32-wasip1 standard library")
     parser.add_argument("--wasmtime", help="Wasmtime executable")
-    parser.add_argument("--node", action="store_true", help="also run the suite and witness under Node")
+    parser.add_argument("--node", action="store_true", help="also run the suite, CLI and witness under Node")
     args = parser.parse_args()
 
     env = {
@@ -182,25 +178,30 @@ def main():
 
     vibes = binaries / "vibes.wasm"
     app = out / "cli"
-    (app / "lib").mkdir(parents=True)
+    (app / "lib/sub").mkdir(parents=True)
     (app / "main.vibe").write_text("def run -> int\n  require('helper').value\nend\n")
     (app / "lib/helper.vibe").write_text("def value -> int\n  41 + 1\nend\n")
-    for arguments in [
-        ["-e", "1 + 2"],
-        ["--module-path", "/app/lib", "--function", "run", "/app/main.vibe"],
-        ["check", "--module-path", "/app/lib", "/app/main.vibe"],
-    ]:
-        result = guest("wasmtime", [(app, "/app")], vibes, arguments, capture_output=True, text=True)
-        print(result.stdout, end="")
-    # fmt and fix resolve operands beneath a preopen whose ancestors are hidden.
-    deep = "/deep/nested/app"
-    for arguments in [
-        ["fmt", "--check", deep + "/lib"],
-        ["fmt", "--check", deep + "/lib/helper.vibe"],
-        ["fix", "--dry-run", deep + "/lib"],
-        ["fix", "--dry-run", deep + "/lib/../lib/helper.vibe"],
-    ]:
-        guest("wasmtime", [(app, deep)], vibes, arguments)
+    (app / "lib/sub/old.vibe").write_text("puts [1, 2].size\n")
+    for runtime in hosts:
+        for arguments, expected in [
+            (["-e", "1 + 2"], "3"),
+            (["--module-path", "/app/lib", "--function", "run", "/app/main.vibe"], "42"),
+            (["check", "--module-path", "/app/lib", "/app/main.vibe"], "No issues found"),
+        ]:
+            result = guest(runtime, [(app, "/app")], vibes, arguments, stdout=subprocess.PIPE, text=True)
+            print(result.stdout, end="")
+            assert result.stdout.strip() == expected, result.stdout
+        # fmt and fix resolve operands beneath a preopen whose ancestors are hidden.
+        deep = "/deep/nested/app"
+        for arguments in [
+            ["fmt", "--check", deep + "/lib"],
+            ["fmt", "--check", deep + "/lib/helper.vibe"],
+            ["fix", "--dry-run", deep + "/lib/../lib/helper.vibe"],
+        ]:
+            guest(runtime, [(app, deep)], vibes, arguments)
+        # A successful exit alone would also accept an empty directory walk.
+        result = guest(runtime, [(app, deep)], vibes, ["fix", "--dry-run", deep + "/lib"], stdout=subprocess.PIPE, text=True)
+        assert "+++ b/sub/old.vibe" in result.stdout, result.stdout
 
     accounting = {}
     witness = binaries / "vibescript-wasi-witness.wasm"

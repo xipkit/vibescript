@@ -48,11 +48,11 @@ Both default features and `--no-default-features` compile for WASI. The explicit
 
 ### Verification
 
-`scripts/check-wasi` checks formatting and runs Clippy on both binaries in the standalone witness crate. It runs Clippy on the workspace for `wasm32-wasip1` in both feature configurations, then runs the full test suite, CLI smoke tests and the filesystem witness under Wasmtime.
+`scripts/check-wasi` checks formatting and runs Clippy on both binaries in the standalone witness crate. It runs Clippy on the workspace for `wasm32-wasip1` in both feature configurations, then runs the full test suite, CLI smoke tests and the filesystem witness under Wasmtime. The CLI checks include a module import and recursive `fmt` and `fix` walks.
 
-The script uses the Rust toolchain and Wasmtime pinned under `.cache/toolchains` when they are present, and otherwise `rustc` with the `wasm32-wasip1` target and `wasmtime` from `PATH`. `--toolchain` and `--wasmtime` select others, and `--node` repeats the suite and witness under Node. It takes several minutes, so it is not part of `scripts/check`.
+The script uses the Rust toolchain and Wasmtime pinned under `.cache/toolchains` when they are present, and otherwise `rustc` with the `wasm32-wasip1` target and `wasmtime` from `PATH`. `--toolchain` and `--wasmtime` select others, and `--node` repeats the suite, CLI smoke tests and witness under Node. The script takes several minutes, so it is not part of `scripts/check`.
 
-The runner maps the repository into the guest at its own path, so tests find their fixtures, and passes the host's local zone as `TZ`, so zone-dependent expectations match native runs. Tests whose subject WASI lacks are skipped there, each with its reason: six that need parallel threads, such as cancellation from another thread; two that catch panics; and the CLI tests that run `vibes` as a subprocess. Checks that concurrent calls stay isolated run the same calls one after another. Under Node, one test is skipped because Node's WASI layer drops the sub-second part of file times that the test restores.
+The runner maps the repository into the guest at its own path, so tests find their fixtures, and passes the host's local zone as `TZ`, so zone-dependent expectations match native runs. WASI skips tests that need parallel threads, panic unwinding or the ability to launch `vibes` as a subprocess. Checks that concurrent calls stay isolated run the same calls one after another. Node skips two additional CLI tests. One creates a symlink with a target starting with `../../`, which Node refuses. The other depends on a directory handle retaining its identity after a rename. Wasmtime runs both.
 
 ## Other platforms
 
