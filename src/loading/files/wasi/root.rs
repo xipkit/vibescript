@@ -1,13 +1,13 @@
 use super::Dir;
 use rustix::{
-    fs::{Mode, OFlags},
+    fs::{FileType, Mode, OFlags},
     io::Errno,
 };
 use std::{
     collections::VecDeque,
     ffi::OsString,
     io,
-    os::wasi::ffi::OsStrExt,
+    os::wasi::ffi::{OsStrExt, OsStringExt},
     path::{Component, Path, PathBuf},
 };
 
@@ -32,7 +32,7 @@ pub(super) fn open(path: &Path) -> io::Result<(Dir, PathBuf)> {
 pub(super) fn canonicalize(path: &Path) -> io::Result<PathBuf> {
     let (resolved, confirmed) = resolve(path)?;
     if !confirmed {
-        std::fs::metadata(&resolved)?;
+        rustix::fs::stat(&resolved)?;
     }
     Ok(resolved)
 }
@@ -77,22 +77,25 @@ fn resolve(path: &Path) -> io::Result<(PathBuf, bool)> {
             Part::Name(name) => name,
         };
         let candidate = resolved.join(&name);
-        let metadata = match std::fs::symlink_metadata(&candidate) {
-            Ok(metadata) => metadata,
-            Err(_) if reached == 0 => {
+        // Call wasi-libc through rustix rather than std::fs: Rust 1.88..1.93
+        // checks ENOMEM instead of ERANGE on a 512-byte preopen lookup buffer.
+        let stat = match rustix::fs::lstat(&candidate) {
+            Ok(stat) => stat,
+            Err(error) if reached == 0 && error != Errno::INVAL => {
                 resolved = candidate;
                 unreached += 1;
                 continue;
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.into()),
         };
-        if metadata.is_symlink() {
+        let file_type = FileType::from_raw_mode(stat.st_mode);
+        if file_type == FileType::Symlink {
             if links == 40 {
                 return Err(Errno::LOOP.into());
             }
             links += 1;
-            prepend(&mut pending, &std::fs::read_link(&candidate)?);
-        } else if metadata.is_dir() {
+            prepend(&mut pending, &read_link(&candidate, stat.st_size)?);
+        } else if file_type == FileType::Directory {
             resolved = candidate;
             reached += 1;
         } else if pending.is_empty() {
@@ -102,6 +105,28 @@ fn resolve(path: &Path) -> io::Result<(PathBuf, bool)> {
         }
     }
     Ok((resolved, reached > 0))
+}
+
+fn read_link(path: &Path, size_hint: i64) -> io::Result<PathBuf> {
+    let mut size = usize::try_from(size_hint)
+        .unwrap_or(0)
+        .saturating_add(1)
+        .clamp(super::super::platform::PATH_WORKSPACE, 1 << 20);
+    loop {
+        match rustix::fs::readlink(path, Vec::with_capacity(size)) {
+            Ok(target) => {
+                return Ok(PathBuf::from(OsString::from_vec(target.into_bytes())));
+            }
+            // Node returns ENOBUFS instead of truncating when the target exceeds the buffer.
+            Err(Errno::NOBUFS) => {
+                if size >= 1 << 20 {
+                    return Err(Errno::NAMETOOLONG.into());
+                }
+                size = size.saturating_mul(2);
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
 }
 
 fn prepend(pending: &mut VecDeque<Part>, path: &Path) {
