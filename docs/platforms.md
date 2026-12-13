@@ -4,6 +4,8 @@
 
 The library, the `vibes` CLI and the full test suite build and run on `wasm32-wasip1`. [`scripts/check-wasi`](#verification) runs them under Wasmtime; Node's WASI implementation is exercised for comparison. A host must provide preview 1 clocks, randomness and filesystem access.
 
+Embedders building debug modules with Rust 1.88 need the [Cargo profile setting](../README.md#validation) in their own workspace.
+
 ### Module roots
 
 A WASI host exposes selected directories as preopens; `ModuleConfig::paths` refers to their guest paths. For example, a host mapping a directory to `/scripts` can configure `/scripts` or a directory beneath it as a module root. The ancestors of that guest path need not exist as accessible directories.
@@ -48,7 +50,9 @@ Both default features and `--no-default-features` compile for WASI. The explicit
 
 ### Verification
 
-`scripts/check-wasi` checks formatting and runs Clippy on both binaries in the standalone witness crate. It runs Clippy on the workspace for `wasm32-wasip1` in both feature configurations, then runs the full test suite, CLI smoke tests and the filesystem witness under Wasmtime. The CLI checks include a module import and recursive `fmt` and `fix` walks.
+`scripts/check-wasi --smoke` builds and runs all three debug binaries under Wasmtime. It checks CLI evaluation without preopens, overlapping preopens in the filesystem witness and a host callback that re-enters the VM in the comparison binary. CI runs these checks on Rust 1.88.0 with `--node` to exercise both hosts.
+
+`scripts/check-wasi` also checks formatting and runs Clippy on both binaries in the standalone witness crate. It runs Clippy on the workspace for `wasm32-wasip1` in both feature configurations, then runs the full test suite, CLI checks and the filesystem witness under Wasmtime. The CLI checks include a module import and recursive `fmt` and `fix` walks.
 
 The script uses the Rust toolchain and Wasmtime pinned under `.cache/toolchains` when they are present, and otherwise `rustc` with the `wasm32-wasip1` target and `wasmtime` from `PATH`. `--toolchain` and `--wasmtime` select others, and `--node` repeats the suite, CLI smoke tests and witness under Node. The script takes several minutes, so it is not part of `scripts/check`.
 

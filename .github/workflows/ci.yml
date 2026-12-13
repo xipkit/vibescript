@@ -63,10 +63,17 @@ jobs:
         uses: ./.github/actions/setup
         with:
           cache-key: msrv
+          target: wasm32-wasip1
       - name: Check with all features
         run: ./scripts/cargo check --locked --workspace --all-features
       - name: Check without default features
         run: ./scripts/cargo check --locked --workspace --no-default-features
+      - name: Fetch locked WASI witness dependencies
+        run: ./scripts/cargo fetch --locked --manifest-path tests/platforms/wasi/Cargo.toml
+      - name: Set up Wasmtime
+        uses: ./.github/actions/setup-wasmtime
+      - name: Run the debug WASI binaries under Wasmtime and Node
+        run: python3 scripts/check-wasi --smoke --node
 
   tests:
     name: Tests (${{ matrix.os }})

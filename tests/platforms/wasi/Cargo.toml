@@ -16,3 +16,8 @@ serde_json = { version = "1", features = ["arbitrary_precision"] }
 name = "vibescript-wasi-compare"
 path = "../../../examples/compare.rs"
 
+# This standalone workspace needs its own override for Rust 1.88's
+# WebAssembly local count in Run::advance.
+[profile.dev.package.vibescript]
+opt-level = 1
+

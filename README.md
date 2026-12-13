@@ -87,6 +87,19 @@ project. The [CLI guide](docs/cli.md) has the details.
 Vibescript requires **Rust 1.88** or later. [CI](.github/workflows/ci.yml)
 uses **Rust 1.98.1** for the main gate on pull requests and pushes to `master`.
 
+For **WASI debug builds on Rust 1.88**, embedders must add the following to
+their workspace's root `Cargo.toml`. Cargo ignores profiles in dependency
+manifests. At optimization level 0, the VM uses more WebAssembly locals
+than Wasmtime and Node accept.
+
+```toml
+[profile.dev.package.vibescript]
+opt-level = 1
+```
+
+This also optimizes native debug builds of `vibescript`. Debug assertions
+and overflow checks stay enabled. Rust 1.98.1 works at levels 0 and 1.
+
 ### Local gate
 
 Run [`./scripts/check`](scripts/check) for the lint, test and golden checks.
@@ -107,7 +120,9 @@ macOS arm64.
 These jobs run separately from `./scripts/check`.
 
 - On Linux, CI runs `cargo check --locked --workspace` with **Rust 1.88.0**,
-  once with all features and once with default features disabled.
+  once with all features and once with default features disabled. It also
+  runs the debug WASI CLI and both standalone witness binaries under Wasmtime
+  and Node with `python3 scripts/check-wasi --smoke --node`.
 - On **Windows**, CI tests filesystem module loading and file identity in
   `vibes fmt` and `vibes fix`, then installs the CLI and runs `vibes.exe --version`.
 - Both **WASI** jobs run on Linux. `python3 scripts/check-wasi` runs Clippy for
