@@ -84,17 +84,39 @@ project. The [CLI guide](docs/cli.md) has the details.
 
 ## Validation
 
-Run `./scripts/check` for the local gate. [GitHub Actions](.github/workflows/ci.yml)
-mirrors it on pull requests and pushes to `master`, using Rust 1.98.1: formatting,
-Clippy and `cargo adamantium check` on Linux, debug, `gate` and doc tests on Linux
-x86_64 and macOS arm64,
-and the full golden corpora with both SIMD and portable builds on each host.
-Stable accounting counters must match between those builds; the goldens retain
-their documented tolerance for counter drift between platforms.
+Vibescript requires **Rust 1.88** or later. [CI](.github/workflows/ci.yml)
+uses **Rust 1.98.1** for the main gate on pull requests and pushes to `master`.
 
-CI also runs `python3 scripts/check-wasi` on Linux with `wasm32-wasip1` and
-Wasmtime 48.0.2. Dependencies are fetched with locked versions before offline
-checks, and the checkout-local Cargo and build directories are cached.
+### Local gate
+
+Run [`./scripts/check`](scripts/check) for the lint, test and golden checks.
+CI runs the lint job on Linux and the other two on both Linux x86_64 and
+macOS arm64.
+
+- The lint job checks formatting and runs Clippy and `cargo adamantium check`.
+- The test job runs debug, `gate` and doc tests.
+- The golden job checks the full [golden corpora](tests/golden/README.md) with
+  SIMD and portable builds. Stable accounting counters must match between builds
+  on each host. The goldens allow counter drift between platforms.
+  This job also validates [xipkit bench](benchmarks/xipkit/README.md) answers
+  with `python3 scripts/xipkit_bench.py --validate` and runs unit tests for the
+  `compare`, `golden`, `footprint` and `xipkit_bench` Python scripts.
+
+### Additional CI checks
+
+These jobs run separately from `./scripts/check`.
+
+- On Linux, CI runs `cargo check --locked --workspace` with **Rust 1.88.0**,
+  once with all features and once with default features disabled.
+- On **Windows**, CI tests filesystem module loading and file identity in
+  `vibes fmt` and `vibes fix`, then installs the CLI and runs `vibes.exe --version`.
+- Both **WASI** jobs run on Linux. `python3 scripts/check-wasi` runs Clippy for
+  `wasm32-wasip1` and exercises the test suite, CLI and filesystem witness under
+  Wasmtime 48.0.2. `python3 scripts/check-playground` tests the
+  [WASI playground](docs/playground.md) under both Wasmtime and Node.
+
+CI caches the checkout-local Cargo and build directories and fetches locked
+dependencies before offline checks.
 
 [Fuzzing](docs/fuzzing.md) runs parser/compiler coverage targets in SIMD and
 portable builds and compares generated checker programs with the runtime.
