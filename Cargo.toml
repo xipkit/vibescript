@@ -88,6 +88,11 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
 [profile.dev]
 debug = "line-tables-only"
 
+# Rust 1.88 at opt-level 0 gives Run::advance more WebAssembly locals
+# than Wasmtime and Node accept. Keep debug assertions and overflow checks.
+[profile.dev.package.vibescript]
+opt-level = 1
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

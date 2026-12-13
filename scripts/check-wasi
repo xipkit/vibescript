@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build and run the WASI test suite, CLI and filesystem witness under Wasmtime.
+"""Build and run the WASI test suite, CLI and witness binaries under Wasmtime.
 
 Uses the pinned Rust toolchain and Wasmtime under .cache/toolchains when they
 are present, and otherwise `rustc` (with the wasm32-wasip1 target installed)
@@ -95,6 +95,7 @@ def main():
     parser.add_argument("--toolchain", type=Path, help="Rust install prefix with the wasm32-wasip1 standard library")
     parser.add_argument("--wasmtime", help="Wasmtime executable")
     parser.add_argument("--node", action="store_true", help="also run the suite, CLI and witness under Node")
+    parser.add_argument("--smoke", action="store_true", help="only build and run one case per debug binary")
     args = parser.parse_args()
 
     env = {
@@ -130,11 +131,6 @@ def main():
     cargo = [ROOT / "scripts/cargo", "--offline"]
     witness_manifest = ["--manifest-path", WITNESS / "Cargo.toml"]
     witness_bins = ["--locked", "--target", TARGET, "--bins", *witness_manifest]
-    run("fmt witness", [*cargo, "fmt", "--check", *witness_manifest])
-    run("clippy witness", [*cargo, "clippy", *witness_bins, "--", "-D", "warnings"])
-
-    for features in [["--features", "simd,allocation-stats"], ["--no-default-features"]]:
-        run("clippy " + " ".join(features), [*cargo, "clippy", "--locked", "--workspace", "--target", TARGET, "--all-targets", *features, "--", "-D", "warnings"])
 
     # Tests find fixtures under CARGO_MANIFEST_DIR, so the host maps the
     # repository at its own path. .cache may be a symlink to an absolute path,
@@ -154,10 +150,15 @@ def main():
     hosts["wasmtime"].append("--")
     if args.node:
         hosts["node"] = ["node", "--no-warnings", WITNESS / "node.mjs", *[a for host, guest in maps for a in ("--dir", f"{host}::{guest}")], "--"]
-    for name, runner in hosts.items():
-        config = "target.wasm32-wasip1.runner = " + json.dumps([str(part) for part in runner])
-        skips = [a for test in NODE_SKIPS for a in ("--skip", test)] if name == "node" else []
-        run(f"tests under {name}", [*cargo, "test", "--locked", "--workspace", "--target", TARGET, "--no-fail-fast", "--config", config, "--", *skips])
+    if not args.smoke:
+        run("fmt witness", [*cargo, "fmt", "--check", *witness_manifest])
+        run("clippy witness", [*cargo, "clippy", *witness_bins, "--", "-D", "warnings"])
+        for features in [["--features", "simd,allocation-stats"], ["--no-default-features"]]:
+            run("clippy " + " ".join(features), [*cargo, "clippy", "--locked", "--workspace", "--target", TARGET, "--all-targets", *features, "--", "-D", "warnings"])
+        for name, runner in hosts.items():
+            config = "target.wasm32-wasip1.runner = " + json.dumps([str(part) for part in runner])
+            skips = [a for test in NODE_SKIPS for a in ("--skip", test)] if name == "node" else []
+            run(f"tests under {name}", [*cargo, "test", "--locked", "--workspace", "--target", TARGET, "--no-fail-fast", "--config", config, "--", *skips])
 
     run("build vibes", [*cargo, "build", "--locked", "--target", TARGET, "-p", "vibes"])
     run("build witness", [*cargo, "build", *witness_bins])
@@ -177,6 +178,36 @@ def main():
         return run(f"{binary.name} {' '.join(arguments)} under {runtime}", [*command, binary, *arguments], **options)
 
     vibes = binaries / "vibes.wasm"
+    witness = binaries / "vibescript-wasi-witness.wasm"
+    compare = binaries / "vibescript-wasi-compare.wasm"
+    (out / "cases.json").write_text(json.dumps([{
+        "name": "reentry",
+        "source": "def run -> any\n  blocks.once(41) { |n| n.as(int) + 1 }\nend\n",
+        "args": [],
+        "block_probe": True,
+    }]))
+    # A successful link can still leave a module with too many locals to load.
+    reentry = {}
+    for runtime in hosts:
+        result = guest(runtime, [], vibes, ["-e", "1 + 2"], stdout=subprocess.PIPE, text=True)
+        print(result.stdout, end="")
+        assert result.stdout.strip() == "3", result.stdout
+
+        root, other = overlap_fixtures(out / f"{runtime}-overlap")
+        guest(runtime, [(root, "/sandbox"), (other, "/sandbox/real")], witness, ["--overlap"])
+
+        result = guest(runtime, [(out, "/data")], compare, ["/data/cases.json", "1", "validate"],
+                       stdout=subprocess.PIPE, text=True)
+        row = json.loads(result.stdout)
+        assert row["result_json"] == "42" and row["steps"] > 0 and row["tracked_peak_bytes"] > 0, row
+        reentry[runtime] = (row["steps"], row["tracked_peak_bytes"], row["tracked_retained_bytes"])
+    assert len(set(reentry.values())) == 1, reentry
+
+    if args.smoke:
+        shutil.rmtree(out)
+        print("WASI smoke checks passed")
+        return
+
     app = out / "cli"
     (app / "lib/sub").mkdir(parents=True)
     (app / "main.vibe").write_text("def run -> int\n  require('helper').value\nend\n")
@@ -184,7 +215,6 @@ def main():
     (app / "lib/sub/old.vibe").write_text("puts [1, 2].size\n")
     for runtime in hosts:
         for arguments, expected in [
-            (["-e", "1 + 2"], "3"),
             (["--module-path", "/app/lib", "--function", "run", "/app/main.vibe"], "42"),
             (["check", "--module-path", "/app/lib", "/app/main.vibe"], "No issues found"),
         ]:
@@ -204,7 +234,6 @@ def main():
         assert "+++ b/sub/old.vibe" in result.stdout, result.stdout
 
     accounting = {}
-    witness = binaries / "vibescript-wasi-witness.wasm"
     for runtime in hosts:
         for depth, path in [("shallow", "/sandbox"), ("deep", "/nested/sandbox")]:
             fixture = out / f"{runtime}-{depth}"
@@ -214,8 +243,6 @@ def main():
             row = json.loads(result.stdout)
             assert row["status"] == "passed", row
             accounting[(runtime, depth)] = row["accounting"]
-        root, other = overlap_fixtures(out / f"{runtime}-overlap")
-        guest(runtime, [(root, "/sandbox"), (other, "/sandbox/real")], witness, ["--overlap"])
     for depth in ["shallow", "deep"]:
         counters = {runtime: accounting[(runtime, depth)] for runtime in hosts}
         assert len(set(map(tuple, counters.values()))) == 1, counters
