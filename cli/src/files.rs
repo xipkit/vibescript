@@ -626,11 +626,17 @@ mod dir {
             Ok(identity::wasi(&rustix::fs::fstat(&self.0)?))
         }
 
+        /// Lists a directory within the root without following links.
         pub fn list(&self, directory: &Path) -> io::Result<Vec<Entry>> {
-            let opened = self.descend(directory.components())?;
-            let fd = opened.as_ref().map_or(self.0.as_fd(), AsFd::as_fd);
+            // Give the stream its own descriptor. Dir::read_from would reuse
+            // Node 26's F_GETFL flags, which include wasi-libc's O_TRUNC bit.
+            let fd = match self.descend(directory.components())? {
+                Some(fd) => fd,
+                None => open_dir(self.0.as_fd(), OsStr::new("."))?,
+            };
+            let mut entries = rustix::fs::Dir::new(fd)?;
             let mut listed = Vec::new();
-            for entry in rustix::fs::Dir::read_from(fd)? {
+            while let Some(entry) = entries.read() {
                 let entry = entry?;
                 let name = entry.file_name();
                 if matches!(name.to_bytes(), b"." | b"..") {
@@ -638,7 +644,7 @@ mod dir {
                 }
                 let kind = match entry.file_type() {
                     FileType::Unknown => FileType::from_raw_mode(
-                        rustix::fs::statat(fd, name, AtFlags::SYMLINK_NOFOLLOW)?.st_mode,
+                        rustix::fs::statat(entries.fd()?, name, AtFlags::SYMLINK_NOFOLLOW)?.st_mode,
                     ),
                     kind => kind,
                 };
@@ -731,16 +737,19 @@ mod dir {
                     return Err(escape());
                 };
                 let parent = current.as_ref().map_or(self.0.as_fd(), AsFd::as_fd);
-                let next = rustix::fs::openat(
-                    parent,
-                    part,
-                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW,
-                    Mode::empty(),
-                )?;
-                current = Some(next);
+                current = Some(open_dir(parent, part)?);
             }
             Ok(current)
         }
+    }
+
+    fn open_dir(parent: BorrowedFd<'_>, name: &OsStr) -> io::Result<OwnedFd> {
+        Ok(rustix::fs::openat(
+            parent,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )?)
     }
 
     fn escape() -> io::Error {
