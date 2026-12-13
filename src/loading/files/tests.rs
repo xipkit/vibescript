@@ -767,3 +767,85 @@ fn canonicalize_expands_links_before_parents_and_ends_only_at_files() {
         }
     }
 }
+
+#[cfg(any(unix, target_os = "wasi"))]
+#[test]
+fn long_paths_resolve_through_roots_and_symlinks() {
+    let directory = Directory::new();
+    let component = "long-directory-component-012345678901234567890123456789";
+    let mut deep = directory.0.clone();
+    for _ in 0..10 {
+        deep.push(component);
+    }
+
+    let long_target = format!("{}tool.vibe", "./".repeat(150));
+
+    #[cfg(unix)]
+    {
+        fs::create_dir_all(deep.join("sub")).unwrap();
+        fs::write(deep.join("tool.vibe"), b"data").unwrap();
+        std::os::unix::fs::symlink("sub", deep.join("dir_alias")).unwrap();
+        std::os::unix::fs::symlink("tool.vibe", deep.join("file_alias.vibe")).unwrap();
+        std::os::unix::fs::symlink(&long_target, deep.join("long_target_alias.vibe")).unwrap();
+    }
+    #[cfg(target_os = "wasi")]
+    {
+        use rustix::fs::{Mode, OFlags, mkdirat, open, openat, symlinkat};
+        use std::io::Write;
+        let mut dir = open(
+            &directory.0,
+            OFlags::RDONLY | OFlags::DIRECTORY,
+            Mode::empty(),
+        )
+        .unwrap();
+        for _ in 0..10 {
+            mkdirat(&dir, component, Mode::from_bits_truncate(0o755)).unwrap();
+            dir = openat(
+                &dir,
+                component,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+                Mode::empty(),
+            )
+            .unwrap();
+        }
+        mkdirat(&dir, "sub", Mode::from_bits_truncate(0o755)).unwrap();
+        let mut file = fs::File::from(
+            openat(
+                &dir,
+                "tool.vibe",
+                OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC,
+                Mode::from_bits_truncate(0o644),
+            )
+            .unwrap(),
+        );
+        file.write_all(b"data").unwrap();
+        symlinkat("sub", &dir, "dir_alias").unwrap();
+        symlinkat("tool.vibe", &dir, "file_alias.vibe").unwrap();
+        symlinkat(long_target.as_str(), &dir, "long_target_alias.vibe").unwrap();
+    }
+
+    assert_eq!(canonicalize(&deep.join("dir_alias/..")).unwrap(), deep);
+    assert_eq!(
+        canonicalize(&deep.join("file_alias.vibe")).unwrap(),
+        deep.join("tool.vibe")
+    );
+    assert_eq!(
+        canonicalize(&deep.join("long_target_alias.vibe")).unwrap(),
+        deep.join("tool.vibe")
+    );
+
+    let root = Root::new(&deep.join("dir_alias/..")).unwrap();
+    let mut ctx = CallContext::new(CallOptions::default());
+    let Opened::File(file) = root.open(&mut ctx, Path::new("file_alias.vibe")).unwrap() else {
+        panic!("expected long-root symlinked module file");
+    };
+    assert_eq!(
+        super::read(&mut ctx, file, 100)
+            .unwrap()
+            .contents
+            .as_bytes()
+            .unwrap(),
+        b"data"
+    );
+    assert_eq!(ctx.stats().retained_memory_bytes, 0);
+}
