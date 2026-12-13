@@ -16,6 +16,12 @@ Host filesystem behavior still matters. The rename witness confirms that Wasmtim
 
 Memory counters include the target's path workspace. WASI uses wasi-libc's 4,096-byte `PATH_MAX`, the same workspace as native Linux; macOS uses 1,024 bytes. Module-loading memory peaks therefore differ slightly between targets.
 
+### Long paths
+
+Build `vibes.wasm` and the WASI test binaries with **Rust 1.94 or later** for paths of 512 bytes or more relative to a preopen. On Rust 1.88 through 1.93, `std::fs` can fail to find the preopen even when the path exists. With [Rustix handling module root lookups](https://github.com/xipkit/vibescript/pull/1528), the library supports long paths in `ModuleConfig::paths` on Rust 1.88, the [minimum supported version](../README.md#validation).
+
+For example, with `/app` preopened, count only `lib/helper.vibe` in `/app/lib/helper.vibe`. If the relative path exceeds the host's limit for a single filesystem call, preopen a directory closer to the files.
+
 ### The CLI
 
 `vibes.wasm` sees only the directories its host preopens, and every path it receives is a guest path:
