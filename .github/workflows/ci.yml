@@ -63,10 +63,13 @@ jobs:
         uses: ./.github/actions/setup
         with:
           cache-key: msrv
+          target: wasm32-wasip1
       - name: Check with all features
         run: ./scripts/cargo check --locked --workspace --all-features
       - name: Check without default features
         run: ./scripts/cargo check --locked --workspace --no-default-features
+      - name: Check the WASI witness
+        run: ./scripts/cargo check --locked --manifest-path tests/platforms/wasi/Cargo.toml --target wasm32-wasip1
 
   tests:
     name: Tests (${{ matrix.os }})
