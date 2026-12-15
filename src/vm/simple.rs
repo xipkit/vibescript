@@ -362,7 +362,6 @@ pub(super) fn run(
                 let state = storage.loops.top_mut()?;
                 let value = stack.pop()?;
                 if state.unused {
-                    ctx.note_array_capacity(&value);
                     discard(value);
                 } else {
                     discard(std::mem::replace(&mut state.last, value));

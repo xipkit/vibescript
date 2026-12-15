@@ -118,6 +118,32 @@ fn discarded_array_results_preserve_snapshots_and_trim_escaping_values() {
 }
 
 #[test]
+fn escaping_arrays_trim_spare_slots_regardless_of_the_loop_result() {
+    let engine = Engine::new();
+    let run = |body: &str| {
+        engine
+            .compile(&format!("def run -> array<int>\n {body}\n out\nend"))
+            .unwrap()
+            .call("run", &[], CallOptions::default())
+            .unwrap()
+    };
+    let exact = run("out = [1,2,3,4,5]");
+    for body in [
+        "out = [1,2,3,4]\n out.push(5)",
+        "out = [1,2,3,4]\n out << 5",
+        "out: array<int> = []\n for i in 1..5\n out.push(i)\n nil\n end",
+    ] {
+        let result = run(body);
+        let json = vibescript::stringify_json(&result.value, CallOptions::default()).unwrap();
+        assert_eq!(json.value.as_bytes().unwrap(), b"[1,2,3,4,5]");
+        assert_eq!(
+            result.stats.retained_memory_bytes, exact.stats.retained_memory_bytes,
+            "{body}"
+        );
+    }
+}
+
+#[test]
 fn typed_array_additions_preserve_live_aliases_with_and_without_checks() {
     let source = r#"
         def run -> array<array<int>>

@@ -819,13 +819,6 @@ impl CallContext {
         self.grown_strings || self.grown_arrays
     }
 
-    /// Enables trimming on escape if a reused array may retain spare slots.
-    pub(crate) fn note_array_capacity(&mut self, value: &Value) {
-        if let crate::value::Kind::Array(heap) = &value.0 {
-            self.grown_arrays |= heap.buffer.data.capacity() > heap.buffer.data.len();
-        }
-    }
-
     pub(crate) fn mark_grown_string(&mut self) {
         self.grown_strings = true;
     }

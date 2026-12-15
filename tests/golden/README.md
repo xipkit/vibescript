@@ -184,6 +184,11 @@ The [differential tests](../../docs/checker-diff.md), extended to hosts, nested 
 
 ## Counter log
 
+- Track spare capacity where arrays grow, including ordinary pushes and
+  loops with a non-array final expression. Compared with `1aa89b00`, 880
+  stable cases retain fewer bytes. Four also have a higher cleanup peak.
+  Applied only these measured deltas. Steps, stable results and quota
+  outcomes are unchanged.
 - Fuse addition and assignment for locals with proven annotations. Compared
   with `1098941d`, 122 calls charge fewer steps for instructions and copies.
   The revised growth policy lowers peak bytes in 65 cases and raises them

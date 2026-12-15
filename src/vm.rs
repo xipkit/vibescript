@@ -2959,9 +2959,7 @@ impl Run {
                 Op::LoopBody => {
                     let state = storage.loops.top_mut()?;
                     let value = stack.pop()?;
-                    if state.unused {
-                        ctx.note_array_capacity(&value);
-                    } else {
+                    if !state.unused {
                         state.last = value;
                     }
                     stack.data.truncate(state.base);

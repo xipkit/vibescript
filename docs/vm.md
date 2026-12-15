@@ -118,10 +118,9 @@ Unique arrays grow geometrically. For a final `out << item` in a discarded
 `for` loop, growth stops at the required length plus one slot per remaining
 iteration. If doubling exceeds the remaining memory budget, the VM requests
 only the required capacity. Skips and early exits can leave spare slots.
-If an array has spare slots after addition or when the VM discards a loop
-result, it enables the same cleanup walk as for strings. The walk trims
-uniquely owned arrays when the temporary reservation fits, including arrays
-nested in a returned value.
+Whenever an append reserves spare slots, it enables the same cleanup walk
+as for strings. The walk trims uniquely owned arrays when the temporary
+reservation fits, including arrays nested in a returned value.
 
 ## Copy-on-write string appends
 

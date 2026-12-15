@@ -701,6 +701,7 @@ impl Value {
                     target = capacity;
                 }
                 writable.buffer.ensure(ctx, target)?;
+                ctx.grown_arrays |= writable.buffer.data.capacity() > capacity;
             }
             if let Err(error) = writable.buffer.extend(ctx, values) {
                 writable.buffer.data.truncate(original_len);
