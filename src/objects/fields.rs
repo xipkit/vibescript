@@ -63,21 +63,21 @@ impl Fields {
         }
     }
 
-    pub fn shrink_grown_strings(&mut self, ctx: &CallContext) {
-        if !ctx.has_grown_strings() {
+    pub fn shrink_grown_buffers(&mut self, ctx: &CallContext) {
+        if !ctx.has_grown_buffers() {
             return;
         }
         match self {
             Self::Named(named) => {
                 for (key, value) in &mut named.buffer.data {
-                    key.shrink_grown_strings(ctx);
-                    value.shrink_grown_strings(ctx);
+                    key.shrink_grown_buffers(ctx);
+                    value.shrink_grown_buffers(ctx);
                 }
             }
             Self::Slots { values, .. } => {
                 for slot in &mut values.data {
                     if slot.next != ABSENT {
-                        slot.value.shrink_grown_strings(ctx);
+                        slot.value.shrink_grown_buffers(ctx);
                     }
                 }
             }

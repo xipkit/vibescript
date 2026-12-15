@@ -361,11 +361,9 @@ pub(super) fn run(
                 step(ctx, frame)?;
                 let state = storage.loops.top_mut()?;
                 let value = stack.pop()?;
-                if state.unused && matches!(value.0, Kind::Bytes(_)) {
+                if state.unused {
+                    ctx.note_discarded_array(&value);
                     discard(value);
-                    if !matches!(state.last.0, Kind::Nil) {
-                        discard(std::mem::take(&mut state.last));
-                    }
                 } else {
                     discard(std::mem::replace(&mut state.last, value));
                 }
@@ -664,7 +662,7 @@ fn shovel(
     let value = stack.pop()?;
     let args = std::slice::from_ref(&value);
     let result = if last {
-        append_loop_tail(ctx, storage, site, args)?
+        append_loop_tail(ctx, storage, args)?
     } else {
         update(ctx, storage, site, "push", args)?
     };
@@ -875,15 +873,8 @@ fn update(
 
 /// Keeps loop-tail update machinery out of instruction dispatch, like `update`.
 #[inline(never)]
-fn append_loop_tail(
-    ctx: &mut CallContext,
-    storage: &mut Storage,
-    site: crate::bytecode::CallSite,
-    args: &[Value],
-) -> Result<Value> {
-    if !take_loop_alias(&mut storage.loops, &storage.addresses.top()?.value)? {
-        return update(ctx, storage, site, "push", args);
-    }
+fn append_loop_tail(ctx: &mut CallContext, storage: &mut Storage, args: &[Value]) -> Result<Value> {
+    let remaining = storage.loops.top()?.remaining();
     storage.addresses.apply_top(
         ctx,
         address::Bindings {
@@ -895,7 +886,7 @@ fn append_loop_tail(
             namespaces: &mut storage.namespaces.data,
         },
         |ctx, receiver| {
-            let result = receiver.push_exact(ctx, args)?;
+            let result = receiver.push_loop(ctx, args, remaining)?;
             Ok((result.clone(), result))
         },
     )

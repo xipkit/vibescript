@@ -151,13 +151,13 @@ impl Execution {
         let mut bindings = std::mem::take(&mut self.context.options.globals);
         let outcome = self.complete_with(result, |ctx| {
             for (_, value) in &mut globals.data {
-                value.shrink_grown_strings(ctx);
+                value.shrink_grown_buffers(ctx);
             }
             for (_, value) in &mut declared.data {
-                value.shrink_grown_strings(ctx);
+                value.shrink_grown_buffers(ctx);
             }
             for (_, value) in &mut locals.data {
-                value.shrink_grown_strings(ctx);
+                value.shrink_grown_buffers(ctx);
             }
         })?;
         let mut updates = globals.data.into_iter().peekable();
@@ -258,8 +258,8 @@ impl Execution {
         crate::objects::finish(&mut self.context)?;
         self.context.code_roots = None;
         self.context.host_roots = None;
-        if self.context.has_grown_strings() {
-            value.shrink_grown_strings(&self.context);
+        if self.context.has_grown_buffers() {
+            value.shrink_grown_buffers(&self.context);
             shrink_extra(&self.context);
         }
         self.context.checkpoint()?;

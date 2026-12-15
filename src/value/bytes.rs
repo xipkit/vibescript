@@ -692,18 +692,18 @@ mod tests {
         let mut buf = Buffer::with_capacity(&mut ctx, 16).unwrap();
         buf.extend(&mut ctx, b"0123456789abcdef").unwrap();
         let mut bytes = Bytes::new(&mut ctx, buf).unwrap();
-        assert!(!ctx.has_grown_strings());
+        assert!(!ctx.has_grown_buffers());
 
         assert!(bytes.try_append_in_place(&mut ctx, b"gh").unwrap());
         assert_eq!(bytes.data(), b"0123456789abcdefgh");
-        assert!(ctx.has_grown_strings());
+        assert!(ctx.has_grown_buffers());
         let ptr_after_grow = bytes.data().as_ptr();
 
         // Subsequent append fits in amortized capacity without reallocating.
         assert!(bytes.try_append_in_place(&mut ctx, b"ij").unwrap());
         assert_eq!(bytes.data(), b"0123456789abcdefghij");
         assert_eq!(bytes.data().as_ptr(), ptr_after_grow);
-        assert!(ctx.has_grown_strings());
+        assert!(ctx.has_grown_buffers());
 
         bytes.shrink_to_exact(&ctx);
         assert_eq!(
@@ -761,7 +761,7 @@ mod tests {
 
         assert!(bytes.try_append_in_place(&mut ctx, b"bbbb").unwrap());
         assert_eq!(bytes.data().len(), 36);
-        assert!(!ctx.has_grown_strings());
+        assert!(!ctx.has_grown_buffers());
         assert_eq!(
             ctx.stats().retained_memory_bytes,
             36 + Bytes::header_bytes()
@@ -788,7 +788,7 @@ mod tests {
         buf.extend(&mut ctx, b"0123456789abcdef").unwrap();
         let mut bytes = Bytes::new(&mut ctx, buf).unwrap();
         assert!(bytes.try_append_in_place(&mut ctx, b"gh").unwrap());
-        assert!(ctx.has_grown_strings());
+        assert!(ctx.has_grown_buffers());
         let clones: Vec<_> = (0..8).map(|_| bytes.clone()).collect();
         drop(bytes);
         crate::threads::parallel(clones.into_iter().map(|clone| {

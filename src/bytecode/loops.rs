@@ -41,6 +41,28 @@ mod tests {
     use crate::{CallOptions, Engine, Value};
 
     #[test]
+    fn loop_growth_respects_iteration_and_memory_bounds() {
+        let mut ctx = crate::CallContext::new(CallOptions::default());
+        let out = ctx
+            .array(&std::array::from_fn::<_, 8, _>(|_| Value::int(1)))
+            .unwrap();
+        let bytes = size_of::<Value>();
+        let header = crate::value::Heap::<Value>::header_bytes();
+        let out = out.push_loop(&mut ctx, &[Value::int(2)], 2).unwrap();
+        assert_eq!(ctx.stats().retained_memory_bytes, header + 11 * bytes);
+
+        let limit = header + (11 + 12) * bytes;
+        ctx.options.limits.memory_bytes = Some(limit);
+        let out = out
+            .push_loop(&mut ctx, &[Value::int(3), Value::int(3), Value::int(3)], 40)
+            .unwrap();
+        assert_eq!(out.as_array().unwrap().len(), 12);
+        assert_eq!(ctx.stats().peak_memory_bytes, limit);
+        drop(out);
+        assert_eq!(ctx.stats().retained_memory_bytes, 0);
+    }
+
+    #[test]
     fn unused_array_loop_tails_consume_only_the_loop_alias() {
         let script = Engine::new().compile("def run -> array<int>\nout: array<int> = []\nfor i in 0...16\nnext if i%3==0\nout << i\nend\nout\nend").unwrap();
         let program = &script.inner.code.program;

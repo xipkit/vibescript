@@ -98,6 +98,26 @@ fn array_loop_results_and_saved_snapshots_remain_values() {
 }
 
 #[test]
+fn discarded_array_results_preserve_snapshots_and_trim_escaping_values() {
+    let script = Engine::new()
+        .compile(
+            "def run -> array<array<int>>\n out: array<int> = []\n saved: array<int> = []\n for i in 1..11\n saved = out if i == 6\n out.push(i)\n end\n [saved, out]\nend",
+        )
+        .unwrap();
+    let exact = Engine::new()
+        .compile("def run -> array<array<int>>\n [[1,2,3,4,5], [1,2,3,4,5,6,7,8,9,10,11]]\nend")
+        .unwrap()
+        .call("run", &[], CallOptions::default())
+        .unwrap();
+    let result = script.call("run", &[], CallOptions::default()).unwrap();
+    assert_eq!(format!("{:?}", result.value), format!("{:?}", exact.value));
+    assert_eq!(
+        result.stats.retained_memory_bytes,
+        exact.stats.retained_memory_bytes
+    );
+}
+
+#[test]
 fn pooled_iterator_block_turns_preserve_step_and_memory_boundaries_and_control_flow() {
     for (source, expected) in [
         (

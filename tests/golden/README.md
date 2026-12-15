@@ -184,6 +184,12 @@ The [differential tests](../../docs/checker-diff.md), extended to hosts, nested 
 
 ## Counter log
 
+- Discard unobserved loop body values and grow unique arrays geometrically.
+  Paired against `423c50f7`, 57 calls charge fewer steps for copies and 17
+  retain fewer bytes. Peak bytes fall for 31 calls and rise for five because
+  the capacity reserved at each append changed. Applied only the 61 measured
+  counter deltas, preserving pre-existing offsets. Stable results and quota
+  outcomes are unchanged.
 - Compact array and hash headers (2026-12-03, `VIBE-216`). With Arc counters,
   the 64-bit array header falls from 104 to 80 bytes and the hash from 120 to
   88 bytes. Each container holds one charge for its header and backing storage.

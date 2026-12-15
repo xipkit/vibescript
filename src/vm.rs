@@ -343,6 +343,16 @@ impl LoopState {
         Ok(Some(value))
     }
 
+    /// A for loop has at most this many more tail appends. A while loop
+    /// has no iterable, so its growth is bounded only by the call budget.
+    fn remaining(&self) -> usize {
+        if self.length == 0 {
+            usize::MAX
+        } else {
+            to_usize(self.length - self.position)
+        }
+    }
+
     fn result(self) -> Value {
         if let Some(value) = self.break_value {
             return value;
@@ -2121,8 +2131,9 @@ impl Run {
                     if !matches!(storage.addresses.top()?.value.0, Kind::Array(_)) {
                         return Err(ops::unsupported("<<"));
                     }
-                    let exact = last
-                        && take_loop_alias(&mut storage.loops, &storage.addresses.top()?.value)?;
+                    let remaining = last
+                        .then(|| storage.loops.top().map(LoopState::remaining))
+                        .transpose()?;
                     let binding = top_object_binding(storage)?;
                     let guard_program = programs::address_object(
                         ctx,
@@ -2148,8 +2159,8 @@ impl Run {
                         },
                         |ctx, receiver| {
                             let args = std::slice::from_ref(&value);
-                            if exact {
-                                let result = receiver.push_exact(ctx, args)?;
+                            if let Some(remaining) = remaining {
+                                let result = receiver.push_loop(ctx, args, remaining)?;
                                 return Ok((result.clone(), result));
                             }
                             match members::direct::update(ctx, site.method, "push", receiver, args)
@@ -2948,8 +2959,8 @@ impl Run {
                 Op::LoopBody => {
                     let state = storage.loops.top_mut()?;
                     let value = stack.pop()?;
-                    if state.unused && matches!(value.0, Kind::Bytes(_)) {
-                        state.last = Value::nil();
+                    if state.unused {
+                        ctx.note_discarded_array(&value);
                     } else {
                         state.last = value;
                     }
@@ -5402,18 +5413,6 @@ fn enter_block(
         ctx.work_bytes(std::mem::size_of_val(chunk))?;
     }
     frames.push(ctx, frame)
-}
-
-/// Drops an unused loop-tail array alias before the next append to that array.
-fn take_loop_alias(loops: &mut Buffer<LoopState>, receiver: &Value) -> Access<bool> {
-    let state = loops.top_mut()?;
-    if let (Kind::Array(last), Kind::Array(receiver)) = (&state.last.0, &receiver.0)
-        && Arc::ptr_eq(last, receiver)
-    {
-        state.last = Value::nil();
-        return Ok(true);
-    }
-    Ok(false)
 }
 
 /// Builds a hash literal from the top `count` key-value pairs on `stack`.
