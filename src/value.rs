@@ -969,6 +969,27 @@ mod tests {
     use crate::CallOptions;
 
     #[test]
+    fn array_growth_can_drop_a_spare_slot_but_never_exceed_the_quota() {
+        let minimum = Heap::<Value>::header_bytes() + (2 + 3) * size_of::<Value>();
+        for limit in [minimum, minimum - 1] {
+            let mut ctx = CallContext::new(CallOptions::default());
+            ctx.options.limits.memory_bytes = Some(limit);
+            let mut items = ctx.array(&[Value::int(1), Value::int(2)]).unwrap();
+            let result = items.extend_array(&mut ctx, &[Value::int(3)]);
+            if limit == minimum {
+                result.unwrap();
+                assert_eq!(items.as_array().unwrap().len(), 3);
+                assert_eq!(ctx.stats().peak_memory_bytes, minimum);
+            } else {
+                assert_eq!(result.unwrap_err().kind, ErrorKind::Memory);
+                assert_eq!(items.as_array().unwrap().len(), 2);
+            }
+            drop(items);
+            assert_eq!(ctx.stats().retained_memory_bytes, 0);
+        }
+    }
+
+    #[test]
     fn inline_bytes_and_symbols_have_no_cross_budget_storage() {
         let raw = [0xff, 0, b'a', 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
         for length in 0..=raw.len() {
