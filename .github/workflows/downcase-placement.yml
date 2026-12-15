@@ -6,6 +6,7 @@ on:
       - '.github/workflows/downcase-placement.yml'
       - 'benchmarks/downcase-placement/**'
       - 'benchmarks/escape-layout/**'
+      - 'benchmarks/json-lone-escapes/**'
       - 'benchmarks/mixed-text-placement/**'
       - 'examples/compare.rs'
 
@@ -58,4 +59,5 @@ jobs:
       - name: Test the placement validators and measurement runner
         run: |
           python3 -m unittest discover -v -s benchmarks/escape-layout -p 'test_*.py'
+          python3 -m unittest discover -v -s benchmarks/json-lone-escapes -p 'test_*.py'
           python3 -m unittest discover -v -s benchmarks/mixed-text-placement -p 'test_*.py'
