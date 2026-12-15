@@ -7,6 +7,10 @@ It checks and times 300 programs, from arithmetic kernels to 10,000-line applica
 python3 scripts/xipkit_bench.py > run.json
 ```
 
+The [array loop report](array-loops/README.md) shows why a discarded loop
+result triggered a full copy on every push and measures its impact across
+the 300 programs.
+
 ## Paired builds
 
 `scripts/compare.py` builds the Rust implementation twice, with its portable scanners and with explicit SIMD, checks both builds against the golden corpora and the fixture expectations, and then times the shared workloads in `scripts/fixtures.py`:

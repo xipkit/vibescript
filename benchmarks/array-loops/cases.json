@@ -1,0 +1,158 @@
+[
+  {
+    "name": "push-1024",
+    "args": [
+      1024
+    ],
+    "source": "def run(n: int) -> int\n out: array<int> = []\n for i in 1..n\n out.push(i)\n end\n out.sum\nend",
+    "iterations": 11
+  },
+  {
+    "name": "push-2048",
+    "args": [
+      2048
+    ],
+    "source": "def run(n: int) -> int\n out: array<int> = []\n for i in 1..n\n out.push(i)\n end\n out.sum\nend",
+    "iterations": 3
+  },
+  {
+    "name": "push-4096",
+    "args": [
+      4096
+    ],
+    "source": "def run(n: int) -> int\n out: array<int> = []\n for i in 1..n\n out.push(i)\n end\n out.sum\nend",
+    "iterations": 1
+  },
+  {
+    "name": "shovel-4096",
+    "args": [
+      4096
+    ],
+    "source": "def run(n: int) -> int\n out: array<int> = []\n for i in 1..n\n out << i\n end\n out.sum\nend",
+    "iterations": 36
+  },
+  {
+    "name": "add-4096",
+    "args": [
+      4096
+    ],
+    "source": "def run(n: int) -> int\n out: array<int> = []\n for i in 1..n\n out += [i]\n end\n out.sum\nend",
+    "iterations": 1
+  },
+  {
+    "name": "branch-4096",
+    "args": [
+      4096
+    ],
+    "source": "def run(n: int) -> int\n out: array<int> = []\n for i in 1..n\n if i.even?\n out << i\nelse\n out << i\nend\n end\n out.sum\nend",
+    "iterations": 2
+  },
+  {
+    "name": "control-4096",
+    "args": [
+      4096
+    ],
+    "source": "def run(n: int) -> int\n out: array<int> = []\n for i in 1..n\n out << i\n0\n end\n out.sum\nend",
+    "iterations": 43
+  },
+  {
+    "name": "repeat-4096",
+    "args": [
+      4096
+    ],
+    "source": "def run(n: int) -> int\n out: array<int> = []\n for i in 1..n\n out << i\nout << i\n end\n out.sum\nend",
+    "iterations": 1
+  },
+  {
+    "name": "countdown-50",
+    "source": "# vibe: 1.0\n\ndef countdown(start: int) -> array<int>\n  out: array<int> = []\n  n = start\n  while n > 0\n    out = out + [n]\n    n = n - 1\n  end\n  out\nend\n\ndef run -> array<int>\n  countdown(5)\nend\n",
+    "function": "countdown",
+    "args": [
+      50
+    ],
+    "iterations": 1037
+  },
+  {
+    "name": "countdown-1024",
+    "source": "# vibe: 1.0\n\ndef countdown(start: int) -> array<int>\n  out: array<int> = []\n  n = start\n  while n > 0\n    out = out + [n]\n    n = n - 1\n  end\n  out\nend\n\ndef run -> array<int>\n  countdown(5)\nend\n",
+    "function": "countdown",
+    "args": [
+      1024
+    ],
+    "iterations": 11
+  },
+  {
+    "name": "countdown-2048",
+    "source": "# vibe: 1.0\n\ndef countdown(start: int) -> array<int>\n  out: array<int> = []\n  n = start\n  while n > 0\n    out = out + [n]\n    n = n - 1\n  end\n  out\nend\n\ndef run -> array<int>\n  countdown(5)\nend\n",
+    "function": "countdown",
+    "args": [
+      2048
+    ],
+    "iterations": 3
+  },
+  {
+    "name": "countdown-4096",
+    "source": "# vibe: 1.0\n\ndef countdown(start: int) -> array<int>\n  out: array<int> = []\n  n = start\n  while n > 0\n    out = out + [n]\n    n = n - 1\n  end\n  out\nend\n\ndef run -> array<int>\n  countdown(5)\nend\n",
+    "function": "countdown",
+    "args": [
+      4096
+    ],
+    "iterations": 1
+  },
+  {
+    "args": [
+      4096
+    ],
+    "iterations": 43,
+    "name": "push-control-4096",
+    "source": "def run(n: int) -> int\n out: array<int> = []\n for i in 1..n\n out.push(i)\n 0\n end\n out.sum\nend"
+  },
+  {
+    "name": "matrix-1024",
+    "args": [
+      1024
+    ],
+    "source": "def run(n: int) -> int\n out = [(0...n).map { |i| 0 }]\nfor i in 0...n\n out[0][i] = i\nend\nout.fetch(0).sum\nend",
+    "iterations": 1
+  },
+  {
+    "name": "group-1024",
+    "args": [
+      1024
+    ],
+    "source": "def run(n: int) -> int\n out: hash<string, array<int>> = {\"k\": []}\nfor i in 0...n\n out[\"k\"] << i\nend\nout.fetch(\"k\").sum\nend",
+    "iterations": 1
+  },
+  {
+    "name": "matrix-2048",
+    "args": [
+      2048
+    ],
+    "source": "def run(n: int) -> int\n out = [(0...n).map { |i| 0 }]\nfor i in 0...n\n out[0][i] = i\nend\nout.fetch(0).sum\nend",
+    "iterations": 1
+  },
+  {
+    "name": "group-2048",
+    "args": [
+      2048
+    ],
+    "source": "def run(n: int) -> int\n out: hash<string, array<int>> = {\"k\": []}\nfor i in 0...n\n out[\"k\"] << i\nend\nout.fetch(\"k\").sum\nend",
+    "iterations": 1
+  },
+  {
+    "name": "matrix-4096",
+    "args": [
+      4096
+    ],
+    "source": "def run(n: int) -> int\n out = [(0...n).map { |i| 0 }]\nfor i in 0...n\n out[0][i] = i\nend\nout.fetch(0).sum\nend",
+    "iterations": 1
+  },
+  {
+    "name": "group-4096",
+    "args": [
+      4096
+    ],
+    "source": "def run(n: int) -> int\n out: hash<string, array<int>> = {\"k\": []}\nfor i in 0...n\n out[\"k\"] << i\nend\nout.fetch(\"k\").sum\nend",
+    "iterations": 1
+  }
+]
