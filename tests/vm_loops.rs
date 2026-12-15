@@ -98,6 +98,78 @@ fn array_loop_results_and_saved_snapshots_remain_values() {
 }
 
 #[test]
+fn discarded_array_results_preserve_snapshots_and_trim_escaping_values() {
+    let script = Engine::new()
+        .compile(
+            "def run -> array<array<int>>\n out: array<int> = []\n saved: array<int> = []\n for i in 1..11\n saved = out if i == 6\n out.push(i)\n end\n [saved, out]\nend",
+        )
+        .unwrap();
+    let exact = Engine::new()
+        .compile("def run -> array<array<int>>\n [[1,2,3,4,5], [1,2,3,4,5,6,7,8,9,10,11]]\nend")
+        .unwrap()
+        .call("run", &[], CallOptions::default())
+        .unwrap();
+    let result = script.call("run", &[], CallOptions::default()).unwrap();
+    assert_eq!(format!("{:?}", result.value), format!("{:?}", exact.value));
+    assert_eq!(
+        result.stats.retained_memory_bytes,
+        exact.stats.retained_memory_bytes
+    );
+}
+
+#[test]
+fn escaping_arrays_trim_spare_slots_regardless_of_the_loop_result() {
+    let engine = Engine::new();
+    let run = |body: &str| {
+        engine
+            .compile(&format!("def run -> array<int>\n {body}\n out\nend"))
+            .unwrap()
+            .call("run", &[], CallOptions::default())
+            .unwrap()
+    };
+    let exact = run("out = [1,2,3,4,5]");
+    for body in [
+        "out = [1,2,3,4]\n out.push(5)",
+        "out = [1,2,3,4]\n out << 5",
+        "out: array<int> = []\n for i in 1..5\n out.push(i)\n nil\n end",
+    ] {
+        let result = run(body);
+        let json = vibescript::stringify_json(&result.value, CallOptions::default()).unwrap();
+        assert_eq!(json.value.as_bytes().unwrap(), b"[1,2,3,4,5]");
+        assert_eq!(
+            result.stats.retained_memory_bytes, exact.stats.retained_memory_bytes,
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn typed_array_additions_preserve_live_aliases_with_and_without_checks() {
+    let source = r#"
+        def run -> array<array<int>>
+          out: array<int> = [1]
+          saved = out
+          out += [2]
+          second = out
+          out = out + out
+          out += [out.fetch(1)]
+          [saved, second, out]
+        end
+    "#;
+    let mut retained = Vec::new();
+    for checks in [false, true] {
+        let mut engine = Engine::new();
+        engine.set_keep_type_checks(checks);
+        let script = engine.compile(source).unwrap();
+        let result = script.call("run", &[], CallOptions::default()).unwrap();
+        let json = vibescript::stringify_json(&result.value, CallOptions::default()).unwrap();
+        assert_eq!(json.value.as_bytes().unwrap(), b"[[1],[1,2],[1,2,1,2,2]]");
+        retained.push(result.stats.retained_memory_bytes);
+    }
+    assert_eq!(retained[0], retained[1]);
+}
+
+#[test]
 fn pooled_iterator_block_turns_preserve_step_and_memory_boundaries_and_control_flow() {
     for (source, expected) in [
         (

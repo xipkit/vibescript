@@ -490,10 +490,10 @@ impl Value {
         Ok(Self(Kind::Bytes(Bytes::new(ctx, bytes)?)))
     }
 
-    /// Shrinks uniquely-owned strings that grew with amortized slack back to
+    /// Shrinks uniquely-owned strings and arrays that grew with amortized slack back to
     /// their exact length.
-    pub(crate) fn shrink_grown_strings(&mut self, ctx: &CallContext) {
-        if !ctx.has_grown_strings() {
+    pub(crate) fn shrink_grown_buffers(&mut self, ctx: &CallContext) {
+        if !ctx.has_grown_buffers() {
             return;
         }
         enum Frame<'a> {
@@ -527,7 +527,11 @@ impl Value {
                     None
                 }
                 Kind::Array(array) => {
-                    Arc::get_mut(array).map(|heap| Frame::Array(heap.buffer.data.iter_mut()))
+                    let heap = Arc::get_mut(array)?;
+                    if ctx.grown_arrays {
+                        heap.buffer.shrink_to_exact(ctx);
+                    }
+                    Some(Frame::Array(heap.buffer.data.iter_mut()))
                 }
                 Kind::Hash(hash) => Arc::get_mut(hash).map(|table| Frame::Hash {
                     iter: table.buffer.data.iter_mut(),
@@ -635,23 +639,28 @@ impl Value {
         Ok(self)
     }
 
-    /// Appends after dropping an unused alias, retaining the exact capacity
-    /// that copying that alias would have allocated.
-    pub(crate) fn push_exact(mut self, ctx: &mut CallContext, values: &[Value]) -> Result<Self> {
-        self.push_capacity(ctx, values, true)?;
+    /// Appends at the end of a loop body, limiting speculative growth to
+    /// one additional slot per remaining iteration.
+    pub(crate) fn push_loop(
+        mut self,
+        ctx: &mut CallContext,
+        values: &[Value],
+        remaining: usize,
+    ) -> Result<Self> {
+        self.push_capacity(ctx, values, remaining)?;
         Ok(self)
     }
 
     /// Extends an array, preserving its contents if metering interrupts the append.
     pub(crate) fn extend_array(&mut self, ctx: &mut CallContext, values: &[Value]) -> Result<()> {
-        self.push_capacity(ctx, values, false)
+        self.push_capacity(ctx, values, usize::MAX)
     }
 
     fn push_capacity(
         &mut self,
         ctx: &mut CallContext,
         values: &[Value],
-        exact: bool,
+        remaining: usize,
     ) -> Result<()> {
         let Kind::Array(heap) = &mut self.0 else {
             return Err(Error::new(ErrorKind::Type, "expected array"));
@@ -681,14 +690,18 @@ impl Value {
                 .transpose()?;
             let writable = Arc::get_mut(copy.as_mut().unwrap_or(heap))
                 .ok_or(crate::checked::violation("array must be uniquely owned"))?;
-            if exact {
-                if writable.buffer.data.capacity() > capacity {
-                    let mut buffer = Buffer::with_capacity(ctx, capacity)?;
-                    buffer.extend(ctx, &writable.buffer.data)?;
-                    writable.buffer.replace_storage(ctx, buffer)?;
-                } else {
-                    writable.buffer.ensure(ctx, capacity)?;
+            let old_capacity = writable.buffer.data.capacity();
+            if capacity > old_capacity {
+                let mut target = old_capacity
+                    .saturating_mul(2)
+                    .clamp(capacity, capacity.saturating_add(remaining));
+                if let Some(limit) = ctx.options.limits.memory_bytes
+                    && target > limit.saturating_sub(ctx.memory_used()) / size_of::<Value>()
+                {
+                    target = capacity;
                 }
+                writable.buffer.ensure(ctx, target)?;
+                ctx.grown_arrays |= writable.buffer.data.capacity() > capacity;
             }
             if let Err(error) = writable.buffer.extend(ctx, values) {
                 writable.buffer.data.truncate(original_len);
@@ -955,6 +968,27 @@ impl fmt::Display for UnsupportedKey<'_> {
 mod tests {
     use super::*;
     use crate::CallOptions;
+
+    #[test]
+    fn array_growth_can_drop_a_spare_slot_but_never_exceed_the_quota() {
+        let minimum = Heap::<Value>::header_bytes() + (2 + 3) * size_of::<Value>();
+        for limit in [minimum, minimum - 1] {
+            let mut ctx = CallContext::new(CallOptions::default());
+            ctx.options.limits.memory_bytes = Some(limit);
+            let mut items = ctx.array(&[Value::int(1), Value::int(2)]).unwrap();
+            let result = items.extend_array(&mut ctx, &[Value::int(3)]);
+            if limit == minimum {
+                result.unwrap();
+                assert_eq!(items.as_array().unwrap().len(), 3);
+                assert_eq!(ctx.stats().peak_memory_bytes, minimum);
+            } else {
+                assert_eq!(result.unwrap_err().kind, ErrorKind::Memory);
+                assert_eq!(items.as_array().unwrap().len(), 2);
+            }
+            drop(items);
+            assert_eq!(ctx.stats().retained_memory_bytes, 0);
+        }
+    }
 
     #[test]
     fn inline_bytes_and_symbols_have_no_cross_budget_storage() {

@@ -511,11 +511,13 @@ def parameter(values: array<int>) -> array<any>;Bridge.parameter(values);end
 
 #[test]
 fn private_file_state_obeys_receiving_limits_and_cancellation_without_leaking() {
+    // Fill each allocation so a tighter quota cannot trim a spare slot
+    // and still succeed one byte below the measured peak.
     let files = Files::new(&[(
         "private.vibe",
         r#"
 items=[1]
-def change -> int;items.push(2);items.push(3);items.length;end
+def change -> int;items.push(2);items.push(3,4);items.length;end
 module Bridge
   def self.change -> int;change;end
   def self.stop;cancel();items.push(4);end
@@ -542,7 +544,7 @@ def read_bridge -> int;Bridge.read;end
     // later calls reuse.
     caller.call("run", &[], requiring()).unwrap();
     let baseline = caller.call("run", &[], requiring()).unwrap();
-    assert_eq!(baseline.value.as_int(), Some(3));
+    assert_eq!(baseline.value.as_int(), Some(4));
     assert_eq!(baseline.stats.retained_memory_bytes, 0);
     for (limits, expected) in [
         (
@@ -586,7 +588,7 @@ def read_bridge -> int;Bridge.read;end
             },
         )
         .unwrap();
-    assert_eq!(exact.value.as_int(), Some(3));
+    assert_eq!(exact.value.as_int(), Some(4));
     assert_eq!(exact.stats.retained_memory_bytes, 0);
     let error = caller
         .call(

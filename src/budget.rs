@@ -345,6 +345,7 @@ pub struct CallContext {
     pub(crate) scoped_sources: bool,
     pub(crate) has_exports: bool,
     pub(crate) grown_strings: bool,
+    pub(crate) grown_arrays: bool,
     pub(crate) code_roots: Option<Buffer<Arc<crate::code::Code>>>,
     pub(crate) host_roots: Option<Buffer<crate::capability::Root>>,
     pub(crate) enum_rebind: crate::enums::Rebind,
@@ -379,6 +380,7 @@ impl CallContext {
             scoped_sources: false,
             has_exports: false,
             grown_strings: false,
+            grown_arrays: false,
             code_roots: None,
             host_roots: None,
             enum_rebind: crate::enums::Rebind::default(),
@@ -813,8 +815,8 @@ impl CallContext {
         self.memory.used()
     }
 
-    pub(crate) fn has_grown_strings(&self) -> bool {
-        self.grown_strings
+    pub(crate) fn has_grown_buffers(&self) -> bool {
+        self.grown_strings || self.grown_arrays
     }
 
     pub(crate) fn mark_grown_string(&mut self) {
@@ -884,6 +886,20 @@ impl<T> ContainerBuffer<T> {
     /// Tests whether this buffer and its container header belong to this call.
     pub(crate) fn owned_by(&self, ctx: &CallContext) -> bool {
         ctx.owns(&self.charge)
+    }
+
+    /// Trims spare capacity on escape if the call can afford a temporary copy.
+    pub(crate) fn shrink_to_exact(&mut self, ctx: &CallContext) {
+        let old = self.data.capacity();
+        if old > self.data.len()
+            && let Some(charge) = &mut self.charge
+            && ctx.owns_charge(charge)
+            && let Some(_temporary) =
+                ctx.reserve_cleanup(std::mem::size_of_val(self.data.as_slice()))
+        {
+            self.data.shrink_to_fit();
+            charge.release((old - self.data.capacity()) * size_of::<T>());
+        }
     }
 
     /// Takes the backing vector out of the container, releasing any header charge.

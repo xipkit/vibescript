@@ -2879,10 +2879,10 @@ impl<'a, 'x> Compiling<'a, 'x> {
                     c.patch(skip, end)?;
                     return Ok(());
                 }
-                let typed = self.c().local_type(name)?.is_some();
-                // A typed local checks each value before storing it, so it
-                // cannot take the fused add-and-store.
-                let fused = !self.c().program.file && !typed;
+                // A proven annotation has no runtime check between addition
+                // and publication, so the local can reuse its own buffer.
+                let check = self.c().local_type(name)?.copied().flatten();
+                let fused = !self.c().program.file && check.is_none();
                 if binary.is_none()
                     && fused
                     && let Node::Binary("+", left, right) = &rhs.node
@@ -2920,8 +2920,8 @@ impl<'a, 'x> Compiling<'a, 'x> {
                 if let Some(op) = binary {
                     c.number_binary(op, target, rhs)?;
                 }
-                if typed {
-                    c.check_local(name)?;
+                if let Some(check) = check {
+                    c.check(check)?;
                 }
                 c.emit(Op::Store(narrow(slot)?));
             }
@@ -4439,12 +4439,13 @@ mod budget_tests {
             assert_eq!(params[0].ty, params[1].ty);
             assert_eq!(program.types.len(), if keep_type_checks { 2 } else { 1 });
             assert_eq!(function.return_check.is_some(), keep_type_checks);
-            assert!(
-                !function
+            assert_eq!(
+                function
                     .instructions(&program)
                     .unwrap()
                     .iter()
-                    .any(|op| matches!(op, Op::AddStore(..)))
+                    .any(|op| matches!(op, Op::AddStore(..))),
+                !keep_type_checks
             );
             assert_eq!(
                 program

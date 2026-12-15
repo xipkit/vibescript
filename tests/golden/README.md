@@ -184,6 +184,22 @@ The [differential tests](../../docs/checker-diff.md), extended to hosts, nested 
 
 ## Counter log
 
+- Track spare capacity where arrays grow, including ordinary pushes and
+  loops with a non-array final expression. Compared with `1aa89b00`, 880
+  stable cases retain fewer bytes. Four also have a higher cleanup peak.
+  Applied only these measured deltas. Steps, stable results and quota
+  outcomes are unchanged.
+- Fuse addition and assignment for locals with proven annotations. Compared
+  with `1098941d`, 122 calls charge fewer steps for instructions and copies.
+  The revised growth policy lowers peak bytes in 65 cases and raises them
+  in eight. Trimming reused arrays on escape lowers retained bytes in seven.
+  Applied the 127 stable counter deltas. No results or quota outcomes changed.
+- Discard unobserved loop body values and grow unique arrays geometrically.
+  Paired against `423c50f7`, 57 calls charge fewer steps for copies and 17
+  retain fewer bytes. Peak bytes fall for 31 calls and rise for five because
+  the capacity reserved at each append changed. Applied only the 61 measured
+  counter deltas, preserving pre-existing offsets. Stable results and quota
+  outcomes are unchanged.
 - Compact array and hash headers (2026-12-03, `VIBE-216`). With Arc counters,
   the 64-bit array header falls from 104 to 80 bytes and the hash from 120 to
   88 bytes. Each container holds one charge for its header and backing storage.

@@ -107,22 +107,27 @@ literal caching introduces no global pattern cache.
 
 ## Array loop tails
 
-When a loop result is discarded, or a loop expression returns its iterable,
-its last body result cannot be observed. A tail append can consume that previous
-result when it aliases the array being updated. Other aliases, including saved
-snapshots and recovery state, keep their normal copy-on-write behavior.
-The append retains the exact-capacity growth the copy used, so returned arrays
-do not acquire spare capacity. Only the removed element-copy work and array
-header allocation disappear; the append and loop instructions keep their charges.
-Loops whose last result is returned keep that result and the original update.
+For a loop whose result is discarded or whose expression returns its
+iterable, the VM drops each body result immediately. Keeping the previous
+result in the loop state made an array appear shared on the next iteration.
+A loop ending in `out.push(i)` copied all previous elements on every push.
+A loop that returns the last body value still keeps it. Saved snapshots,
+recovery state and other live references still force copy-on-write.
+
+Unique arrays grow geometrically. For a final `out << item` in a discarded
+`for` loop, growth stops at the required length plus one slot per remaining
+iteration. If doubling exceeds the remaining memory budget, the VM requests
+only the required capacity. Skips and early exits can leave spare slots.
+Whenever an append reserves spare slots, it enables the same cleanup walk
+as for strings. The walk trims uniquely owned arrays when the temporary
+reservation fits, including arrays nested in a returned value.
 
 ## Copy-on-write string appends
 
 String concatenation (`+` and `AddStore`) reuses its left operand's buffer in
 place when it is a uniquely-owned, unshared runtime string charged to the
 current call (`Arc::get_mut` succeeds, `shared` is uninitialized, and the
-call owns its charge). Unlike array loop tails, which use exact-capacity
-reallocation (`push_exact`), in-place string append uses amortized doubling
+call owns its charge). In-place string append uses amortized doubling
 (`new_len.max(old_cap * 2)`) so repeated `s += ...` loops avoid O(N²)
 reallocation volume while one-shot concatenations continue to allocate exact
 capacity. Growth clamps to exact `new_len` whenever doubling would exceed the
@@ -139,6 +144,11 @@ fit, shrinking is skipped without failing the call, leaving that string's
 retained capacity at its grown size.
 
 ## Typed arithmetic
+
+A typed local can use `AddStore` when its type is proven. For example,
+`out += [n]` and `out = out + [n]` can extend the current array in place
+if nothing else needs the previous value. When the type still needs a runtime
+check or conversion, the VM checks the sum before publishing it to the local.
 
 The checker records when both operands have the same numeric type. Binary operations and fused addition stores carry that proof and skip the dynamic operator-overload probe. Unions and unchecked expressions retain the probe. The arithmetic implementation stays shared: compact integers and floats run inline, while big integers, overflow promotion and other operands use the general operator. Storage tags still matter because an `int` can use either compact or big storage. Scalar three-way comparisons retain their comparison charge and use the existing float total order, including NaN and signed zero.
 
