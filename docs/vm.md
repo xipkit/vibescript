@@ -118,9 +118,10 @@ Unique arrays grow geometrically. For a final `out << item` in a discarded
 `for` loop, growth stops at the required length plus one slot per remaining
 iteration. If doubling exceeds the remaining memory budget, the VM requests
 only the required capacity. Skips and early exits can leave spare slots.
-When the VM discards an array result with spare slots, it enables the same
-cleanup walk as for strings. The walk trims uniquely owned arrays when the
-temporary reservation fits, including arrays nested in a returned value.
+If an array has spare slots after addition or when the VM discards a loop
+result, it enables the same cleanup walk as for strings. The walk trims
+uniquely owned arrays when the temporary reservation fits, including arrays
+nested in a returned value.
 
 ## Copy-on-write string appends
 
@@ -144,6 +145,11 @@ fit, shrinking is skipped without failing the call, leaving that string's
 retained capacity at its grown size.
 
 ## Typed arithmetic
+
+A typed local can use `AddStore` when its type is proven. For example,
+`out += [n]` and `out = out + [n]` can extend the current array in place
+if nothing else needs the previous value. When the type still needs a runtime
+check or conversion, the VM checks the sum before publishing it to the local.
 
 The checker records when both operands have the same numeric type. Binary operations and fused addition stores carry that proof and skip the dynamic operator-overload probe. Unions and unchecked expressions retain the probe. The arithmetic implementation stays shared: compact integers and floats run inline, while big integers, overflow promotion and other operands use the general operator. Storage tags still matter because an `int` can use either compact or big storage. Scalar three-way comparisons retain their comparison charge and use the existing float total order, including NaN and signed zero.
 

@@ -123,6 +123,8 @@ fn service_footprint_stays_bounded() {
 fn discarded_loop_results_grow_linearly(engine: &Engine) {
     for body in [
         "out.push(i)",
+        "out += [i]",
+        "out = out + [i]",
         "out << i",
         "if i.even?\n out << i\nelse\n out.push(i)\nend",
     ] {

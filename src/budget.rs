@@ -819,8 +819,8 @@ impl CallContext {
         self.grown_strings || self.grown_arrays
     }
 
-    /// A discarded loop result may leave its backing buffer in another binding.
-    pub(crate) fn note_discarded_array(&mut self, value: &Value) {
+    /// Enables trimming on escape if a reused array may retain spare slots.
+    pub(crate) fn note_array_capacity(&mut self, value: &Value) {
         if let crate::value::Kind::Array(heap) = &value.0 {
             self.grown_arrays |= heap.buffer.data.capacity() > heap.buffer.data.len();
         }

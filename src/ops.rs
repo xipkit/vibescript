@@ -236,7 +236,9 @@ pub(crate) fn add(ctx: &mut CallContext, a: &mut Value, b: &Value) -> Result<()>
     if matches!(a.0, Kind::Array(_))
         && let Some(values) = b.as_array()
     {
-        return a.extend_array(ctx, values);
+        a.extend_array(ctx, values)?;
+        ctx.note_array_capacity(a);
+        return Ok(());
     }
     if matches!(a.0, Kind::Bytes(_)) {
         let right;

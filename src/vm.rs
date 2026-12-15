@@ -2960,7 +2960,7 @@ impl Run {
                     let state = storage.loops.top_mut()?;
                     let value = stack.pop()?;
                     if state.unused {
-                        ctx.note_discarded_array(&value);
+                        ctx.note_array_capacity(&value);
                     } else {
                         state.last = value;
                     }

@@ -118,6 +118,32 @@ fn discarded_array_results_preserve_snapshots_and_trim_escaping_values() {
 }
 
 #[test]
+fn typed_array_additions_preserve_live_aliases_with_and_without_checks() {
+    let source = r#"
+        def run -> array<array<int>>
+          out: array<int> = [1]
+          saved = out
+          out += [2]
+          second = out
+          out = out + out
+          out += [out.fetch(1)]
+          [saved, second, out]
+        end
+    "#;
+    let mut retained = Vec::new();
+    for checks in [false, true] {
+        let mut engine = Engine::new();
+        engine.set_keep_type_checks(checks);
+        let script = engine.compile(source).unwrap();
+        let result = script.call("run", &[], CallOptions::default()).unwrap();
+        let json = vibescript::stringify_json(&result.value, CallOptions::default()).unwrap();
+        assert_eq!(json.value.as_bytes().unwrap(), b"[[1],[1,2],[1,2,1,2,2]]");
+        retained.push(result.stats.retained_memory_bytes);
+    }
+    assert_eq!(retained[0], retained[1]);
+}
+
+#[test]
 fn pooled_iterator_block_turns_preserve_step_and_memory_boundaries_and_control_flow() {
     for (source, expected) in [
         (

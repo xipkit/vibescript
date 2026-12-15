@@ -184,6 +184,11 @@ The [differential tests](../../docs/checker-diff.md), extended to hosts, nested 
 
 ## Counter log
 
+- Fuse addition and assignment for locals with proven annotations. Compared
+  with `1098941d`, 122 calls charge fewer steps for instructions and copies.
+  The revised growth policy lowers peak bytes in 65 cases and raises them
+  in eight. Trimming reused arrays on escape lowers retained bytes in seven.
+  Applied the 127 stable counter deltas. No results or quota outcomes changed.
 - Discard unobserved loop body values and grow unique arrays geometrically.
   Paired against `423c50f7`, 57 calls charge fewer steps for copies and 17
   retain fewer bytes. Peak bytes fall for 31 calls and rise for five because
