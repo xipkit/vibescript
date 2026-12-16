@@ -1,0 +1,436 @@
+[
+  {
+    "name": "local-array-int-read-2048",
+    "source": "def run -> int\n  items: array<int> = (0...2048).to_a\n  s = 0\n  for i in 0...2048\n    s += items.fetch(i)\n  end\n  s\nend\n",
+    "args": [],
+    "iterations": 10,
+    "step_limit": 50000000
+  },
+  {
+    "name": "ivar-array-int-read-2048",
+    "source": "class Bag\n  @items: array<int>\n  def initialize\n    @items = (0...2048).to_a\n  end\n  def sum_all -> int\n    s = 0\n    for i in 0...2048\n      s += @items.fetch(i)\n    end\n    s\n  end\nend\ndef run -> int\n  Bag.new.sum_all\nend\n",
+    "args": [],
+    "iterations": 3,
+    "step_limit": 50000000
+  },
+  {
+    "name": "ivar-array-int-push-2048",
+    "source": "class Bag\n  @items: array<int>\n  def initialize\n    @items = []\n  end\n  def fill -> int\n    for i in 0...2048\n      @items << i\n    end\n    @items.length\n  end\nend\ndef run -> int\n  Bag.new.fill\nend\n",
+    "args": [],
+    "iterations": 3,
+    "step_limit": 50000000
+  },
+  {
+    "name": "ivar-array-node-read-1024",
+    "source": "class Node\n  @v: int\n  def initialize(v: int)\n    @v = v\n  end\n  def v -> int\n    @v\n  end\nend\nclass Bag\n  @items: array<Node>\n  def initialize\n    @items = (0...1024).map { |i| Node.new(i) }\n  end\n  def sum_all -> int\n    s = 0\n    for i in 0...1024\n      s += @items.fetch(i).v\n    end\n    s\n  end\nend\ndef run -> int\n  Bag.new.sum_all\nend\n",
+    "args": [],
+    "iterations": 2,
+    "step_limit": 50000000
+  },
+  {
+    "name": "any-array-push-no-cap-4096",
+    "source": "def build(n: int) -> array<any>\n  out: array<any> = []\n  for i in 0...n\n    out.push(i)\n  end\n  out\nend\ndef run -> int\n  build(4096).length\nend\n",
+    "args": [],
+    "iterations": 10,
+    "step_limit": 50000000
+  },
+  {
+    "name": "any-array-push-with-cap-4096",
+    "source": "def build(n: int) -> array<any>\n  out: array<any> = []\n  for i in 0...n\n    out.push(i)\n  end\n  out\nend\ndef run -> int\n  build(4096).length\nend\n",
+    "args": [],
+    "iterations": 2,
+    "step_limit": 50000000,
+    "capability_probe": true
+  },
+  {
+    "name": "host-call-scalar-500",
+    "source": "def run -> int\n  s = 0\n  for i in 0...500\n    s += host.next(i).as(int)\n  end\n  s\nend\n",
+    "args": [],
+    "iterations": 10,
+    "step_limit": 50000000,
+    "capability_probe": true
+  },
+  {
+    "name": "host-call-array-500x4096",
+    "source": "def run -> int\n  arr = (0...4096).to_a\n  s = 0\n  for i in 0...500\n    s += host.next(arr).as(int)\n  end\n  s\nend\n",
+    "args": [],
+    "iterations": 2,
+    "step_limit": 50000000,
+    "capability_probe": true
+  },
+  {
+    "name": "cow-baseline-4096",
+    "source": "def build(n: int) -> array<int>\n  out: array<int> = []\n  for i in 0...n\n    out << i\n  end\n  out\nend\ndef run -> int\n  build(4096).length\nend\n",
+    "args": [],
+    "iterations": 10,
+    "step_limit": 50000000
+  },
+  {
+    "name": "cow-under-rescue-4096",
+    "source": "def build(n: int) -> array<int>\n  out: array<int> = []\n  for i in 0...n\n    out << i\n  end\n  out\nend\ndef run -> int\n  begin\n    build(4096).length\n  rescue => e\n    0\n  end\nend\n",
+    "args": [],
+    "iterations": 2,
+    "step_limit": 50000000
+  },
+  {
+    "name": "cow-reduce-array-4096",
+    "source": "def run -> int\n  init: array<int> = []\n  out = (0...4096).reduce(init) { |acc, i| acc << i }\n  out.length\nend\n",
+    "args": [],
+    "iterations": 2,
+    "step_limit": 50000000
+  },
+  {
+    "name": "cow-loop-in-if-4096",
+    "source": "def run -> int\n  out: array<int> = []\n  if true\n    for i in 0...4096\n      out << i\n    end\n  end\n  out.length\nend\n",
+    "args": [],
+    "iterations": 2,
+    "step_limit": 50000000
+  },
+  {
+    "name": "cow-loop-nested-4096",
+    "source": "def run -> int\n  out: array<int> = []\n  for _ in 0...1\n    for i in 0...4096\n      out << i\n    end\n  end\n  out.length\nend\n",
+    "args": [],
+    "iterations": 2,
+    "step_limit": 50000000
+  },
+  {
+    "name": "str-local-plus-eq-8192",
+    "source": "def run -> int\n  s = \"\"\n  for i in 0...8192\n    s += \"a\"\n  end\n  s.length\nend\n",
+    "args": [],
+    "iterations": 10,
+    "step_limit": 50000000
+  },
+  {
+    "name": "str-record-plus-eq-8192",
+    "source": "def run -> int\n  h = { buf: \"\" }\n  for i in 0...8192\n    h[\"buf\"] += \"a\"\n  end\n  h[\"buf\"].length\nend\n",
+    "args": [],
+    "iterations": 3,
+    "step_limit": 50000000
+  },
+  {
+    "name": "str-ivar-plus-eq-8192",
+    "source": "class Buf\n  @s: string\n  def initialize\n    @s = \"\"\n  end\n  def fill(n: int) -> int\n    for i in 0...n\n      @s += \"a\"\n    end\n    @s.length\n  end\nend\ndef run -> int\n  Buf.new.fill(8192)\nend\n",
+    "args": [],
+    "iterations": 3,
+    "step_limit": 50000000
+  },
+  {
+    "name": "str-reduce-plus-eq-8192",
+    "source": "def run -> int\n  out = (0...8192).reduce(\"\") { |s, i| s += \"a\" }\n  out.length\nend\n",
+    "args": [],
+    "iterations": 3,
+    "step_limit": 50000000
+  },
+  {
+    "name": "str-concat-8192",
+    "source": "def run -> int\n  s = \"\"\n  for i in 0...8192\n    s = s.concat(\"a\")\n  end\n  s.length\nend\n",
+    "args": [],
+    "iterations": 3,
+    "step_limit": 50000000
+  },
+  {
+    "name": "str-interp-self-8192",
+    "source": "def run -> int\n  s = \"\"\n  for i in 0...8192\n    s = \"#{s}a\"\n  end\n  s.length\nend\n",
+    "args": [],
+    "iterations": 3,
+    "step_limit": 50000000
+  },
+  {
+    "name": "typed-array-int-call-2048",
+    "source": "def peek(xs: array<int>, i: int) -> int\n  xs.fetch(i)\nend\ndef run -> int\n  xs: array<int> = (0...2048).to_a\n  s = 0\n  for i in 0...2048\n    s += peek(xs, i)\n  end\n  s\nend\n",
+    "args": [],
+    "iterations": 10,
+    "step_limit": 50000000
+  },
+  {
+    "name": "typed-array-class-call-2048",
+    "source": "class Node\n  @v: int\n  def initialize(v: int)\n    @v = v\n  end\n  def v -> int\n    @v\n  end\nend\ndef peek(xs: array<Node>, i: int) -> int\n  xs.fetch(i).v\nend\ndef run -> int\n  xs: array<Node> = (0...2048).map { |i| Node.new(i) }\n  s = 0\n  for i in 0...2048\n    s += peek(xs, i)\n  end\n  s\nend\n",
+    "args": [],
+    "iterations": 2,
+    "step_limit": 50000000
+  },
+  {
+    "name": "gc-nodes-1024",
+    "source": "class Node\n  @v: int\n  def initialize(v: int)\n    @v = v\n  end\nend\ndef run -> int\n  nodes: array<Node> = []\n  for i in 0...1024\n    nodes << Node.new(i)\n  end\n  nodes.length\nend\n",
+    "args": [],
+    "iterations": 5,
+    "step_limit": 50000000
+  },
+  {
+    "name": "gc-nodes-4096",
+    "source": "class Node\n  @v: int\n  def initialize(v: int)\n    @v = v\n  end\nend\ndef run -> int\n  nodes: array<Node> = []\n  for i in 0...4096\n    nodes << Node.new(i)\n  end\n  nodes.length\nend\n",
+    "args": [],
+    "iterations": 2,
+    "step_limit": 50000000
+  },
+  {
+    "name": "gc-nodes-8192",
+    "source": "class Node\n  @v: int\n  def initialize(v: int)\n    @v = v\n  end\nend\ndef run -> int\n  nodes: array<Node> = []\n  for i in 0...8192\n    nodes << Node.new(i)\n  end\n  nodes.length\nend\n",
+    "args": [],
+    "iterations": 1,
+    "step_limit": 50000000
+  },
+  {
+    "name": "host-dag-14",
+    "source": "def run -> int\n  x: any = [1, 2]\n  for i in 0...14\n    x = [x, x]\n  end\n  host.next(x).as(int)\nend\n",
+    "args": [],
+    "iterations": 3,
+    "step_limit": 50000000,
+    "capability_probe": true
+  },
+  {
+    "name": "host-dag-16",
+    "source": "def run -> int\n  x: any = [1, 2]\n  for i in 0...16\n    x = [x, x]\n  end\n  host.next(x).as(int)\nend\n",
+    "args": [],
+    "iterations": 2,
+    "step_limit": 50000000,
+    "capability_probe": true
+  },
+  {
+    "name": "host-instances-500",
+    "source": "class Item\n  @id: int\n  def initialize(id: int)\n    @id = id\n  end\nend\ndef run -> int\n  items = (0...500).map { |i| Item.new(i) }\n  host.next(items).as(int)\nend\n",
+    "args": [],
+    "iterations": 5,
+    "step_limit": 50000000,
+    "capability_probe": true
+  },
+  {
+    "name": "host-instances-1000",
+    "source": "class Item\n  @id: int\n  def initialize(id: int)\n    @id = id\n  end\nend\ndef run -> int\n  items = (0...1000).map { |i| Item.new(i) }\n  host.next(items).as(int)\nend\n",
+    "args": [],
+    "iterations": 3,
+    "step_limit": 50000000,
+    "capability_probe": true
+  },
+  {
+    "name": "quota-headroom-string-16m-ctrl",
+    "source": "def run -> int\n  s = \"a\" * 16000000\n  for i in 0...200\n    s += \"a\"\n  end\n  s.length\nend\n",
+    "args": [],
+    "iterations": 1,
+    "step_limit": 50000000
+  },
+  {
+    "name": "quota-headroom-string-24m",
+    "source": "def run -> int\n  s = \"a\" * 24000000\n  for i in 0...200\n    s += \"a\"\n  end\n  s.length\nend\n",
+    "args": [],
+    "iterations": 1,
+    "step_limit": 50000000
+  },
+  {
+    "name": "quota-headroom-array-10m-ctrl",
+    "source": "def run -> int\n  hold = \"x\" * 10000000\n  a = (0...1048576).to_a\n  for i in 0...50\n    a.push(i)\n  end\n  a.length + hold.length\nend\n",
+    "args": [],
+    "iterations": 1,
+    "step_limit": 50000000
+  },
+  {
+    "name": "quota-headroom-array-20m",
+    "source": "def run -> int\n  hold = \"x\" * 20000000\n  a = (0...1048576).to_a\n  for i in 0...50\n    a.push(i)\n  end\n  a.length + hold.length\nend\n",
+    "args": [],
+    "iterations": 1,
+    "step_limit": 50000000
+  },
+  {
+    "name": "pop-flat-4096",
+    "source": "def run -> int\n  s: array<int> = []\n  for i in 0...4096; s << i; end\n  total = 0\n  while s.length > 0\n    total += s.pop.as(int)\n  end\n  total\nend\n",
+    "args": [],
+    "iterations": 5,
+    "step_limit": 50000000
+  },
+  {
+    "name": "pop-nested-4096",
+    "source": "def run -> int\n  s: array<array<int>> = []\n  for i in 0...4096; s << [i]; end\n  total = 0\n  while s.length > 0\n    total += s.pop.as(array<int>).fetch(0)\n  end\n  total\nend\n",
+    "args": [],
+    "iterations": 2,
+    "step_limit": 50000000
+  },
+  {
+    "name": "pop-shrink-thrash-4096",
+    "source": "def run -> int\n  a = (0...4096).to_a\n  n = 0\n  while a.length >= 2\n    a.push(0)\n    a.pop\n    a.pop\n    n += 1\n  end\n  n\nend\n",
+    "args": [],
+    "iterations": 2,
+    "step_limit": 50000000
+  },
+  {
+    "name": "array-shift-4096",
+    "source": "def run -> int\n  q = (0...4096).to_a\n  s = 0\n  while q.length > 0\n    s += q.shift.as(int)\n  end\n  s\nend\n",
+    "args": [],
+    "iterations": 2,
+    "step_limit": 50000000
+  },
+  {
+    "name": "array-fill-4096",
+    "source": "def run -> int\n  a = (0...4096).to_a\n  for i in 0...4096\n    a.fill(i, i, 1)\n  end\n  a.fetch(4095)\nend\n",
+    "args": [],
+    "iterations": 1,
+    "step_limit": 50000000
+  },
+  {
+    "name": "array-insert-end-4096",
+    "source": "def run -> int\n  a: array<int> = []\n  for i in 0...4096\n    a.insert(-1, i)\n  end\n  a.length\nend\n",
+    "args": [],
+    "iterations": 2,
+    "step_limit": 50000000
+  },
+  {
+    "name": "uniq-flat-2000",
+    "source": "def run -> int\n  a = (0...2000).map { |i| [i] }\n  a.uniq.length\nend\n",
+    "args": [],
+    "iterations": 5,
+    "step_limit": 50000000
+  },
+  {
+    "name": "uniq-nested-2000",
+    "source": "def run -> int\n  a = (0...2000).map { |i| [[i]] }\n  a.uniq.length\nend\n",
+    "args": [],
+    "iterations": 1,
+    "step_limit": 50000000
+  },
+  {
+    "name": "uniq-class-2000",
+    "source": "class Node\n  @v: int\n  def initialize(v: int)\n    @v = v\n  end\nend\ndef run -> int\n  a = (0...2000).map { |i| Node.new(i) }\n  a.uniq.length\nend\n",
+    "args": [],
+    "iterations": 2,
+    "step_limit": 50000000
+  },
+  {
+    "name": "time-utc-1000",
+    "source": "def run -> int\n  times = (0...1000).map { |i| Time.at(1700000000 + i) }\n  times.length\nend\n",
+    "args": [],
+    "iterations": 5,
+    "step_limit": 50000000
+  },
+  {
+    "name": "time-iana-1000",
+    "source": "def run -> int\n  times = (0...1000).map { |i| Time.at(1700000000 + i, in: \"America/New_York\") }\n  times.length\nend\n",
+    "args": [],
+    "iterations": 2,
+    "step_limit": 50000000
+  },
+  {
+    "name": "shuffle-seeded-10000",
+    "source": "def run -> int\n  srand(1)\n  a = (0...10000).to_a\n  a.shuffle.length\nend\n",
+    "args": [],
+    "iterations": 5,
+    "step_limit": 50000000
+  },
+  {
+    "name": "shuffle-unseeded-10000",
+    "source": "def run -> int\n  a = (0...10000).to_a\n  a.shuffle.length\nend\n",
+    "args": [],
+    "iterations": 3,
+    "step_limit": 50000000
+  },
+  {
+    "name": "str-index-loop-2000",
+    "source": "def run -> int\n  s = \"a,\" * 2000\n  pos = 0\n  hits = 0\n  while true\n    i = s.index(\",\", pos)\n    break if i == nil\n    hits += 1\n    pos = i + 1\n  end\n  hits\nend\n",
+    "args": [],
+    "iterations": 3,
+    "step_limit": 50000000
+  },
+  {
+    "name": "str-index-loop-4000",
+    "source": "def run -> int\n  s = \"a,\" * 4000\n  pos = 0\n  hits = 0\n  while true\n    i = s.index(\",\", pos)\n    break if i == nil\n    hits += 1\n    pos = i + 1\n  end\n  hits\nend\n",
+    "args": [],
+    "iterations": 2,
+    "step_limit": 50000000
+  },
+  {
+    "name": "str-char-index-4000",
+    "source": "def run -> int\n  s = \"a\" * 4000\n  i = 0\n  hits = 0\n  while i < s.length\n    hits += 1 if s[i] == \"a\"\n    i += 1\n  end\n  hits\nend\n",
+    "args": [],
+    "iterations": 2,
+    "step_limit": 50000000
+  },
+  {
+    "name": "regex-alt-compile-500",
+    "source": "def run -> int\n  words = (0...500).map { |i| \"w#{i}\" }\n  re = Regex.new(words.join(\"|\"))\n  re.match?(\"w499\") ? 1 : 0\nend\n",
+    "args": [],
+    "iterations": 3,
+    "step_limit": 50000000
+  },
+  {
+    "name": "regex-alt-compile-1000",
+    "source": "def run -> int\n  words = (0...1000).map { |i| \"w#{i}\" }\n  re = Regex.new(words.join(\"|\"))\n  re.match?(\"w999\") ? 1 : 0\nend\n",
+    "args": [],
+    "iterations": 2,
+    "step_limit": 50000000
+  },
+  {
+    "name": "regex-scan-captures-100k",
+    "source": "def run -> int\n  text = \" \" * 100000 + \"2026-12-16\"\n  re = /(\\d)(\\d)(\\d)(\\d)-(\\d)(\\d)-(\\d)(\\d)/\n  text.scan(re).length\nend\n",
+    "args": [],
+    "iterations": 2,
+    "step_limit": 50000000
+  },
+  {
+    "name": "gsub-literal-50000",
+    "source": "def run -> int\n  s = \"a,\" * 50000\n  s.gsub(\",\", \";\").length\nend\n",
+    "args": [],
+    "iterations": 3,
+    "step_limit": 50000000
+  },
+  {
+    "name": "tr-62-chars",
+    "source": "def run -> int\n  s = \"hello world 12345 \" * 2000\n  from = \"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\"\n  to   = \"nopqrstuvwxyzabcdefghijklmNOPQRSTUVWXYZABCDEFGHIJKLM5678901234\"\n  s.tr(from, to).length\nend\n",
+    "args": [],
+    "iterations": 3,
+    "step_limit": 50000000
+  },
+  {
+    "name": "repeat-200000-ctrl",
+    "source": "def run -> int\n  (\"x\" + \" \" * 199999).length\nend\n",
+    "args": [],
+    "iterations": 10,
+    "step_limit": 50000000
+  },
+  {
+    "name": "ljust-200000",
+    "source": "def run -> int\n  \"x\".ljust(200000).length\nend\n",
+    "args": [],
+    "iterations": 3,
+    "step_limit": 50000000
+  },
+  {
+    "name": "format-unclosed-2000",
+    "source": "def run -> int\n  pat = \"%1$[x\" * 2000 + \"a\" * 20000\n  (pat % [1]).length\nend\n",
+    "args": [],
+    "iterations": 2,
+    "step_limit": 50000000
+  },
+  {
+    "name": "format-unclosed-4000",
+    "source": "def run -> int\n  pat = \"%1$[x\" * 4000 + \"a\" * 40000\n  (pat % [1]).length\nend\n",
+    "args": [],
+    "iterations": 1,
+    "step_limit": 50000000
+  },
+  {
+    "name": "json-parse-as-dup-keys-2000",
+    "source": "def run -> int\n  rec0 = \"{\\\"field_name_00000\\\":0, \\\"field_name_00001\\\":1, \\\"field_name_00002\\\":2, \\\"field_name_00003\\\":3, \\\"field_name_00004\\\":4, \\\"field_name_00005\\\":5, \\\"field_name_00006\\\":6, \\\"field_name_00007\\\":7, \\\"field_name_00008\\\":8, \\\"field_name_00009\\\":9, \\\"field_name_00010\\\":10, \\\"field_name_00011\\\":11, \\\"field_name_00012\\\":12, \\\"field_name_00013\\\":13, \\\"field_name_00014\\\":14, \\\"field_name_00015\\\":15, \\\"field_name_00016\\\":16, \\\"field_name_00017\\\":17, \\\"field_name_00018\\\":18, \\\"field_name_00019\\\":19, \\\"field_name_00020\\\":20, \\\"field_name_00021\\\":21, \\\"field_name_00022\\\":22, \\\"field_name_00023\\\":23, \\\"field_name_00024\\\":24, \\\"field_name_00025\\\":25, \\\"field_name_00026\\\":26, \\\"field_name_00027\\\":27, \\\"field_name_00028\\\":28, \\\"field_name_00029\\\":29, \\\"field_name_00030\\\":30, \\\"field_name_00031\\\":31, \\\"field_name_00032\\\":32, \\\"field_name_00033\\\":33, \\\"field_name_00034\\\":34, \\\"field_name_00035\\\":35, \\\"field_name_00036\\\":36, \\\"field_name_00037\\\":37, \\\"field_name_00038\\\":38, \\\"field_name_00039\\\":39, \\\"field_name_00040\\\":40, \\\"field_name_00041\\\":41, \\\"field_name_00042\\\":42, \\\"field_name_00043\\\":43, \\\"field_name_00044\\\":44, \\\"field_name_00045\\\":45, \\\"field_name_00046\\\":46, \\\"field_name_00047\\\":47, \\\"field_name_00048\\\":48, \\\"field_name_00049\\\":49, \\\"field_name_00050\\\":50, \\\"field_name_00051\\\":51, \\\"field_name_00052\\\":52, \\\"field_name_00053\\\":53, \\\"field_name_00054\\\":54, \\\"field_name_00055\\\":55, \\\"field_name_00056\\\":56, \\\"field_name_00057\\\":57, \\\"field_name_00058\\\":58, \\\"field_name_00059\\\":59, \\\"field_name_00060\\\":60, \\\"field_name_00061\\\":61, \\\"field_name_00062\\\":62, \\\"field_name_00063\\\":63, \\\"field_name_00064\\\":64, \\\"field_name_00065\\\":65, \\\"field_name_00066\\\":66, \\\"field_name_00067\\\":67, \\\"field_name_00068\\\":68, \\\"field_name_00069\\\":69, \\\"field_name_00070\\\":70, \\\"field_name_00071\\\":71, \\\"field_name_00072\\\":72, \\\"field_name_00073\\\":73, \\\"field_name_00074\\\":74, \\\"field_name_00075\\\":75, \\\"field_name_00076\\\":76, \\\"field_name_00077\\\":77, \\\"field_name_00078\\\":78, \\\"field_name_00079\\\":79, \\\"field_name_00080\\\":80, \\\"field_name_00081\\\":81, \\\"field_name_00082\\\":82, \\\"field_name_00083\\\":83, \\\"field_name_00084\\\":84, \\\"field_name_00085\\\":85, \\\"field_name_00086\\\":86, \\\"field_name_00087\\\":87, \\\"field_name_00088\\\":88, \\\"field_name_00089\\\":89, \\\"field_name_00090\\\":90, \\\"field_name_00091\\\":91, \\\"field_name_00092\\\":92, \\\"field_name_00093\\\":93, \\\"field_name_00094\\\":94, \\\"field_name_00095\\\":95, \\\"field_name_00096\\\":96, \\\"field_name_00097\\\":97, \\\"field_name_00098\\\":98, \\\"field_name_00099\\\":99, \\\"field_name_00100\\\":100, \\\"field_name_00101\\\":101, \\\"field_name_00102\\\":102, \\\"field_name_00103\\\":103, \\\"field_name_00104\\\":104, \\\"field_name_00105\\\":105, \\\"field_name_00106\\\":106, \\\"field_name_00107\\\":107, \\\"field_name_00108\\\":108, \\\"field_name_00109\\\":109, \\\"field_name_00110\\\":110, \\\"field_name_00111\\\":111, \\\"field_name_00112\\\":112, \\\"field_name_00113\\\":113, \\\"field_name_00114\\\":114, \\\"field_name_00115\\\":115, \\\"field_name_00116\\\":116, \\\"field_name_00117\\\":117, \\\"field_name_00118\\\":118, \\\"field_name_00119\\\":119, \\\"field_name_00120\\\":120, \\\"field_name_00121\\\":121, \\\"field_name_00122\\\":122, \\\"field_name_00123\\\":123, \\\"field_name_00124\\\":124, \\\"field_name_00125\\\":125, \\\"field_name_00126\\\":126, \\\"field_name_00127\\\":127}\"\n  dups = \"\\\"a\\\":1,\" * 2000\n  payload = \"[\" + rec0 + \",{\" + dups + \"\\\"b\\\":2}]\"\n  parsed = JSON.parse_as(payload, array<{ field_name_00000?: int, field_name_00001?: int, field_name_00002?: int, field_name_00003?: int, field_name_00004?: int, field_name_00005?: int, field_name_00006?: int, field_name_00007?: int, field_name_00008?: int, field_name_00009?: int, field_name_00010?: int, field_name_00011?: int, field_name_00012?: int, field_name_00013?: int, field_name_00014?: int, field_name_00015?: int, field_name_00016?: int, field_name_00017?: int, field_name_00018?: int, field_name_00019?: int, field_name_00020?: int, field_name_00021?: int, field_name_00022?: int, field_name_00023?: int, field_name_00024?: int, field_name_00025?: int, field_name_00026?: int, field_name_00027?: int, field_name_00028?: int, field_name_00029?: int, field_name_00030?: int, field_name_00031?: int, field_name_00032?: int, field_name_00033?: int, field_name_00034?: int, field_name_00035?: int, field_name_00036?: int, field_name_00037?: int, field_name_00038?: int, field_name_00039?: int, field_name_00040?: int, field_name_00041?: int, field_name_00042?: int, field_name_00043?: int, field_name_00044?: int, field_name_00045?: int, field_name_00046?: int, field_name_00047?: int, field_name_00048?: int, field_name_00049?: int, field_name_00050?: int, field_name_00051?: int, field_name_00052?: int, field_name_00053?: int, field_name_00054?: int, field_name_00055?: int, field_name_00056?: int, field_name_00057?: int, field_name_00058?: int, field_name_00059?: int, field_name_00060?: int, field_name_00061?: int, field_name_00062?: int, field_name_00063?: int, field_name_00064?: int, field_name_00065?: int, field_name_00066?: int, field_name_00067?: int, field_name_00068?: int, field_name_00069?: int, field_name_00070?: int, field_name_00071?: int, field_name_00072?: int, field_name_00073?: int, field_name_00074?: int, field_name_00075?: int, field_name_00076?: int, field_name_00077?: int, field_name_00078?: int, field_name_00079?: int, field_name_00080?: int, field_name_00081?: int, field_name_00082?: int, field_name_00083?: int, field_name_00084?: int, field_name_00085?: int, field_name_00086?: int, field_name_00087?: int, field_name_00088?: int, field_name_00089?: int, field_name_00090?: int, field_name_00091?: int, field_name_00092?: int, field_name_00093?: int, field_name_00094?: int, field_name_00095?: int, field_name_00096?: int, field_name_00097?: int, field_name_00098?: int, field_name_00099?: int, field_name_00100?: int, field_name_00101?: int, field_name_00102?: int, field_name_00103?: int, field_name_00104?: int, field_name_00105?: int, field_name_00106?: int, field_name_00107?: int, field_name_00108?: int, field_name_00109?: int, field_name_00110?: int, field_name_00111?: int, field_name_00112?: int, field_name_00113?: int, field_name_00114?: int, field_name_00115?: int, field_name_00116?: int, field_name_00117?: int, field_name_00118?: int, field_name_00119?: int, field_name_00120?: int, field_name_00121?: int, field_name_00122?: int, field_name_00123?: int, field_name_00124?: int, field_name_00125?: int, field_name_00126?: int, field_name_00127?: int, ... }>)\n  parsed.length\nend\n",
+    "args": [],
+    "iterations": 2,
+    "step_limit": 50000000
+  },
+  {
+    "name": "json-parse-as-dup-keys-4000",
+    "source": "def run -> int\n  rec0 = \"{\\\"field_name_00000\\\":0, \\\"field_name_00001\\\":1, \\\"field_name_00002\\\":2, \\\"field_name_00003\\\":3, \\\"field_name_00004\\\":4, \\\"field_name_00005\\\":5, \\\"field_name_00006\\\":6, \\\"field_name_00007\\\":7, \\\"field_name_00008\\\":8, \\\"field_name_00009\\\":9, \\\"field_name_00010\\\":10, \\\"field_name_00011\\\":11, \\\"field_name_00012\\\":12, \\\"field_name_00013\\\":13, \\\"field_name_00014\\\":14, \\\"field_name_00015\\\":15, \\\"field_name_00016\\\":16, \\\"field_name_00017\\\":17, \\\"field_name_00018\\\":18, \\\"field_name_00019\\\":19, \\\"field_name_00020\\\":20, \\\"field_name_00021\\\":21, \\\"field_name_00022\\\":22, \\\"field_name_00023\\\":23, \\\"field_name_00024\\\":24, \\\"field_name_00025\\\":25, \\\"field_name_00026\\\":26, \\\"field_name_00027\\\":27, \\\"field_name_00028\\\":28, \\\"field_name_00029\\\":29, \\\"field_name_00030\\\":30, \\\"field_name_00031\\\":31, \\\"field_name_00032\\\":32, \\\"field_name_00033\\\":33, \\\"field_name_00034\\\":34, \\\"field_name_00035\\\":35, \\\"field_name_00036\\\":36, \\\"field_name_00037\\\":37, \\\"field_name_00038\\\":38, \\\"field_name_00039\\\":39, \\\"field_name_00040\\\":40, \\\"field_name_00041\\\":41, \\\"field_name_00042\\\":42, \\\"field_name_00043\\\":43, \\\"field_name_00044\\\":44, \\\"field_name_00045\\\":45, \\\"field_name_00046\\\":46, \\\"field_name_00047\\\":47, \\\"field_name_00048\\\":48, \\\"field_name_00049\\\":49, \\\"field_name_00050\\\":50, \\\"field_name_00051\\\":51, \\\"field_name_00052\\\":52, \\\"field_name_00053\\\":53, \\\"field_name_00054\\\":54, \\\"field_name_00055\\\":55, \\\"field_name_00056\\\":56, \\\"field_name_00057\\\":57, \\\"field_name_00058\\\":58, \\\"field_name_00059\\\":59, \\\"field_name_00060\\\":60, \\\"field_name_00061\\\":61, \\\"field_name_00062\\\":62, \\\"field_name_00063\\\":63, \\\"field_name_00064\\\":64, \\\"field_name_00065\\\":65, \\\"field_name_00066\\\":66, \\\"field_name_00067\\\":67, \\\"field_name_00068\\\":68, \\\"field_name_00069\\\":69, \\\"field_name_00070\\\":70, \\\"field_name_00071\\\":71, \\\"field_name_00072\\\":72, \\\"field_name_00073\\\":73, \\\"field_name_00074\\\":74, \\\"field_name_00075\\\":75, \\\"field_name_00076\\\":76, \\\"field_name_00077\\\":77, \\\"field_name_00078\\\":78, \\\"field_name_00079\\\":79, \\\"field_name_00080\\\":80, \\\"field_name_00081\\\":81, \\\"field_name_00082\\\":82, \\\"field_name_00083\\\":83, \\\"field_name_00084\\\":84, \\\"field_name_00085\\\":85, \\\"field_name_00086\\\":86, \\\"field_name_00087\\\":87, \\\"field_name_00088\\\":88, \\\"field_name_00089\\\":89, \\\"field_name_00090\\\":90, \\\"field_name_00091\\\":91, \\\"field_name_00092\\\":92, \\\"field_name_00093\\\":93, \\\"field_name_00094\\\":94, \\\"field_name_00095\\\":95, \\\"field_name_00096\\\":96, \\\"field_name_00097\\\":97, \\\"field_name_00098\\\":98, \\\"field_name_00099\\\":99, \\\"field_name_00100\\\":100, \\\"field_name_00101\\\":101, \\\"field_name_00102\\\":102, \\\"field_name_00103\\\":103, \\\"field_name_00104\\\":104, \\\"field_name_00105\\\":105, \\\"field_name_00106\\\":106, \\\"field_name_00107\\\":107, \\\"field_name_00108\\\":108, \\\"field_name_00109\\\":109, \\\"field_name_00110\\\":110, \\\"field_name_00111\\\":111, \\\"field_name_00112\\\":112, \\\"field_name_00113\\\":113, \\\"field_name_00114\\\":114, \\\"field_name_00115\\\":115, \\\"field_name_00116\\\":116, \\\"field_name_00117\\\":117, \\\"field_name_00118\\\":118, \\\"field_name_00119\\\":119, \\\"field_name_00120\\\":120, \\\"field_name_00121\\\":121, \\\"field_name_00122\\\":122, \\\"field_name_00123\\\":123, \\\"field_name_00124\\\":124, \\\"field_name_00125\\\":125, \\\"field_name_00126\\\":126, \\\"field_name_00127\\\":127}\"\n  dups = \"\\\"a\\\":1,\" * 4000\n  payload = \"[\" + rec0 + \",{\" + dups + \"\\\"b\\\":2}]\"\n  parsed = JSON.parse_as(payload, array<{ field_name_00000?: int, field_name_00001?: int, field_name_00002?: int, field_name_00003?: int, field_name_00004?: int, field_name_00005?: int, field_name_00006?: int, field_name_00007?: int, field_name_00008?: int, field_name_00009?: int, field_name_00010?: int, field_name_00011?: int, field_name_00012?: int, field_name_00013?: int, field_name_00014?: int, field_name_00015?: int, field_name_00016?: int, field_name_00017?: int, field_name_00018?: int, field_name_00019?: int, field_name_00020?: int, field_name_00021?: int, field_name_00022?: int, field_name_00023?: int, field_name_00024?: int, field_name_00025?: int, field_name_00026?: int, field_name_00027?: int, field_name_00028?: int, field_name_00029?: int, field_name_00030?: int, field_name_00031?: int, field_name_00032?: int, field_name_00033?: int, field_name_00034?: int, field_name_00035?: int, field_name_00036?: int, field_name_00037?: int, field_name_00038?: int, field_name_00039?: int, field_name_00040?: int, field_name_00041?: int, field_name_00042?: int, field_name_00043?: int, field_name_00044?: int, field_name_00045?: int, field_name_00046?: int, field_name_00047?: int, field_name_00048?: int, field_name_00049?: int, field_name_00050?: int, field_name_00051?: int, field_name_00052?: int, field_name_00053?: int, field_name_00054?: int, field_name_00055?: int, field_name_00056?: int, field_name_00057?: int, field_name_00058?: int, field_name_00059?: int, field_name_00060?: int, field_name_00061?: int, field_name_00062?: int, field_name_00063?: int, field_name_00064?: int, field_name_00065?: int, field_name_00066?: int, field_name_00067?: int, field_name_00068?: int, field_name_00069?: int, field_name_00070?: int, field_name_00071?: int, field_name_00072?: int, field_name_00073?: int, field_name_00074?: int, field_name_00075?: int, field_name_00076?: int, field_name_00077?: int, field_name_00078?: int, field_name_00079?: int, field_name_00080?: int, field_name_00081?: int, field_name_00082?: int, field_name_00083?: int, field_name_00084?: int, field_name_00085?: int, field_name_00086?: int, field_name_00087?: int, field_name_00088?: int, field_name_00089?: int, field_name_00090?: int, field_name_00091?: int, field_name_00092?: int, field_name_00093?: int, field_name_00094?: int, field_name_00095?: int, field_name_00096?: int, field_name_00097?: int, field_name_00098?: int, field_name_00099?: int, field_name_00100?: int, field_name_00101?: int, field_name_00102?: int, field_name_00103?: int, field_name_00104?: int, field_name_00105?: int, field_name_00106?: int, field_name_00107?: int, field_name_00108?: int, field_name_00109?: int, field_name_00110?: int, field_name_00111?: int, field_name_00112?: int, field_name_00113?: int, field_name_00114?: int, field_name_00115?: int, field_name_00116?: int, field_name_00117?: int, field_name_00118?: int, field_name_00119?: int, field_name_00120?: int, field_name_00121?: int, field_name_00122?: int, field_name_00123?: int, field_name_00124?: int, field_name_00125?: int, field_name_00126?: int, field_name_00127?: int, ... }>)\n  parsed.length\nend\n",
+    "args": [],
+    "iterations": 1,
+    "step_limit": 50000000
+  },
+  {
+    "name": "bigint-negate-2000",
+    "source": "def run -> int\n  x = 3 ** 200000\n  y = x\n  for i in 0...2000\n    y = -y\n  end\n  y > 0 ? 1 : 0\nend\n",
+    "args": [],
+    "iterations": 2,
+    "step_limit": 50000000
+  },
+  {
+    "name": "bigint-true-div-500",
+    "source": "def run -> int\n  a = 3 ** 200000\n  b = 3 ** 199999\n  s = 0.0\n  for i in 0...500\n    s += a / b\n  end\n  s > 0.0 ? 1 : 0\nend\n",
+    "args": [],
+    "iterations": 1,
+    "step_limit": 50000000
+  }
+]
