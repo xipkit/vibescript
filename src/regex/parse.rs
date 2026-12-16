@@ -163,6 +163,7 @@ struct Parser<'a> {
     ctx: &'a mut CallContext,
     text: &'a str,
     position: usize,
+    posix_exhausted: bool,
     parsed: Parsed,
     groups: Buffer<Group>,
 }
@@ -183,6 +184,7 @@ pub(super) fn parse(ctx: &mut CallContext, pattern: &[u8]) -> Result<Parsed> {
         ctx,
         text,
         position: 0,
+        posix_exhausted: false,
         parsed: Parsed {
             nodes: Buffer::empty(),
             parts: Buffer::empty(),
@@ -986,7 +988,7 @@ impl Parser<'_> {
                 break;
             }
             first = false;
-            if self.remaining().starts_with(b"[:") {
+            if !self.posix_exhausted && self.remaining().starts_with(b"[:") {
                 let mut end = self.position + 2;
                 while end + 1 < self.text.len() && self.text.as_bytes().span(end, end + 2)? != b":]"
                 {
@@ -1024,6 +1026,9 @@ impl Parser<'_> {
                     self.position = end + 2;
                     continue;
                 }
+                // The cursor only advances. No later `[:` in this pattern can
+                // have a closing `:]` either, even in a different class.
+                self.posix_exhausted = true;
             }
             let low = self.position;
             let mut rune = self.next(unclosed)? as u32;
@@ -1061,5 +1066,40 @@ impl Parser<'_> {
             negated,
             fold,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::CallOptions;
+
+    #[test]
+    fn unterminated_posix_names_scan_the_suffix_only_once() {
+        let mut ctx = CallContext::new(CallOptions::default());
+        let pattern = format!("[{}][[:x]", "[:x".repeat(1000));
+        let parsed = parse(&mut ctx, pattern.as_bytes()).unwrap();
+        assert!(ctx.stats().steps < 20_000);
+        assert_eq!(parsed.parts.data.len(), 3003);
+        for (part, rune) in parsed.parts.data.iter().zip(b"[:x".iter().cycle()) {
+            let point = u32::from(*rune);
+            assert_eq!(part.set, Set::Range(point, point));
+        }
+    }
+
+    #[test]
+    fn posix_lookahead_preserves_long_invalid_names_and_missing_brackets() {
+        let mut ctx = CallContext::new(CallOptions::default());
+        let name = format!("[:{}:]", "unknown".repeat(100));
+        let error = parse(&mut ctx, format!("[{name}]").as_bytes()).unwrap_err();
+        assert_eq!(
+            error.message,
+            format!("error parsing regexp: {INVALID_CHAR_RANGE}: `{name}`")
+        );
+        let error = parse(&mut ctx, b"[[:x[:y").unwrap_err();
+        assert_eq!(
+            error.message,
+            "error parsing regexp: missing closing ]: `[[:x[:y`"
+        );
     }
 }
