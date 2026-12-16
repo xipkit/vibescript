@@ -986,7 +986,7 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join(",")
         );
-        let dups = vec![r#""box":{"x":1}"#; 20].join(",");
+        let dups = [r#""box":{"x":1}"#; 20].join(",");
         let input = padded(format!("[{full_row},{{{dups}}}]"));
 
         let mut ordinary = CallContext::new(CallOptions::default());
