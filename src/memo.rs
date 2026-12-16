@@ -7,10 +7,25 @@ use crate::{
     budget::{Buffer, CHUNK},
     checked::{Access, Checked},
 };
+use std::num::NonZeroU64;
 
 pub(crate) trait Key: Copy + Eq {
     /// Mixes the key before masking it to a power-of-two table size.
     fn hash(self) -> usize;
+}
+
+impl Key for NonZeroU64 {
+    fn hash(self) -> usize {
+        mix(self.get(), 0)
+    }
+}
+
+/// Disperses sequential IDs and aligned storage addresses across the low bits.
+pub(crate) fn mix(left: u64, right: u64) -> usize {
+    let mut hash = left.wrapping_mul(0x9e3779b97f4a7c15) ^ right.rotate_left(27);
+    hash ^= hash >> 33;
+    hash = hash.wrapping_mul(0xff51afd7ed558ccd);
+    crate::numeric::hash_word(hash ^ (hash >> 33))
 }
 
 type Slot<K, V> = Option<(K, V)>;
@@ -90,6 +105,32 @@ impl<K: Key, V: Clone> Memo<K, V> {
         Ok(())
     }
 
+    /// Removes an entry if present during sweeping, without allocating. The sweep
+    /// charges the removal along with the object, independently of probe order.
+    pub fn remove(&mut self, key: K) -> Access<()> {
+        if self.len == 0 {
+            return Ok(());
+        }
+        let mut hole = self.slot(key)?;
+        if self.slots.at_mut(hole)?.take().is_none() {
+            return Ok(());
+        }
+        self.len -= 1;
+        let mask = self.slots.data.len() - 1;
+        let mut next = (hole + 1) & mask;
+        while let Some((key, _)) = self.slots.at(next)? {
+            // Move only entries whose probe sequence crossed the hole, even
+            // when the cluster wraps around the end of the table.
+            let home = key.hash() & mask;
+            if (hole.wrapping_sub(home) & mask) < (next.wrapping_sub(home) & mask) {
+                self.slots.data.swap(hole, next);
+                hole = next;
+            }
+            next = (next + 1) & mask;
+        }
+        Ok(())
+    }
+
     /// Forgets all entries, retaining only small tables between walks.
     pub fn clear(&mut self, ctx: &mut CallContext) -> Result<()> {
         if self.len == 0 {
@@ -103,5 +144,36 @@ impl<K: Key, V: Clone> Memo<K, V> {
         }
         self.len = 0;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::CallOptions;
+
+    #[test]
+    fn removing_entries_repairs_wrapped_probe_sequences() {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        struct Bucket(usize);
+        impl Key for Bucket {
+            fn hash(self) -> usize {
+                self.0
+            }
+        }
+
+        let mut ctx = CallContext::new(CallOptions::default());
+        let mut memo = Memo::new();
+        for key in [7, 15, 1, 23] {
+            assert!(memo.insert(&mut ctx, Bucket(key), key).unwrap());
+        }
+        memo.remove(Bucket(7)).unwrap();
+        for key in [15, 1, 23] {
+            assert_eq!(memo.get(Bucket(key)), Some(&key));
+        }
+        assert_eq!(memo.get(Bucket(7)), None);
+        assert!(!memo.insert(&mut ctx, Bucket(23), 0).unwrap());
+        assert_eq!(memo.get(Bucket(23)), Some(&23));
+        assert!(memo.insert(&mut ctx, Bucket(7), 7).unwrap());
     }
 }

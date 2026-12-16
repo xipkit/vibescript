@@ -931,7 +931,9 @@ impl CallContext {
     pub(crate) fn snapshot_values(&mut self, values: &mut [Value]) -> Result<()> {
         self.checkpoint()?;
         debug_assert!(!self.importing_objects);
-        let previous = self.snapshot_objects.replace(Buffer::empty());
+        let previous = self
+            .snapshot_objects
+            .replace(crate::objects::Snapshots::new());
         let result = values.iter_mut().try_for_each(|value| {
             *value = self.import_rooted(value)?;
             Ok(())

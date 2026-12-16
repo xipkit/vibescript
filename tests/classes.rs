@@ -80,6 +80,20 @@ end
     );
 }
 
+fn assert_linear_work(script: &vibescript::Script, count: i64) {
+    let steps = |n| {
+        let result = script
+            .call("run", &[Value::int(n)], CallOptions::default())
+            .unwrap();
+        assert_eq!(result.value.as_int(), Some(n));
+        assert_eq!(result.stats.retained_memory_bytes, 0);
+        result.stats.steps
+    };
+    let small = steps(count);
+    let large = steps(2 * count);
+    assert!(large < 3 * small, "{small} -> {large}");
+}
+
 #[test]
 fn growing_a_live_heap_takes_linear_work() {
     let script = Engine::new()
@@ -100,17 +114,29 @@ end
 "#,
         )
         .unwrap();
-    let steps = |n| {
-        let result = script
-            .call("run", &[Value::int(n)], CallOptions::default())
-            .unwrap();
-        assert_eq!(result.value.as_int(), Some(n));
-        assert_eq!(result.stats.retained_memory_bytes, 0);
-        result.stats.steps
-    };
-    let small = steps(4096);
-    let large = steps(8192);
-    assert!(large < 3 * small, "{small} -> {large}");
+    assert_linear_work(&script, 4096);
+}
+
+#[test]
+fn round_tripping_instances_through_a_host_method_takes_linear_work() {
+    let mut engine = Engine::new();
+    engine.register("echo", |_, args| Ok(args[0].clone()));
+    let script = engine
+        .compile(
+            r#"
+class Item
+  @id: int
+  def initialize(@id: int)
+  end
+end
+def run(n: int) -> int
+  items = (0...n).map { |i| Item.new(i) }
+  echo(items).as(array<Item>).length
+end
+"#,
+        )
+        .unwrap();
+    assert_linear_work(&script, 500);
 }
 
 #[test]

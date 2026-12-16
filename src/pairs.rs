@@ -9,11 +9,7 @@ type Pair = (NonZeroUsize, usize);
 
 impl Key for Pair {
     fn hash(self) -> usize {
-        let mut hash = (self.0.get() as u64).wrapping_mul(0x9e3779b97f4a7c15)
-            ^ (self.1 as u64).rotate_left(27);
-        hash ^= hash >> 33;
-        hash = hash.wrapping_mul(0xff51afd7ed558ccd);
-        crate::numeric::hash_word(hash ^ (hash >> 33))
+        crate::memo::mix(self.0.get() as u64, self.1 as u64)
     }
 }
 

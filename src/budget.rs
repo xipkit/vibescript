@@ -339,7 +339,7 @@ pub struct CallContext {
     pub(crate) pending_objects:
         Buffer<(Arc<crate::objects::Instance>, Arc<crate::objects::Instance>)>,
     pub(crate) importing_objects: bool,
-    pub(crate) snapshot_objects: Option<Buffer<(u64, Arc<crate::objects::Instance>)>>,
+    pub(crate) snapshot_objects: Option<crate::objects::Snapshots>,
     pub(crate) snapshot_namespaces:
         Option<Buffer<(Arc<crate::code::Code>, Arc<crate::objects::Instance>)>>,
     pub(crate) namespace_depth: usize,

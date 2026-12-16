@@ -1,5 +1,5 @@
 use super::*;
-use crate::{budget::Charge, code::Code};
+use crate::{budget::Charge, code::Code, memo::Memo};
 use std::{ops::Deref, sync::Arc};
 
 mod snapshots;
@@ -473,7 +473,7 @@ fn admit(
     mut values: Buffer<Value>,
     mut pending: usize,
 ) -> Result<()> {
-    let mut instances: Buffer<Arc<crate::objects::Instance>> = Buffer::empty();
+    let mut instances = Memo::new();
     let mut needed = Buffer::empty();
     while let Some(value) = values.data.pop() {
         ctx.charge(1)?;
@@ -492,18 +492,9 @@ fn admit(
                     .map(|owner| (owner, namespace.environment.as_ref()))
             }
             Kind::Instance(instance) => {
-                let mut seen = false;
-                for previous in &instances.data {
-                    ctx.charge(1)?;
-                    if previous.same(instance) {
-                        seen = true;
-                        break;
-                    }
-                }
-                if seen {
+                if !instances.insert(ctx, instance.id(), ())? {
                     continue;
                 }
-                instances.push(ctx, instance.clone())?;
                 crate::objects::children(ctx, instance, &mut values)?;
                 let namespace = instance.class();
                 namespace
