@@ -1,0 +1,78 @@
+[
+  {
+    "name": "matrix-1024",
+    "args": [
+      1024
+    ],
+    "source": "def run(n: int) -> int\n out = [(0...n).map { |i| 0 }]\nfor i in 0...n\n out[0][i] = i\nend\nout.fetch(0).sum\nend",
+    "iterations": 8
+  },
+  {
+    "name": "group-1024",
+    "args": [
+      1024
+    ],
+    "source": "def run(n: int) -> int\n out: hash<string, array<int>> = {\"k\": []}\nfor i in 0...n\n out[\"k\"] << i\nend\nout.fetch(\"k\").sum\nend",
+    "iterations": 8
+  },
+  {
+    "name": "matrix-2048",
+    "args": [
+      2048
+    ],
+    "source": "def run(n: int) -> int\n out = [(0...n).map { |i| 0 }]\nfor i in 0...n\n out[0][i] = i\nend\nout.fetch(0).sum\nend",
+    "iterations": 3
+  },
+  {
+    "name": "group-2048",
+    "args": [
+      2048
+    ],
+    "source": "def run(n: int) -> int\n out: hash<string, array<int>> = {\"k\": []}\nfor i in 0...n\n out[\"k\"] << i\nend\nout.fetch(\"k\").sum\nend",
+    "iterations": 3
+  },
+  {
+    "name": "matrix-4096",
+    "args": [
+      4096
+    ],
+    "source": "def run(n: int) -> int\n out = [(0...n).map { |i| 0 }]\nfor i in 0...n\n out[0][i] = i\nend\nout.fetch(0).sum\nend",
+    "iterations": 1
+  },
+  {
+    "name": "group-4096",
+    "args": [
+      4096
+    ],
+    "source": "def run(n: int) -> int\n out: hash<string, array<int>> = {\"k\": []}\nfor i in 0...n\n out[\"k\"] << i\nend\nout.fetch(\"k\").sum\nend",
+    "iterations": 1
+  },
+  {
+    "name": "packet-12",
+    "args": [],
+    "source": "def run -> int\n  groups: hash<string, array<int>> = {}\n  for i in 0...3840\n    key = \"shard-#{i % 12}\"\n    groups[key] = [] if groups[key] == nil\n    groups[key] << i\n  end\n  raw = JSON.stringify({ version: 2, shards: groups })\n  parsed = JSON.parse_as(raw, { version: int, shards: hash<string, array<int>> })\n  assert parsed[\"shards\"] == groups\n  raw.length\nend\n",
+    "iterations": 4
+  },
+  {
+    "name": "packet-1",
+    "args": [],
+    "source": "def run -> int\n  groups: hash<string, array<int>> = {}\n  for i in 0...3840\n    key = \"shard-#{i % 1}\"\n    groups[key] = [] if groups[key] == nil\n    groups[key] << i\n  end\n  raw = JSON.stringify({ version: 2, shards: groups })\n  parsed = JSON.parse_as(raw, { version: int, shards: hash<string, array<int>> })\n  assert parsed[\"shards\"] == groups\n  raw.length\nend\n",
+    "iterations": 1
+  },
+  {
+    "name": "mixed",
+    "args": [
+      4096
+    ],
+    "source": "def run(n: int) -> int\n groups: hash<string, array<array<int>>> = {\"k\":[[]]}\n for i in 1..n\n groups[\"k\"][0] << i\n end\n groups.fetch(\"k\").fetch(0).sum\nend",
+    "iterations": 1
+  },
+  {
+    "name": "live-snapshot",
+    "args": [
+      4096
+    ],
+    "source": "def run(n: int) -> int\n groups: hash<string, array<int>> = {\"k\":[]}\n saved: array<int> = []\n for i in 1..n\n saved = groups.fetch(\"k\") if i == 2049\n groups[\"k\"] << i\n end\n groups.fetch(\"k\").sum + saved.sum\nend",
+    "iterations": 1
+  }
+]

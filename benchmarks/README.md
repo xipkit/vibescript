@@ -11,6 +11,10 @@ The [array loop report](array-loops/README.md) shows why a discarded loop
 result triggered a full copy on every push and measures its impact across
 the 300 programs.
 
+The [runtime architecture report](runtime-architecture/README.md) follows
+the same problem through nested writes, measures the effect of retaining a
+snapshot, and profiles the VM, regex and JSON workloads on the merged build.
+
 ## Paired builds
 
 `scripts/compare.py` builds the Rust implementation twice, with its portable scanners and with explicit SIMD, checks both builds against the golden corpora and the fixture expectations, and then times the shared workloads in `scripts/fixtures.py`:
