@@ -184,6 +184,10 @@ The [differential tests](../../docs/checker-diff.md), extended to hosts, nested 
 
 ## Counter log
 
+- Reuse uniquely owned nested containers and avoid looking up a present
+  hash element twice during address selection. Paired with `59185d86`,
+  88 stable cases charge fewer steps. Applied those deltas only. Stable
+  results, quota outcomes, peak and retained bytes are unchanged.
 - Track spare capacity where arrays grow, including ordinary pushes and
   loops with a non-array final expression. Compared with `1aa89b00`, 880
   stable cases retain fewer bytes. Four also have a higher cleanup peak.

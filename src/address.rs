@@ -8,7 +8,52 @@ struct Hop {
     key: Value,
 }
 
+/// For a single unit of copy work, keep the exact-sized copy. Reusing
+/// small buffers can leave more capacity than the update itself needs.
+fn large_receiver(value: &Value) -> bool {
+    let bytes = match &value.0 {
+        Kind::Array(array) => std::mem::size_of_val(array.buffer.data.as_slice()),
+        Kind::Hash(hash) => std::mem::size_of_val(hash.buffer.data.as_slice()),
+        _ => return false,
+    };
+    bytes > crate::budget::BYTES_PER_STEP
+}
+
 impl Hop {
+    /// The next hop or the receiver already holds the selected value. Release
+    /// the parent's reference only if the parent is private to this write.
+    /// Its cached depth still describes the original child until write-back.
+    fn detach(&mut self, ctx: &mut CallContext) -> Result<bool> {
+        use std::sync::Arc;
+        let child = match &mut self.container.0 {
+            Kind::Array(array) => {
+                let Some(array) = Arc::get_mut(array) else {
+                    return Ok(false);
+                };
+                let Some(index) =
+                    ops::normalized(ops::index_selector(&self.key)?, array.buffer.data.len())
+                else {
+                    return Ok(false);
+                };
+                array.buffer.at_mut(index)?
+            }
+            Kind::Hash(hash) if !hash.tag.protected() => {
+                let Some(hash) = Arc::get_mut(hash) else {
+                    return Ok(false);
+                };
+                let key = self.key.hash_key_storage(None::<&str>)?;
+                let Some(index) = hash.find_key_bytes(ctx, key)? else {
+                    return Ok(false);
+                };
+                &mut hash.buffer.at_mut(index)?.1
+            }
+            _ => return Ok(false),
+        };
+        ctx.charge(1)?;
+        *child = Value::nil();
+        Ok(true)
+    }
+
     /// The error for a write through the element this hop found missing.
     fn missing(&self, ctx: &mut CallContext) -> Result<Error> {
         const WHAT: &str = "cannot write through a missing element";
@@ -349,14 +394,21 @@ impl Addresses {
         }
         let single = single_arg.is_some_and(|key| !matches!(key.0, Kind::Range(_)));
         let nil = matches!(value.0, Kind::Nil);
-        let child = if let Some(key) = single_arg.filter(|_| top.root.is_some() || (nil && single))
+        // A non-nil read from an ordinary container already proved presence.
+        // A match object can synthesize a capture that is not a stored field.
+        let stored = if single
+            && !nil
+            && (matches!(top.value.0, Kind::Array(_))
+                || matches!(&top.value.0, Kind::Hash(hash) if !hash.object))
         {
-            stored_child(ctx, &top.value, key)?
+            true
+        } else if let Some(key) = single_arg.filter(|_| top.root.is_some() || (nil && single)) {
+            stored_child(ctx, &top.value, key)?.is_some()
         } else {
-            None
+            false
         };
         let path_base = top.path_base as usize;
-        if let Some(key) = single_arg.filter(|_| top.root.is_some() && child.is_some()) {
+        if let Some(key) = single_arg.filter(|_| top.root.is_some() && stored) {
             let key = captured_key(&top.value, key)?;
             // Drop any dead nil hops left behind by an earlier refresh invalidation.
             self.hops.data.truncate(path_base + top.path_len as usize);
@@ -371,10 +423,8 @@ impl Addresses {
             self.hops.data.truncate(path_base);
             top.path_len = 0;
         }
-        let missing = nil
-            && single
-            && child.is_none()
-            && matches!(top.value.0, Kind::Array(_) | Kind::Hash(_));
+        let missing =
+            nil && single && !stored && matches!(top.value.0, Kind::Array(_) | Kind::Hash(_));
         if let Some(key) = single_arg.filter(|_| missing) {
             let container = std::mem::take(&mut top.value);
             self.hops.push(
@@ -547,7 +597,8 @@ impl Addresses {
         };
         // A handler or type guard can observe a rejected update. Keep the binding
         // intact until publication; otherwise transfer ownership for in-place writes.
-        if bindings.guard.is_none() && !bindings.recover {
+        let can_move = bindings.guard.is_none() && !bindings.recover;
+        if can_move {
             if let Root::Local(slot) = root
                 && path_len == 0
                 && self.items.data.is_empty()
@@ -566,6 +617,18 @@ impl Addresses {
         if forward {
             changes.ensure(ctx, path_len + 1)?;
         }
+        // Release parents from the root down. A shared ancestor keeps the
+        // rest of the path live, even if only one binding points at the root.
+        let mut detached_end = path_base;
+        if path_len != 0 && can_move && !forward && large_receiver(&value) {
+            for hop in hops.hops.span_mut(path_base, path_base + path_len)? {
+                if !hop.detach(ctx)? {
+                    break;
+                }
+                detached_end += 1;
+            }
+        }
+        let mut child_depth = value.depth();
         let old = forward.then(|| value.clone());
         let (mut updated, result) = action(ctx, value)?;
         if let Some(old) = old {
@@ -578,7 +641,10 @@ impl Addresses {
                 .ok_or(crate::checked::violation("address hop must be present"))?;
             ctx.charge(1)?;
             let old = forward.then(|| hop.container.clone());
-            updated = ops::set_index(ctx, hop.container, hop.key, updated)?;
+            let parent_depth = hop.container.depth();
+            let detached = (hops.hops.len() < detached_end).then_some(child_depth);
+            updated = ops::write_index(ctx, hop.container, hop.key, updated, detached)?;
+            child_depth = parent_depth;
             if let Some(old) = old {
                 changes.data.push((old, updated.clone()));
             }

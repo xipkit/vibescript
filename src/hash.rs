@@ -307,12 +307,23 @@ impl Hash {
     }
 
     pub fn insert(&mut self, ctx: &mut CallContext, key: Value, value: Value) -> Result<()> {
-        self.insert_with_limit(ctx, Key::Value(key), value, MAX_VALUE_DEPTH)
+        self.write(ctx, key, value, None)
+    }
+
+    /// Stores a value, accounting for the original depth of a detached child.
+    pub(crate) fn write(
+        &mut self,
+        ctx: &mut CallContext,
+        key: Value,
+        value: Value,
+        detached_depth: Option<usize>,
+    ) -> Result<()> {
+        self.insert_with_limit(ctx, Key::Value(key), value, MAX_VALUE_DEPTH, detached_depth)
     }
 
     /// Stores a field without counting the internal field table as a value container.
     pub fn insert_field(&mut self, ctx: &mut CallContext, key: Value, value: Value) -> Result<()> {
-        self.insert_with_limit(ctx, Key::Value(key), value, MAX_VALUE_DEPTH + 1)
+        self.insert_with_limit(ctx, Key::Value(key), value, MAX_VALUE_DEPTH + 1, None)
     }
 
     /// Stores a field by `name`, as [`Self::insert_field`] does, copying the
@@ -323,7 +334,7 @@ impl Hash {
         name: &[u8],
         value: Value,
     ) -> Result<()> {
-        self.insert_with_limit(ctx, Key::Name(name), value, MAX_VALUE_DEPTH + 1)
+        self.insert_with_limit(ctx, Key::Name(name), value, MAX_VALUE_DEPTH + 1, None)
     }
 
     fn insert_with_limit(
@@ -332,6 +343,7 @@ impl Hash {
         key: Key<'_>,
         value: Value,
         limit: usize,
+        detached_depth: Option<usize>,
     ) -> Result<()> {
         ctx.charge(1)?;
         let hash = if self.index.is_some() || self.buffer.data.len() >= INDEX_THRESHOLD - 1 {
@@ -354,7 +366,7 @@ impl Hash {
         };
         let old_depth = existing
             .and_then(|i| self.buffer.data.get(i))
-            .map(|entry| entry.1.depth() + 1)
+            .map(|entry| detached_depth.unwrap_or_else(|| entry.1.depth()) + 1)
             .unwrap_or(0);
         let new_depth = value.depth() + 1;
         let current_depth = usize::from(self.depth);

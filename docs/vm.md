@@ -105,6 +105,24 @@ Dynamic string patterns keep their existing compilation path. They would need a
 separate bounded cache with operation-specific errors and capacity charges;
 literal caching introduces no global pattern cache.
 
+## Nested writes
+
+A pending write keeps each parent and its selected key until the arguments
+finish evaluating. For `groups[key] << item`, both the hash entry and the
+receiver point at the array. Keeping both live through the update forces a
+copy on every append.
+
+When the receiver contains more than one unit of copy work (64 bytes), the
+VM can release the redundant references from the root down. It stops at the
+first shared parent. A pending write to the same root, a type guard or a
+recovery handler keeps the original path intact. Smaller receivers keep the
+exact-sized copy to avoid retaining spare slots.
+
+Each detached slot temporarily holds nil. The owning parent stays private
+and keeps its original depth. As the VM puts the path back together from
+the leaf up, it uses the child's previous depth to update the parent's
+maximum depth and the count of children at that maximum.
+
 ## Array loop tails
 
 For a loop whose result is discarded or whose expression returns its
