@@ -69,6 +69,26 @@ pub(super) struct Entry {
     /// Where the program's shared literals start in [`Storage::shared`],
     /// once the call has imported one.
     pub shared: Option<usize>,
+    /// Where the program's cached declarations start in
+    /// [`Storage::declarations`], once the call has resolved one, stored as
+    /// `base + 1` so it fits in [`Entry`]'s existing padding.
+    declarations: Option<std::num::NonZeroU32>,
+}
+
+impl Entry {
+    pub(super) fn declarations_base(&self) -> Option<usize> {
+        self.declarations.map(|base| base.get() as usize - 1)
+    }
+
+    pub(super) fn set_declarations_base(&mut self, base: usize) -> Access<()> {
+        let encoded = base
+            .checked_add(1)
+            .and_then(|value| u32::try_from(value).ok())
+            .and_then(std::num::NonZeroU32::new)
+            .ok_or(violation("declaration cache base overflow"))?;
+        self.declarations = Some(encoded);
+        Ok(())
+    }
 }
 
 pub(super) struct Activation {
@@ -163,15 +183,28 @@ pub(super) fn load(
         global_len,
         _charge: charge,
     });
+    let mut reused_declarations = None;
     if let Some(index) = vacant {
         // The slot's literals belonged to the program that left it.
         let previous = storage.programs.at(index)?;
         let shared = previous
             .shared
             .map(|base| (base, previous.program.shared.len()));
+        let declarations = previous
+            .declarations_base()
+            .map(|base| (base, previous.program.declarations.len()));
         let (global_base, global_len) = (previous.program.global_base, previous.program.global_len);
         if let Some((base, len)) = shared {
             storage.shared.span_mut(base, base + len)?.fill(None);
+        }
+        if let Some((base, len)) = declarations {
+            ctx.charge(len as u64)?;
+            storage.declarations.span_mut(base, base + len)?.fill(None);
+            if len == code.program.declarations.len() && len > 0 {
+                reused_declarations = storage.programs.at(index)?.declarations;
+            } else {
+                reclaim_declarations(ctx, storage, index, base, len)?;
+            }
         }
         ctx.regex_literals.clear_program(index);
         ctx.charge(global_len as u64)?;
@@ -206,6 +239,7 @@ pub(super) fn load(
         failed: false,
         release,
         shared: None,
+        declarations: reused_declarations,
     };
     if let Some(index) = vacant {
         *storage.programs.at_mut(index)? = entry;
@@ -293,12 +327,43 @@ pub(super) fn release(ctx: &mut CallContext, storage: &mut Storage) -> Result<()
                     .transpose()?;
             }
         }
-        ctx.charge(storage.declarations.data.len() as u64)?;
-        storage
-            .declarations
-            .data
-            .retain(|((index, _), _)| *index != program.index);
+        let len = program.declarations.len();
+        if let Some(base) = entry.declarations_base() {
+            ctx.charge(len as u64)?;
+            storage.declarations.span_mut(base, base + len)?.fill(None);
+        }
         entry.release = false;
+    }
+    Ok(())
+}
+
+/// Reclaims an abandoned program's declaration-cache range so repeated slot
+/// recycling does not grow `storage.declarations` without bound.
+fn reclaim_declarations(
+    ctx: &mut CallContext,
+    storage: &mut Storage,
+    owner: usize,
+    base: usize,
+    len: usize,
+) -> Result<()> {
+    let Some(end) = base.checked_add(len) else {
+        return Err(violation("declaration cache range overflow").into());
+    };
+    if end > storage.declarations.data.len() {
+        return Err(violation("declaration cache range out of bounds").into());
+    }
+    ctx.charge(
+        (storage.declarations.data.len() - base) as u64 + storage.programs.data.len() as u64,
+    )?;
+    storage.declarations.data.drain(base..end);
+    for (index, entry) in storage.programs.data.iter_mut().enumerate() {
+        if index == owner {
+            entry.declarations = None;
+        } else if let Some(other) = entry.declarations_base()
+            && other >= end
+        {
+            entry.set_declarations_base(other - len)?;
+        }
     }
     Ok(())
 }
