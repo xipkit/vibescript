@@ -1,5 +1,5 @@
 use super::unicode;
-use crate::checked::{Access, Checked};
+use crate::checked::{Access, Checked, convert};
 use crate::{
     CallContext, Error, ErrorKind, Result,
     budget::{Buffer, CHUNK},
@@ -53,44 +53,116 @@ pub(super) enum Set {
     Hex,
 }
 
-impl Set {
-    fn contains(self, rune: u32) -> bool {
-        let alpha = matches!(rune, 65..=90 | 97..=122);
-        let digit = matches!(rune, 48..=57);
-        match self {
-            Self::Range(low, high) => rune >= low && rune <= high,
-            Self::Property(group) => unicode::contains(group, rune),
-            Self::Digit => digit,
-            Self::PerlSpace => matches!(rune, 9 | 10 | 12 | 13 | 32),
-            Self::Space => matches!(rune, 9..=13 | 32),
-            Self::Word => alpha || digit || rune == 95,
-            Self::Alnum => alpha || digit,
-            Self::Alpha => alpha,
-            Self::Blank => matches!(rune, 9 | 32),
-            Self::Control => matches!(rune, 0..=31 | 127),
-            Self::Punct => matches!(rune, 33..=47 | 58..=64 | 91..=96 | 123..=126),
-            Self::Hex => digit || matches!(rune, 65..=70 | 97..=102),
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct Part {
     set: Set,
     negated: bool,
 }
 
+fn ascii_range(low: u32, high: u32) -> u128 {
+    if low >= 128 {
+        return 0;
+    }
+    (u128::MAX << low) & (u128::MAX >> (127 - high.min(127)))
+}
+
+impl Set {
+    fn contains(self, rune: u32) -> bool {
+        match self {
+            Self::Range(low, high) => rune >= low && rune <= high,
+            Self::Property(group) => unicode::contains(group, rune),
+            _ => rune < 128 && self.ascii_only() & (1 << rune) != 0,
+        }
+    }
+
+    fn ascii_only(self) -> u128 {
+        let alpha = ascii_range(65, 90) | ascii_range(97, 122);
+        let digit = ascii_range(48, 57);
+        match self {
+            Self::Digit => digit,
+            Self::PerlSpace => ascii_range(9, 10) | ascii_range(12, 13) | (1 << 32),
+            Self::Space => ascii_range(9, 13) | (1 << 32),
+            Self::Word => alpha | digit | (1 << 95),
+            Self::Alnum => alpha | digit,
+            Self::Alpha => alpha,
+            Self::Blank => (1 << 9) | (1 << 32),
+            Self::Control => ascii_range(0, 31) | (1 << 127),
+            Self::Punct => ascii_range(33, 126) & !(alpha | digit),
+            Self::Hex => digit | ascii_range(65, 70) | ascii_range(97, 102),
+            Self::Range(..) | Self::Property(_) => 0,
+        }
+    }
+
+    fn ascii(self, ctx: &mut CallContext, fold: bool) -> Result<u128> {
+        let mut mask = match self {
+            Self::Range(low, high) => ascii_range(low, high),
+            Self::Property(group) => {
+                ctx.charge(128)?;
+                (0..128).fold(0, |bits, rune| {
+                    bits | (u128::from(unicode::contains(group, rune)) << rune)
+                })
+            }
+            _ => return Ok(self.ascii_only()),
+        };
+        if fold {
+            // K and S are the only ASCII letters with non-ASCII fold partners.
+            if self.contains(0x212a) {
+                mask |= 1 << b'K';
+            }
+            if self.contains(0x17f) {
+                mask |= 1 << b'S';
+            }
+            mask |= ((mask & ascii_range(65, 90)) << 32) | ((mask & ascii_range(97, 122)) >> 32);
+        }
+        Ok(mask)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Class {
-    start: usize,
-    count: usize,
+    // Each part consumes at least one pattern byte. Keep the bitmap byte-aligned
+    // so it fits alongside the part range without widening every instruction.
+    start: u32,
+    count: u16,
     negated: bool,
     fold: bool,
+    ascii: [u8; 16],
 }
 
 impl Class {
+    fn new(start: usize, count: usize, negated: bool, fold: bool, mask: u128) -> Access<Self> {
+        Ok(Self {
+            start: convert(start)?,
+            count: convert(count)?,
+            negated,
+            fold,
+            ascii: mask.to_le_bytes(),
+        })
+    }
+
+    fn start(self) -> usize {
+        self.start as usize
+    }
+
+    fn count(self) -> usize {
+        usize::from(self.count)
+    }
+
+    /// The set of matching ASCII bytes, including folding and negation.
+    pub(super) fn ascii(self) -> u128 {
+        u128::from_le_bytes(self.ascii)
+    }
+
+    /// Checks ASCII in constant time and uses the original sets for other runes.
     pub(super) fn matches(self, ctx: &mut CallContext, parts: &[Part], rune: u32) -> Result<bool> {
-        for part in parts.span(self.start, self.start + self.count)? {
+        if rune < 128 {
+            return Ok(self.ascii() & (1 << rune) != 0);
+        }
+        self.matches_parts(ctx, parts, rune)
+    }
+
+    fn matches_parts(self, ctx: &mut CallContext, parts: &[Part], rune: u32) -> Result<bool> {
+        for part in parts.span(self.start(), self.start() + self.count())? {
             ctx.charge(1)?;
             if unicode::folded(rune, self.fold, |point| part.set.contains(point)) != part.negated {
                 return Ok(!self.negated);
@@ -278,12 +350,8 @@ pub(super) fn parse(ctx: &mut CallContext, pattern: &[u8]) -> Result<Parsed> {
                 } else if let Some(part) = parser.escape_set()? {
                     let start = parser.parsed.parts.data.len();
                     parser.parsed.parts.push(parser.ctx, part)?;
-                    let node = parser.node(Kind::Class(Class {
-                        start,
-                        count: 1,
-                        negated: false,
-                        fold: flags & FOLD != 0,
-                    }))?;
+                    let class = parser.finish_class(start, false, flags & FOLD != 0)?;
+                    let node = parser.node(Kind::Class(class))?;
                     parser.atom(Expression::Node(node))?;
                 } else {
                     let rune = parser.escape()?;
@@ -381,11 +449,11 @@ impl<'a> Parser<'a> {
         }
         if let Kind::Class(class) = kind
             && !class.negated
-            && class.count == 1
+            && class.count() == 1
             && let Part {
                 set: Set::Range(low, high),
                 negated: false,
-            } = self.parsed.parts.at(class.start)?
+            } = self.parsed.parts.at(class.start())?
             && low == high
         {
             return self.node(Kind::Rune(*low, class.fold));
@@ -423,7 +491,7 @@ impl<'a> Parser<'a> {
                 for part in self
                     .parsed
                     .parts
-                    .span(class.start, class.start + class.count)?
+                    .span(class.start(), class.start() + class.count())?
                 {
                     self.ctx.charge(1)?;
                     part.hash(&mut hash);
@@ -567,11 +635,12 @@ impl<'a> Parser<'a> {
                     },
                 ) if amin == bmin && amax == bmax && ag == bg => pending.push(self.ctx, (a, b))?,
                 (Kind::Class(a), Kind::Class(b))
-                    if a.negated == b.negated && a.fold == b.fold && a.count == b.count =>
+                    if a.negated == b.negated && a.fold == b.fold && a.count() == b.count() =>
                 {
-                    for i in 0..a.count {
+                    for i in 0..a.count() {
                         self.ctx.charge(1)?;
-                        if self.parsed.parts.at(a.start + i)? != self.parsed.parts.at(b.start + i)?
+                        if self.parsed.parts.at(a.start() + i)?
+                            != self.parsed.parts.at(b.start() + i)?
                         {
                             return Ok(false);
                         }
@@ -644,45 +713,51 @@ impl<'a> Parser<'a> {
         if af != bf {
             return Ok(None);
         }
-        if let (Some(a), Some(b)) = (a, b)
-            && a.start + a.count == b.start
-        {
-            return Ok(Some(Class {
-                start: a.start,
-                count: a.count + b.count,
-                negated: false,
-                fold: af,
-            }));
-        }
-        let start = if let Some(a) = a.filter(|a| a.start + a.count == self.parsed.parts.data.len())
-        {
-            a.start
-        } else {
-            let start = self.parsed.parts.data.len();
-            if let Some(a) = a {
-                for i in 0..a.count {
-                    self.ctx.charge(1)?;
-                    self.parsed
-                        .parts
-                        .push(self.ctx, *self.parsed.parts.at(a.start + i)?)?;
-                }
-            } else {
-                self.parsed.parts.push(
-                    self.ctx,
-                    Part {
-                        set: Set::Range(ar, ar),
-                        negated: false,
-                    },
-                )?;
-            }
-            start
+        let mut mask = |class: Option<Class>, rune| match class {
+            Some(class) => Ok(class.ascii()),
+            None => Set::Range(rune, rune).ascii(self.ctx, af),
         };
+        let ascii = mask(a, ar)? | mask(b, br)?;
+        if let (Some(a), Some(b)) = (a, b)
+            && a.start() + a.count() == b.start()
+        {
+            return Ok(Some(Class::new(
+                a.start(),
+                a.count() + b.count(),
+                false,
+                af,
+                ascii,
+            )?));
+        }
+        let start =
+            if let Some(a) = a.filter(|a| a.start() + a.count() == self.parsed.parts.data.len()) {
+                a.start()
+            } else {
+                let start = self.parsed.parts.data.len();
+                if let Some(a) = a {
+                    for i in 0..a.count() {
+                        self.ctx.charge(1)?;
+                        self.parsed
+                            .parts
+                            .push(self.ctx, *self.parsed.parts.at(a.start() + i)?)?;
+                    }
+                } else {
+                    self.parsed.parts.push(
+                        self.ctx,
+                        Part {
+                            set: Set::Range(ar, ar),
+                            negated: false,
+                        },
+                    )?;
+                }
+                start
+            };
         if let Some(b) = b {
-            for i in 0..b.count {
+            for i in 0..b.count() {
                 self.ctx.charge(1)?;
                 self.parsed
                     .parts
-                    .push(self.ctx, *self.parsed.parts.at(b.start + i)?)?;
+                    .push(self.ctx, *self.parsed.parts.at(b.start() + i)?)?;
             }
         } else {
             self.parsed.parts.push(
@@ -693,12 +768,13 @@ impl<'a> Parser<'a> {
                 },
             )?;
         }
-        Ok(Some(Class {
+        Ok(Some(Class::new(
             start,
-            count: self.parsed.parts.data.len() - start,
-            negated: false,
-            fold: af,
-        }))
+            self.parsed.parts.data.len() - start,
+            false,
+            af,
+            ascii,
+        )?))
     }
 
     fn literal(&mut self, rune: u32) -> Result<()> {
@@ -1167,12 +1243,24 @@ impl<'a> Parser<'a> {
                 },
             )?;
         }
-        Ok(Class {
+        self.finish_class(start, negated, fold)
+    }
+
+    fn finish_class(&mut self, start: usize, negated: bool, fold: bool) -> Result<Class> {
+        let parts = self.parsed.parts.data.tail(start)?;
+        let mut mask = 0;
+        for part in parts {
+            self.ctx.charge(1)?;
+            let bits = part.set.ascii(self.ctx, fold)?;
+            mask |= if part.negated { !bits } else { bits };
+        }
+        Ok(Class::new(
             start,
-            count: self.parsed.parts.data.len() - start,
+            parts.len(),
             negated,
             fold,
-        })
+            if negated { !mask } else { mask },
+        )?)
     }
 }
 
@@ -1180,6 +1268,41 @@ impl<'a> Parser<'a> {
 mod tests {
     use super::*;
     use crate::CallOptions;
+
+    #[test]
+    fn ascii_masks_agree_with_unicode_membership_for_every_byte() {
+        let mut ctx = CallContext::new(CallOptions::default());
+        for pattern in [
+            r"[a-z0-9_]",
+            r"[\x00-\x7f]",
+            r"[^\D\s]",
+            r"[[:^alpha:][:digit:]]",
+            r"[\p{Lu}\p{Zs}]",
+            r"[\P{L}]",
+            "[Kſ]",
+            "[À-界]",
+            r"[A-Z]|[a-z]|[[:cntrl:]]",
+            r"[[:punct:][:blank:][:xdigit:]]",
+            r"\w|[\x7f-\x{100}]",
+        ] {
+            for flags in ["", "(?i)"] {
+                let text = format!("{flags}{pattern}");
+                let parsed = parse(&mut ctx, text.as_bytes()).unwrap();
+                let Kind::Class(class) = parsed.nodes.data[parsed.root].kind else {
+                    panic!("expected class for {text}");
+                };
+                for rune in 0..128 {
+                    assert_eq!(
+                        class.matches(&mut ctx, &parsed.parts.data, rune).unwrap(),
+                        class
+                            .matches_parts(&mut ctx, &parsed.parts.data, rune)
+                            .unwrap(),
+                        "{text} for {rune}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn alternation_work_scales_with_the_number_of_branches() {
