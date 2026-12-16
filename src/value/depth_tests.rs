@@ -320,6 +320,40 @@ fn interrupted_imports_release_partial_frames_and_deep_siblings() {
 }
 
 #[test]
+fn imports_copy_shared_arrays_and_hashes_once_per_walk() {
+    let mut host = Value::int(7);
+    for _ in 0..32 {
+        let array = Value::array(vec![host.clone(), host]);
+        host = Value::hash(vec![(b"a".to_vec(), array.clone()), (b"b".to_vec(), array)]);
+    }
+    let mut ctx = context();
+    let imported = ctx.import(&host).unwrap();
+    let snapshot = ctx.snapshot(&imported).unwrap();
+    assert_ne!(
+        host.as_hash().unwrap().as_ptr(),
+        imported.as_hash().unwrap().as_ptr()
+    );
+    assert_ne!(
+        imported.as_hash().unwrap().as_ptr(),
+        snapshot.as_hash().unwrap().as_ptr()
+    );
+    for mut value in [&imported, &snapshot] {
+        for _ in 0..32 {
+            let entries = value.as_hash().unwrap();
+            assert_eq!(array_ptr(&entries[0].1), array_ptr(&entries[1].1));
+            let children = entries[0].1.as_array().unwrap();
+            if let Some(hash) = children[0].as_hash() {
+                assert_eq!(hash.as_ptr(), children[1].as_hash().unwrap().as_ptr());
+            }
+            value = &children[0];
+        }
+        assert_eq!(value.as_int(), Some(7));
+    }
+    drop((imported, snapshot));
+    assert_eq!(ctx.stats().retained_memory_bytes, 0);
+}
+
+#[test]
 fn same_budget_containers_are_shared_unless_rooted() {
     let mut ctx = context();
     let owned = ctx.import(&mixed_chain(5)).unwrap();

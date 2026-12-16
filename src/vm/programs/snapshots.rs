@@ -20,7 +20,7 @@ impl Source {
 
 struct Walk {
     values: Buffer<Value>,
-    instances: Memo<std::num::NonZeroU64, ()>,
+    visited: Visited,
 }
 
 impl Walk {
@@ -29,13 +29,16 @@ impl Walk {
         values.extend(ctx, roots)?;
         Ok(Self {
             values,
-            instances: Memo::new(),
+            visited: Visited::new(),
         })
     }
 
     fn next(&mut self, ctx: &mut CallContext) -> Result<Option<Source>> {
         while let Some(value) = self.values.data.pop() {
             ctx.charge(1)?;
+            if !self.visited.first(ctx, &value)? {
+                continue;
+            }
             match value.0 {
                 Kind::Array(array) => self.values.extend(ctx, &array.buffer.data)?,
                 Kind::Hash(hash) => {
@@ -45,11 +48,9 @@ impl Walk {
                     }
                 }
                 Kind::Instance(instance) => {
-                    if self.instances.insert(ctx, instance.id(), ())? {
-                        crate::objects::children(ctx, &instance, &mut self.values)?;
-                        if let Some(source) = Source::namespace(instance.class()) {
-                            return Ok(Some(source));
-                        }
+                    crate::objects::children(ctx, &instance, &mut self.values)?;
+                    if let Some(source) = Source::namespace(instance.class()) {
+                        return Ok(Some(source));
                     }
                 }
                 Kind::Namespace(namespace) => {

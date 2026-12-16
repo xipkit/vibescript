@@ -7,7 +7,7 @@ use crate::{
     budget::{Buffer, CHUNK},
     checked::{Access, Checked},
 };
-use std::num::NonZeroU64;
+use std::num::{NonZeroU64, NonZeroUsize};
 
 pub(crate) trait Key: Copy + Eq {
     /// Mixes the key before masking it to a power-of-two table size.
@@ -17,6 +17,12 @@ pub(crate) trait Key: Copy + Eq {
 impl Key for NonZeroU64 {
     fn hash(self) -> usize {
         mix(self.get(), 0)
+    }
+}
+
+impl Key for NonZeroUsize {
+    fn hash(self) -> usize {
+        mix(self.get() as u64, 0)
     }
 }
 
