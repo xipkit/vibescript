@@ -275,3 +275,74 @@ fn set_operation_quotas_are_exact() {
         );
     }
 }
+
+#[test]
+fn incomplete_samples_scale_linearly_across_the_leaf_and_array_limits() {
+    fn record(width: usize, value: &str, first: bool) -> String {
+        let mut fields: Vec<_> = (0..width - 1).map(|i| format!("k{i}: {i}")).collect();
+        fields.insert(if first { 0 } else { fields.len() }, format!("v: {value}"));
+        format!("{{{}}}", fields.join(", "))
+    }
+
+    let array = (0..33)
+        .map(|i| {
+            if i == 16 {
+                "i".to_string()
+            } else {
+                i.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    for (key, n, first) in [
+        (record(1024, "i", false), 64, false),
+        (record(1025, "i", false), 64, false),
+        (record(1025, "i", true), 64, true),
+        (record(40, &record(25, "i", false), false), 128, false),
+        (record(40, &record(26, "i", false), false), 128, false),
+        (format!("[{array}]"), 128, false),
+    ] {
+        let cost = |n| {
+            let source = format!("a = (0...{n}).map {{ |i| {key} }}\n");
+            let measure = |expression: &str| {
+                let outcome = Engine::new()
+                    .compile(&format!("{source}{expression}"))
+                    .unwrap()
+                    .run(CallOptions {
+                        limits: Limits {
+                            steps: None,
+                            memory_bytes: None,
+                            ..Limits::default()
+                        },
+                        ..CallOptions::default()
+                    })
+                    .unwrap();
+                assert_eq!(outcome.value.as_int(), Some(n));
+                outcome.stats.steps
+            };
+            measure("a.uniq.length") - measure("a.length")
+        };
+        let (small, large) = (cost(n), cost(n * 2));
+        assert!(large < small * 9 / 4, "{small} then {large}");
+        if first {
+            // A differing first field should not require reading 1,024 more.
+            assert!(small < 64 * 64, "{small}");
+        }
+    }
+}
+
+#[test]
+fn refined_keys_keep_their_positions_across_set_operations_and_block_calls() {
+    assert_eq!(
+        evaluate(
+            "a = [2, 1, 2, 3, 4, 3].map { |i| [[[[[i]]]]] }
+             b = [4, 2, 4, 5].map { |i| [[[[[i]]]]] }
+             [a.uniq, a.union(b), a.difference(b), a & b, a - b].map { |row| row.flatten }"
+        ),
+        serde_json::json!([[2, 1, 3, 4], [2, 1, 3, 4, 5], [1, 3, 3], [2, 4], [1, 3, 3]])
+    );
+    assert_eq!(
+        evaluate("a = (0...100).to_a; a.uniq { |i| [[[[[i % 13]]]]] }"),
+        serde_json::json!((0..13).collect::<Vec<_>>())
+    );
+}

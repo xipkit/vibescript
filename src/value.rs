@@ -861,6 +861,19 @@ impl Value {
         (writable.depth, writable.at_max) = pack_depth_count(depth, at_max);
         Ok(Self(Kind::Array(heap)))
     }
+    /// Returns a container's address when more owners than the source and
+    /// the walk's own handles exist. The source must stay live for the walk.
+    pub(crate) fn shared_container(&self, unique_owners: usize) -> Option<std::num::NonZeroUsize> {
+        let address = match &self.0 {
+            Kind::Array(array) if Arc::strong_count(array) > unique_owners => {
+                Arc::as_ptr(array).addr()
+            }
+            Kind::Hash(hash) if Arc::strong_count(hash) > unique_owners => Arc::as_ptr(hash).addr(),
+            _ => return None,
+        };
+        std::num::NonZeroUsize::new(address)
+    }
+
     pub(crate) fn depth(&self) -> usize {
         match &self.0 {
             Kind::Array(h) => usize::from(h.depth),
@@ -963,7 +976,9 @@ impl CallContext {
     pub(crate) fn snapshot_values(&mut self, values: &mut [Value]) -> Result<()> {
         self.checkpoint()?;
         debug_assert!(!self.importing_objects);
-        let previous = self.snapshot_objects.replace(Buffer::empty());
+        let previous = self
+            .snapshot_objects
+            .replace(crate::objects::Snapshots::new());
         let result = values.iter_mut().try_for_each(|value| {
             *value = self.import_rooted(value)?;
             Ok(())
