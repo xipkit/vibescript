@@ -2391,3 +2391,35 @@ end
     let error = engine.compile(wrong_script).err().unwrap();
     assert_eq!(common::codes(&error), ["V0101"]);
 }
+
+#[test]
+fn repeated_failed_requires_with_exported_enums_do_not_grow_declaration_cache() {
+    let files = Files::new();
+    let mut module = String::new();
+    for i in 0..32 {
+        module.push_str(&format!("enum E{i}\n  A\n  B\nend\n"));
+    }
+    module.push_str("raise \"init failed\"\n");
+    files.write("failing_enums.vibe", &module);
+    let engine = files.engine();
+    let run = |retries: usize| -> usize {
+        let script = engine
+            .compile(&format!(
+                "def run -> int\n  failed = 0\n  for i in 0...{retries}\n    begin\n      require(\"failing_enums\")\n    rescue\n      failed += 1\n    end\n  end\n  failed\nend\n"
+            ))
+            .unwrap();
+        let mut options = CallOptions::default();
+        options.limits.steps = None;
+        options.limits.memory_bytes = Some(1 << 20);
+        let output = script.call("run", &[], options).unwrap();
+        assert_eq!(output.value.as_int(), Some(retries as i64));
+        assert_eq!(output.stats.retained_memory_bytes, 0);
+        output.stats.peak_memory_bytes
+    };
+    let few = run(64);
+    let many = run(256);
+    assert!(
+        many <= few + 8192,
+        "repeated failed requires grew peak memory past GC plateau: 64 retries={few}, 256 retries={many}"
+    );
+}

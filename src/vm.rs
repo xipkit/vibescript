@@ -4824,8 +4824,9 @@ fn declaration_value(
             file_bindings::declaration_name(program, index)?,
             &value,
         )?;
+    } else {
+        cache_declaration(program, ctx, storage, index, value.clone())?;
     }
-    cache_declaration(program, ctx, storage, index, value.clone())?;
     Ok(value)
 }
 

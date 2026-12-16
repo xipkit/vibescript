@@ -179,6 +179,7 @@ pub(super) fn load(
         global_len,
         _charge: charge,
     });
+    let mut reused_declarations = None;
     if let Some(index) = vacant {
         // The slot's literals belonged to the program that left it.
         let previous = storage.programs.at(index)?;
@@ -193,7 +194,13 @@ pub(super) fn load(
             storage.shared.span_mut(base, base + len)?.fill(None);
         }
         if let Some((base, len)) = declarations {
+            ctx.charge(len as u64)?;
             storage.declarations.span_mut(base, base + len)?.fill(None);
+            if len == code.program.declarations.len() && len > 0 {
+                reused_declarations = storage.programs.at(index)?.declarations;
+            } else {
+                reclaim_declarations(ctx, storage, index, base, len)?;
+            }
         }
         ctx.regex_literals.clear_program(index);
         ctx.charge(global_len as u64)?;
@@ -228,7 +235,7 @@ pub(super) fn load(
         failed: false,
         release,
         shared: None,
-        declarations: None,
+        declarations: reused_declarations,
     };
     if let Some(index) = vacant {
         *storage.programs.at_mut(index)? = entry;
@@ -322,6 +329,37 @@ pub(super) fn release(ctx: &mut CallContext, storage: &mut Storage) -> Result<()
             storage.declarations.span_mut(base, base + len)?.fill(None);
         }
         entry.release = false;
+    }
+    Ok(())
+}
+
+/// Reclaims an abandoned program's declaration-cache range so repeated slot
+/// recycling does not grow `storage.declarations` without bound.
+fn reclaim_declarations(
+    ctx: &mut CallContext,
+    storage: &mut Storage,
+    owner: usize,
+    base: usize,
+    len: usize,
+) -> Result<()> {
+    let Some(end) = base.checked_add(len) else {
+        return Err(violation("declaration cache range overflow").into());
+    };
+    if end > storage.declarations.data.len() {
+        return Err(violation("declaration cache range out of bounds").into());
+    }
+    ctx.charge(
+        (storage.declarations.data.len() - base) as u64 + storage.programs.data.len() as u64,
+    )?;
+    storage.declarations.data.drain(base..end);
+    for (index, entry) in storage.programs.data.iter_mut().enumerate() {
+        if index == owner {
+            entry.declarations = None;
+        } else if let Some(other) = entry.declarations_base()
+            && other >= end
+        {
+            entry.set_declarations_base(other - len)?;
+        }
     }
     Ok(())
 }
