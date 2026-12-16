@@ -16,8 +16,56 @@ pub(crate) struct Bytes(Repr);
 enum Repr {
     Short { len: u8, data: [u8; 13] },
     Full([u8; 14]),
-    Owned(PackedArc<Owned>),
-    Shared(PackedArc<Shared>),
+    Owned(PackedArc<Owned>, Bounds),
+    Shared(PackedArc<Shared>, Bounds),
+}
+
+/// The six bytes beside the handle hold two absolute byte offsets. A view
+/// keeps the original allocation alive directly, even for a slice of a slice.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Bounds {
+    start: [u8; 3],
+    end: [u8; 3],
+}
+
+impl Bounds {
+    const FULL: Self = Self {
+        start: [0; 3],
+        end: [0; 3],
+    };
+
+    fn new(start: usize, end: usize) -> Option<Self> {
+        fn pack(offset: usize) -> Option<[u8; 3]> {
+            let [a, b, c, 0] = u32::try_from(offset).ok()?.to_le_bytes() else {
+                return None;
+            };
+            Some([a, b, c])
+        }
+        Some(Self {
+            start: pack(start)?,
+            end: pack(end)?,
+        })
+    }
+
+    fn unpack([a, b, c]: [u8; 3]) -> usize {
+        u32::from_le_bytes([a, b, c, 0]) as usize
+    }
+
+    #[inline]
+    fn data(self, bytes: &[u8]) -> &[u8] {
+        if self.end == [0; 3] {
+            return bytes;
+        }
+        self.part(bytes)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn part(self, bytes: &[u8]) -> &[u8] {
+        bytes
+            .get(Self::unpack(self.start)..Self::unpack(self.end))
+            .unwrap_or_default()
+    }
 }
 
 /// One Arc ownership pointer. Only the slot is unaligned. Copy the pointer
@@ -132,8 +180,8 @@ impl Bytes {
     #[inline]
     pub(crate) fn same_storage(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
-            (Repr::Owned(a), Repr::Owned(b)) => a.0 == b.0,
-            (Repr::Shared(a), Repr::Shared(b)) => a.0 == b.0,
+            (Repr::Owned(a, x), Repr::Owned(b, y)) => a.0 == b.0 && x == y,
+            (Repr::Shared(a, x), Repr::Shared(b, y)) => a.0 == b.0 && x == y,
             _ => self.is_inline() && other.is_inline() && self.data() == other.data(),
         }
     }
@@ -205,8 +253,8 @@ impl Bytes {
 
     pub(crate) fn strong_count(&self) -> Option<usize> {
         match &self.0 {
-            Repr::Owned(bytes) => Some(bytes.strong_count()),
-            Repr::Shared(bytes) => Some(bytes.strong_count()),
+            Repr::Owned(bytes, _) => Some(bytes.strong_count()),
+            Repr::Shared(bytes, _) => Some(bytes.strong_count()),
             _ => None,
         }
     }
@@ -252,10 +300,13 @@ impl Bytes {
     ) -> Self {
         debug_assert!(data.len() > Self::INLINE_CAPACITY);
         Charge::merge(&mut storage, header);
-        Self(Repr::Owned(PackedArc::new(Owned {
-            data: Data::new(data),
-            charge: storage,
-        })))
+        Self(Repr::Owned(
+            PackedArc::new(Owned {
+                data: Data::new(data),
+                charge: storage,
+            }),
+            Bounds::FULL,
+        ))
     }
 
     pub(crate) fn shared_from_parts(
@@ -265,10 +316,13 @@ impl Bytes {
     ) -> Self {
         debug_assert!(data.len() > Self::INLINE_CAPACITY);
         Charge::merge(&mut storage, header);
-        Self(Repr::Shared(PackedArc::new(Shared {
-            data: Arc::new(data),
-            charge: storage,
-        })))
+        Self(Repr::Shared(
+            PackedArc::new(Shared {
+                data: Arc::new(data),
+                charge: storage,
+            }),
+            Bounds::FULL,
+        ))
     }
 
     pub(super) fn from_slice(data: &[u8]) -> Self {
@@ -279,13 +333,46 @@ impl Bytes {
         Self::inline(&data).unwrap_or_else(|| Self::shared_from_parts(data, None, None))
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn data(&self) -> &[u8] {
         match &self.0 {
             Repr::Short { len, data } => data.get(..usize::from(*len)).unwrap_or_default(),
             Repr::Full(data) => data,
-            Repr::Owned(bytes) => &bytes.data,
-            Repr::Shared(bytes) => &bytes.data,
+            _ => self.heap_data(),
+        }
+    }
+
+    #[inline(never)]
+    fn heap_data(&self) -> &[u8] {
+        match &self.0 {
+            Repr::Owned(bytes, bounds) => bounds.data(&bytes.data),
+            Repr::Shared(bytes, bounds) => bounds.data(&bytes.data),
+            _ => &[],
+        }
+    }
+
+    /// Shares large windows within one execution. Charge the backing allocation
+    /// once and bound retention by its actual capacity, including spare space.
+    pub(crate) fn view(&self, ctx: &CallContext, start: usize, end: usize) -> Option<Self> {
+        let len = end.checked_sub(start)?;
+        if len < CHUNK || end > self.data().len() || !ctx.owns(self.charge()) {
+            return None;
+        }
+        let base = match &self.0 {
+            Repr::Owned(_, bounds) | Repr::Shared(_, bounds) => Bounds::unpack(bounds.start),
+            _ => 0,
+        };
+        let bounds = Bounds::new(base.checked_add(start)?, base.checked_add(end)?)?;
+        // Allow a short inline delimiter between two halves of a string.
+        let limit = len.saturating_mul(2).saturating_add(Self::INLINE_CAPACITY);
+        match &self.0 {
+            Repr::Owned(bytes, _) if bytes.data.capacity() <= limit => {
+                Some(Self(Repr::Owned(bytes.clone(), bounds)))
+            }
+            Repr::Shared(bytes, _) if bytes.data.capacity() <= limit => {
+                Some(Self(Repr::Shared(bytes.clone(), bounds)))
+            }
+            _ => None,
         }
     }
 
@@ -298,19 +385,22 @@ impl Bytes {
 
     pub(super) fn charge(&self) -> &Option<Charge> {
         match &self.0 {
-            Repr::Owned(bytes) => &bytes.charge,
-            Repr::Shared(bytes) => &bytes.charge,
+            Repr::Owned(bytes, _) => &bytes.charge,
+            Repr::Shared(bytes, _) => &bytes.charge,
             _ => &None,
         }
     }
 
     fn share(&self, charge: Option<Charge>) -> Self {
-        let data = match &self.0 {
-            Repr::Owned(bytes) => bytes.data.shared(),
-            Repr::Shared(bytes) => bytes.data.clone(),
+        let (data, bounds) = match &self.0 {
+            Repr::Owned(bytes, bounds) => (bytes.data.shared(), *bounds),
+            Repr::Shared(bytes, bounds) => (bytes.data.clone(), *bounds),
             _ => return self.clone(),
         };
-        Self(Repr::Shared(PackedArc::new(Shared { data, charge })))
+        Self(Repr::Shared(
+            PackedArc::new(Shared { data, charge }),
+            bounds,
+        ))
     }
 
     /// Shares the backing allocation while keeping each call's charges independent.
@@ -320,8 +410,16 @@ impl Bytes {
             return Ok(bytes.clone());
         }
         let capacity = match &bytes.0 {
-            Repr::Owned(bytes) => bytes.data.capacity(),
-            Repr::Shared(bytes) => bytes.data.capacity(),
+            Repr::Owned(bytes, Bounds::FULL) => bytes.data.capacity(),
+            Repr::Shared(bytes, Bounds::FULL) => bytes.data.capacity(),
+            Repr::Owned(..) | Repr::Shared(..) => {
+                // A new budget owns just the visible bytes, never a charge or
+                // an otherwise unreachable prefix from the original execution.
+                let data = bytes.data();
+                let mut buffer = Buffer::with_capacity(ctx, data.len())?;
+                buffer.extend(ctx, data)?;
+                return Self::new(ctx, buffer);
+            }
             _ => return Ok(bytes.clone()),
         };
         let mut storage = ctx.reserve(capacity)?;
@@ -345,7 +443,7 @@ impl Bytes {
                 data: [0; 13],
             },
         );
-        let Repr::Owned(packed) = repr else {
+        let Repr::Owned(packed, Bounds::FULL) = repr else {
             self.0 = repr;
             return Ok(false);
         };
@@ -356,7 +454,7 @@ impl Bytes {
             }
             _ => Ok(false),
         };
-        self.0 = Repr::Owned(PackedArc::from_arc(arc));
+        self.0 = Repr::Owned(PackedArc::from_arc(arc), Bounds::FULL);
         result
     }
 
@@ -411,7 +509,7 @@ impl Bytes {
     /// Shrinks a uniquely-owned buffer with spare capacity back to its exact
     /// byte length and releases its slack from the call's charge.
     pub(crate) fn shrink_to_exact(&mut self, ctx: &CallContext) {
-        let Repr::Owned(bytes) = &self.0 else {
+        let Repr::Owned(bytes, Bounds::FULL) = &self.0 else {
             return;
         };
         if bytes.data.capacity() == bytes.data.len() {
@@ -424,7 +522,7 @@ impl Bytes {
                 data: [0; 13],
             },
         );
-        let Repr::Owned(packed) = repr else {
+        let Repr::Owned(packed, Bounds::FULL) = repr else {
             return;
         };
         let mut arc = packed.into_arc();
@@ -448,7 +546,7 @@ impl Bytes {
                 drop(temporary);
             }
         }
-        self.0 = Repr::Owned(PackedArc::from_arc(arc));
+        self.0 = Repr::Owned(PackedArc::from_arc(arc), Bounds::FULL);
     }
 }
 
@@ -591,6 +689,66 @@ mod tests {
     }
 
     #[test]
+    fn views_share_only_the_original_charge_and_import_only_visible_bytes() {
+        let raw: Vec<_> = (0u8..251).cycle().take(CHUNK * 4).collect();
+        for shared in [false, true] {
+            let mut ctx = CallContext::new(Default::default());
+            let mut origin = if shared {
+                Bytes::import(&mut ctx, &Bytes::from_slice(&raw)).unwrap()
+            } else {
+                let mut buffer = Buffer::with_capacity(&mut ctx, raw.len()).unwrap();
+                buffer.extend(&mut ctx, &raw).unwrap();
+                Bytes::new(&mut ctx, buffer).unwrap()
+            };
+            let used = ctx.stats().retained_memory_bytes;
+            let first = origin.view(&ctx, CHUNK, 4 * CHUNK).unwrap();
+            let mut nested = first.view(&ctx, CHUNK, 3 * CHUNK).unwrap();
+            let direct = origin.view(&ctx, 2 * CHUNK, 4 * CHUNK).unwrap();
+            assert!(direct.same_storage(&nested));
+            assert!(!direct.same_storage(&first));
+            assert_eq!(nested.data().as_ptr(), origin.data()[2 * CHUNK..].as_ptr());
+            assert_eq!(nested.data(), &raw[2 * CHUNK..]);
+            assert!(nested.view(&ctx, 0, CHUNK).is_none());
+            assert!(first.view(&ctx, 0, 3 * CHUNK + 1).is_none());
+            assert!(!origin.try_append_in_place(&mut ctx, b"!").unwrap());
+            drop((origin, first, direct));
+            assert!(!nested.try_append_in_place(&mut ctx, b"!").unwrap());
+            assert_eq!(ctx.stats().retained_memory_bytes, used);
+
+            let mut other = CallContext::new(Default::default());
+            assert!(nested.view(&other, 0, 2 * CHUNK).is_none());
+            let imported = Bytes::import(&mut other, &nested).unwrap();
+            assert_eq!(
+                other.stats().retained_memory_bytes,
+                Bytes::storage_bytes(2 * CHUNK)
+            );
+            assert_eq!(nested.compiler_constant().data(), imported.data());
+            drop(nested);
+            assert_eq!(ctx.stats().retained_memory_bytes, 0);
+            assert_eq!(imported.data(), &raw[2 * CHUNK..]);
+            drop(imported);
+            assert_eq!(other.stats().retained_memory_bytes, 0);
+        }
+    }
+
+    #[test]
+    fn views_reject_overflow_and_excess_backing_capacity() {
+        let mut ctx = CallContext::new(Default::default());
+        let mut bytes = Vec::with_capacity(4 * CHUNK);
+        bytes.resize(CHUNK + 10, 42);
+        let heap = Bytes::import(&mut ctx, &Bytes::untracked(bytes)).unwrap();
+        assert!(heap.view(&ctx, 0, CHUNK).is_none());
+        assert!(heap.view(&ctx, CHUNK, 0).is_none());
+        assert!(Bounds::new(0, 1 << 24).is_none());
+        assert!(Bounds::new(1 << 24, 1 << 24).is_none());
+        let largest = (1 << 24) - 1;
+        assert_eq!(
+            Bounds::unpack(Bounds::new(0, largest).unwrap().end),
+            largest
+        );
+    }
+
+    #[test]
     fn both_handle_layouts_preserve_identity_and_reference_counts() {
         for original in [
             Bytes::from_parts(vec![42; 1024], None, None),
@@ -622,7 +780,7 @@ mod tests {
                 crate::ErrorKind::Memory
             );
             assert_eq!(ctx.stats().retained_memory_bytes, 0);
-            let Repr::Owned(bytes) = &original.0 else {
+            let Repr::Owned(bytes, Bounds::FULL) = &original.0 else {
                 panic!("runtime storage");
             };
             assert!(bytes.data.shared.get().is_none());

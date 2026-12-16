@@ -105,6 +105,28 @@ Dynamic string patterns keep their existing compilation path. They would need a
 separate bounded cache with operation-specific errors and capacity charges;
 literal caching introduces no global pattern cache.
 
+## Match context and character offsets
+
+A match stays a protected seven-field object. Its `pre_match` and
+`post_match` strings can refer to the input allocation directly. The
+existing string handle has six spare bytes for two absolute 24-bit byte
+offsets. A view of a view still points directly to the original buffer.
+The all-zero bounds mean the full allocation. Values stay 16 bytes.
+
+Sharing requires a window of at least 4 KiB and an input capacity at most
+twice its length plus 14 bytes (a short delimiter). Smaller windows and
+unrepresentable ranges use the normal copy path. A call pays for the
+backing allocation while any view is live. Returning just one side can
+therefore retain more than a detached copy. Passing that view to another
+execution copies only its visible bytes. Appending to a view also copies.
+
+Each match counts the characters in a long prefix before the match once. Counting
+the rest of the span through the end of the match also proves whether one
+byte equals one character throughout that span. If so, every capture offset
+is a subtraction and addition. Other inputs use the existing rune counter
+for each offset from the shared boundary. Captures and the whole-match
+string keep their existing copy rules.
+
 ## Nested writes
 
 A pending write keeps each parent and its selected key until the arguments

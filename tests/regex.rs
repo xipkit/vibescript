@@ -196,6 +196,94 @@ fn argument_pattern_and_expansion_failures_prevent_host_effects() {
 }
 
 #[test]
+fn match_contexts_survive_returns_reimports_and_independent_appends() {
+    let engine = Engine::new();
+    let script = engine
+        .compile(
+            r#"
+def split(text: string) -> array<string>
+  hit = text.match(/!/).as(match_data)
+  [hit.pre_match, hit.post_match]
+end
+def extend(text: string) -> string
+  text += "!"
+  text
+end
+"#,
+        )
+        .unwrap();
+    let left = "a".repeat(8192);
+    let right = "b".repeat(8192);
+    let text = Value::bytes(format!("{left}!{right}"));
+    let result = script
+        .call("split", &[text], CallOptions::default())
+        .unwrap();
+    let parts = result.value.as_array().unwrap();
+    for (part, expected) in parts.iter().zip([left, right]) {
+        let extended = script
+            .call("extend", std::slice::from_ref(part), CallOptions::default())
+            .unwrap();
+        assert_eq!(
+            extended.value.as_bytes().unwrap(),
+            format!("{expected}!").as_bytes()
+        );
+        assert_eq!(part.as_bytes().unwrap(), expected.as_bytes());
+    }
+    assert_eq!(parts.len(), 2);
+}
+
+#[test]
+fn a_match_charges_one_subject_and_one_scan_of_the_common_prefix() {
+    let pattern = "(a)".repeat(32);
+    let script = Engine::new()
+        .compile(&format!(
+            "def run(text: string) -> int?\ntext.match(/X{pattern}/).as(match_data).end(32)\nend"
+        ))
+        .unwrap();
+    let text =
+        Value::bytes_from_slice(format!("{}X{}", "茶".repeat(20_000), "a".repeat(32)).as_bytes());
+    let run = |steps, memory_bytes| {
+        script.call(
+            "run",
+            std::slice::from_ref(&text),
+            CallOptions {
+                limits: Limits {
+                    steps: Some(steps),
+                    memory_bytes: Some(memory_bytes),
+                    ..Limits::default()
+                },
+                ..CallOptions::default()
+            },
+        )
+    };
+    let result = run(60_000, 100_000).unwrap();
+    assert_eq!(result.value.as_int(), Some(20_033));
+    assert_eq!(result.stats.retained_memory_bytes, 0);
+    assert_eq!(run(10_000, 100_000).unwrap_err().kind, ErrorKind::Steps);
+    assert_eq!(run(60_000, 50_000).unwrap_err().kind, ErrorKind::Memory);
+}
+
+#[test]
+fn capture_positions_share_a_long_prefix_with_unicode_and_absent_groups() {
+    let script = Engine::new().compile(r#"
+def run(text: string) -> array<int?>
+  hit = text.match(/(é)(x)?(界)/).as(match_data)
+  [hit.begin(0),hit.end(0),hit.begin(1),hit.end(1),hit.begin(2),hit.end(2),hit.begin(-1),hit.end(-1)]
+end
+"#).unwrap();
+    let mut text = "🙂".repeat(4096).into_bytes();
+    text.push(0xff);
+    text.extend_from_slice("é界".as_bytes());
+    let result = script
+        .call("run", &[Value::bytes(text)], CallOptions::default())
+        .unwrap();
+    assert_eq!(
+        json(&result.value),
+        serde_json::json!([4097, 4099, 4097, 4098, null, null, 4098, 4099])
+    );
+}
+
+#[test]
 fn execution_limits_stop_state_work_and_compilation() {
     for source in [
         "Regex.match(\"(a?){1000}b\",\"a\"*1000)",

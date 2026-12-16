@@ -184,6 +184,9 @@ The [differential tests](../../docs/checker-diff.md), extended to hosts, nested 
 
 ## Counter log
 
+- Share the scan of the match prefix and compute offsets directly within
+  an ASCII span. Compared with `1dfca42f`, replay case `call1227` uses
+  1,024 fewer steps. Its result, peak and retained bytes are unchanged.
 - Reuse uniquely owned nested containers and avoid looking up a present
   hash element twice during address selection. Paired with `59185d86`,
   88 stable cases charge fewer steps. Applied those deltas only. Stable
