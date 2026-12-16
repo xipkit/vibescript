@@ -194,3 +194,227 @@ fn prior_writes_and_explicit_callback_writes_survive_later_failures() {
         assert_eq!(error.diagnostics()[0].span.start, source.find(at).unwrap());
     }
 }
+
+#[test]
+fn rejected_mutations_preserve_every_root_kind_for_handlers() {
+    // Same-frame locals (both first and later slots), captured locals, and
+    // nested paths survive failures in both rescue and ensure.
+    for (source, expected) in [
+        (
+            "def run -> array<int>\n  pad = 0\n  a = [1, 2, 3]\n  begin\n    a.insert(-9, 4)\n  rescue\n    a\n  end\nend\nrun",
+            serde_json::json!([1, 2, 3]),
+        ),
+        (
+            "def run -> array<int>\n  pad = 0\n  a = [1, 2, 3]\n  begin\n    a[9] = 4\n    a\n  rescue\n    a\n  end\nend\nrun",
+            serde_json::json!([1, 2, 3]),
+        ),
+        (
+            "def run -> array<int>\n  a = [1, 2, 3]\n  begin\n    [1].each { a.insert(-9, 4) }\n    a\n  rescue\n    a\n  end\nend\nrun",
+            serde_json::json!([1, 2, 3]),
+        ),
+        (
+            "def run -> hash<string, array<int>>\n  h = { items: [1, 2, 3] }\n  begin\n    h[\"items\"][9] = 4\n    h\n  rescue\n    h\n  end\nend\nrun",
+            serde_json::json!({ "items": [1, 2, 3] }),
+        ),
+    ] {
+        assert_eq!(result(source), expected, "{source}");
+    }
+
+    // Host-declared binding (Root::Binding), directly and via a callee.
+    let mut engine = Engine::new();
+    engine.declare_global("items", "array<int>").unwrap();
+    engine
+        .declare_global("nested", "hash<string, array<int>>")
+        .unwrap();
+    let script = engine
+        .compile(
+            r#"
+def fail_nested
+  nested["a"][9] = 4
+end
+def run -> array<any>
+  begin
+    items.insert(-9, 4)
+  rescue
+    nil
+  end
+  begin
+    fail_nested
+  rescue
+    nil
+  end
+  [items, nested]
+end
+"#,
+        )
+        .unwrap();
+    let opts = CallOptions {
+        globals: [
+            (
+                "items".to_owned(),
+                Value::array(vec![Value::int(1), Value::int(2)]),
+            ),
+            (
+                "nested".to_owned(),
+                Value::hash(vec![(
+                    b"a".to_vec(),
+                    Value::array(vec![Value::int(1), Value::int(2)]),
+                )]),
+            ),
+        ]
+        .into(),
+        ..CallOptions::default()
+    };
+    let output = script.call("run", &[], opts).unwrap();
+    let encoded = stringify_json(&output.value, CallOptions::default()).unwrap();
+    let parsed: serde_json::Value =
+        serde_json::from_slice(encoded.value.as_bytes().unwrap()).unwrap();
+    assert_eq!(parsed, serde_json::json!([[1, 2], { "a": [1, 2] }]));
+
+    // Module constants and class variables (Root::Field), directly and nested.
+    let field_source = r#"
+module Store
+  ITEMS = [1, 2]
+  DATA = { list: [1, 2] }
+  @@cvar: array<int> = [1, 2]
+  def self.fail_cvar
+    @@cvar.insert(-9, 4)
+  end
+  def self.fail_nested
+    DATA["list"][9] = 4
+  end
+  def self.run -> array<any>
+    begin
+      ITEMS.insert(-9, 4)
+    rescue
+      nil
+    end
+    begin
+      fail_cvar
+    rescue
+      nil
+    end
+    begin
+      fail_nested
+    rescue
+      nil
+    end
+    [ITEMS, DATA, @@cvar]
+  end
+end
+Store.run
+"#;
+    assert_eq!(
+        result(field_source),
+        serde_json::json!([[1, 2], { "list": [1, 2] }, [1, 2]])
+    );
+
+    // Instance variables (Root::Object), directly, via callee, and nested.
+    let object_source = r#"
+class Bag
+  getter items: array<int>
+  getter nested: hash<string, array<int>>
+  def initialize
+    @items = [1, 2]
+    @nested = { a: [1, 2] }
+  end
+  def fail_items
+    @items.insert(-9, 4)
+  end
+  def fail_nested
+    @nested["a"][9] = 4
+  end
+end
+b = Bag.new
+begin
+  b.fail_items
+rescue
+  nil
+end
+begin
+  b.fail_nested
+rescue
+  nil
+end
+[b.items, b.nested]
+"#;
+    assert_eq!(
+        result(object_source),
+        serde_json::json!([[1, 2], { "a": [1, 2] }])
+    );
+
+    // Required file top-level bindings and module constants (Root::Environment).
+    let mut files = std::collections::BTreeMap::new();
+    files.insert(
+        "env_state.vibe".to_owned(),
+        r#"
+items = [1, 2]
+nested = { a: [1, 2] }
+module Mod
+  ITEMS = [1, 2]
+end
+def fail_env
+  items.insert(-9, 4)
+end
+def fail_nested
+  nested["a"][9] = 4
+end
+def fail_mod
+  Mod::ITEMS.insert(-9, 4)
+end
+def state -> array<any>
+  [items, nested, Mod::ITEMS]
+end
+"#
+        .to_owned(),
+    );
+    let mut engine = Engine::new();
+    engine.set_module_sources(files).unwrap();
+    let output = engine
+        .compile(
+            r#"
+m = require("env_state")
+begin
+  m.fail_env
+rescue
+  nil
+end
+begin
+  m.fail_nested
+rescue
+  nil
+end
+begin
+  m.fail_mod
+rescue
+  nil
+end
+m.state
+"#,
+        )
+        .unwrap()
+        .run(CallOptions::default())
+        .unwrap();
+    let encoded = stringify_json(&output.value, CallOptions::default()).unwrap();
+    let parsed: serde_json::Value =
+        serde_json::from_slice(encoded.value.as_bytes().unwrap()).unwrap();
+    assert_eq!(parsed, serde_json::json!([[1, 2], { "a": [1, 2] }, [1, 2]]));
+
+    // Step quota exhaustion during destructive/in-place operations (shift, delete_if)
+    // leaves the handler's binding intact rather than partially mutated.
+    let shift_script = Engine::new()
+        .compile("def run -> array<int>\n a = (0...16).to_a\n begin\n a.shift(4)\n a\n rescue LimitError\n a\n end\nend")
+        .unwrap();
+    let full = shift_script
+        .call("run", &[], CallOptions::default())
+        .unwrap();
+    assert_eq!(full.value.as_array().unwrap().len(), 12);
+    for limit in 1..full.stats.steps {
+        let mut opts = CallOptions::default();
+        opts.limits.steps = Some(limit);
+        if let Ok(outcome) = shift_script.call("run", &[], opts) {
+            let len = outcome.value.as_array().unwrap().len();
+            assert!(len == 12 || len == 16, "limit={limit} saw len={len}");
+        }
+    }
+}

@@ -319,11 +319,23 @@ pub(super) enum Pending {
 pub(super) struct Handler {
     frame: usize,
     spec: usize,
+    has_rescue: bool,
+    has_ensure: bool,
     snapshot: Snapshot,
     phase: Phase,
     binding: Option<usize>,
     error: Option<Arc<SavedError>>,
     pending: Option<Pending>,
+}
+
+impl Handler {
+    fn observes_error(&self) -> bool {
+        match self.phase {
+            Phase::Body => self.has_rescue || self.has_ensure,
+            Phase::Rescue | Phase::Else => self.has_ensure,
+            Phase::Ensure => false,
+        }
+    }
 }
 
 fn declare(
@@ -392,6 +404,8 @@ pub(super) fn begin(
     spec: usize,
 ) -> Result<()> {
     let owner = frames.data.len() - 1;
+    let try_spec = frames.at(owner)?.program.handlers.at(spec)?;
+    let (has_rescue, has_ensure) = (!try_spec.rescues.is_empty(), try_spec.ensure.is_some());
     let snapshot = Snapshot {
         stack: stack.data.len(),
         addresses: storage.addresses.len(),
@@ -406,6 +420,8 @@ pub(super) fn begin(
         Handler {
             frame: owner,
             spec,
+            has_rescue,
+            has_ensure,
             snapshot,
             phase: Phase::Body,
             binding: None,
@@ -599,6 +615,41 @@ pub(super) fn guards(storage: &Storage, frame: usize) -> bool {
         .data
         .last()
         .is_some_and(|handler| handler.frame >= frame)
+}
+
+fn recover_with<'a>(
+    handlers: &[Handler],
+    frame_at: impl FnOnce(usize) -> Option<&'a Frame>,
+) -> crate::address::Recover {
+    let Some(handler) = handlers
+        .iter()
+        .rev()
+        .find(|handler| handler.observes_error())
+    else {
+        return crate::address::Recover::None;
+    };
+    let locals_before = frame_at(handler.frame + 1).map_or(usize::MAX, Frame::local_base);
+    crate::address::Recover::Active { locals_before }
+}
+
+/// Computes which locals an active handler can still observe during execution
+/// when all call frames reside in `frames`.
+pub(super) fn recover(frames: &[Frame], handlers: &[Handler]) -> crate::address::Recover {
+    recover_with(handlers, |index| frames.get(index))
+}
+
+/// Computes which locals an active handler can still observe while `current`
+/// executes outside `outer` (as in the simple loop runner).
+pub(super) fn recover_split(
+    outer: &[Frame],
+    current: &Frame,
+    handlers: &[Handler],
+) -> crate::address::Recover {
+    recover_with(handlers, |index| {
+        outer
+            .get(index)
+            .or_else(|| (index == outer.len()).then_some(current))
+    })
 }
 
 pub(super) fn intercept(

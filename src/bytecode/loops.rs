@@ -1,26 +1,32 @@
 //! Consumes only aliases whose loop results cannot be observed.
 
-use super::{Extended, Op, Program};
-use crate::checked::Access;
+use super::{Extended, Op, Program, errors::TrySpec};
+use crate::checked::{Access, Checked};
 
 pub(super) fn discarded(program: &mut Program) -> Access<()> {
     for function in &program.functions {
         let code = function.instructions.slice_mut(&mut program.instructions)?;
+        let handler_indices: Vec<usize> = code
+            .iter()
+            .filter_map(|op| match op {
+                Op::TryBegin(index) => Some(*index as usize),
+                _ => None,
+            })
+            .collect();
         for ip in 0..code.len() {
-            let Some(Op::LoopStart {
-                end, expression, ..
-            }) = code.get(ip)
-            else {
+            let Some(Op::LoopStart { end, .. }) = code.get(ip) else {
                 continue;
             };
-            let (end, expression) = (*end as usize, *expression);
-            let following = code
-                .get(end + 1..)
-                .and_then(|rest| rest.iter().find(|op| !matches!(op, Op::Declare(_))));
-            let unused = expression
-                || matches!(following, Some(Op::Pop))
-                || (function.returns_nil && matches!(following, Some(Op::Finish)));
-            if unused {
+            let end = *end as usize;
+            let mut visited = Vec::new();
+            if loop_unused(
+                code,
+                &program.handlers,
+                &handler_indices,
+                function.discards_result,
+                ip,
+                &mut visited,
+            )? {
                 if let Some(Op::LoopStart { unused: flag, .. }) = code.get_mut(ip) {
                     *flag = true;
                 }
@@ -33,6 +39,96 @@ pub(super) fn discarded(program: &mut Program) -> Access<()> {
         }
     }
     Ok(())
+}
+
+fn loop_unused(
+    code: &[Op],
+    handlers: &[TrySpec],
+    handler_indices: &[usize],
+    discards_result: bool,
+    ip: usize,
+    visited: &mut Vec<usize>,
+) -> Access<bool> {
+    if visited.contains(&ip) {
+        return Ok(false);
+    }
+    visited.push(ip);
+    let Some(Op::LoopStart {
+        end,
+        expression,
+        unused,
+        ..
+    }) = code.get(ip)
+    else {
+        return Ok(false);
+    };
+    if *expression || *unused {
+        return Ok(true);
+    }
+    let mut cursor = *end as usize + 1;
+    for _ in 0..=code.len() {
+        match code.get(cursor) {
+            Some(Op::Declare(_)) => cursor += 1,
+            Some(Op::Pop) => return Ok(true),
+            Some(Op::Finish) => return Ok(discards_result),
+            Some(Op::Jump(target)) => cursor = *target as usize,
+            Some(Op::TryBody) => {
+                let Some(spec) = enclosing_handler(handlers, handler_indices, cursor)? else {
+                    return Ok(false);
+                };
+                if spec.alternate.is_some() {
+                    return Ok(true);
+                }
+                cursor = spec.end;
+            }
+            Some(Op::TryEnd) => {
+                let Some(spec) = enclosing_handler(handlers, handler_indices, cursor)? else {
+                    return Ok(false);
+                };
+                cursor = spec.end;
+            }
+            Some(Op::LoopBody) => {
+                let Some(outer) = enclosing_loop(code, cursor) else {
+                    return Ok(false);
+                };
+                return loop_unused(
+                    code,
+                    handlers,
+                    handler_indices,
+                    discards_result,
+                    outer,
+                    visited,
+                );
+            }
+            _ => return Ok(false),
+        }
+    }
+    Ok(false)
+}
+
+fn enclosing_handler<'a>(
+    handlers: &'a [TrySpec],
+    handler_indices: &[usize],
+    ip: usize,
+) -> Access<Option<&'a TrySpec>> {
+    let mut best: Option<&TrySpec> = None;
+    for &index in handler_indices {
+        let spec = handlers.at(index)?;
+        if spec.body <= ip
+            && ip < spec.end
+            && best.is_none_or(|prior| spec.end - spec.body < prior.end - prior.body)
+        {
+            best = Some(spec);
+        }
+    }
+    Ok(best)
+}
+
+fn enclosing_loop(code: &[Op], body_ip: usize) -> Option<usize> {
+    let target = body_ip.checked_add(1)?;
+    code.get(..body_ip)?
+        .iter()
+        .rposition(|op| matches!(op, Op::LoopStart { end, .. } if *end as usize == target))
 }
 
 #[cfg(test)]
@@ -84,5 +180,43 @@ mod tests {
             value.stats.retained_memory_bytes,
             10 * size_of::<Value>() + crate::value::Heap::<Value>::header_bytes()
         );
+    }
+
+    #[test]
+    fn branched_nested_try_and_block_tail_loops_mark_unused_when_result_is_discarded() {
+        for source in [
+            "def run -> array<int>\n out: array<int> = []\n if true\n for i in 0...8\n out << i\n end\n end\n out\nend",
+            "def run -> array<int>\n out: array<int> = []\n case 1\n when 1 then begin\n for i in 0...8\n out << i\n end\n end\n end\n out\nend",
+            "def run -> array<int>\n out: array<int> = []\n x = begin\n for i in 0...8\n out << i\n end\n rescue\n 0\n else\n 1\n end\n out\nend",
+            "def run -> array<int>\n out: array<int> = []\n for _ in 0...1\n for i in 0...8\n out << i\n end\n end\n out\nend",
+            "def run -> array<int>\n out: array<int> = []\n 1.times {\n for i in 0...8\n out << i\n end\n }\n out\nend",
+        ] {
+            let script = Engine::new().compile(source).unwrap();
+            let program = &script.inner.code.program;
+            assert!(
+                program
+                    .extended
+                    .iter()
+                    .any(|ext| matches!(ext, Extended::Shovel(_, true))),
+                "{source}"
+            );
+        }
+
+        // Negative controls: loops whose result is returned or assigned stay used.
+        for source in [
+            "def run -> any\n out: array<int> = []\n if true\n for i in 0...8\n out << i\n end\n end\nend",
+            "def run -> any\n out: array<int> = []\n [1].map {\n for i in 0...8\n out << i\n end\n }\nend",
+            "def run -> any\n out: array<int> = []\n for _ in 0...1\n for i in 0...8\n out << i\n end\n end\nend",
+        ] {
+            let script = Engine::new().compile(source).unwrap();
+            let program = &script.inner.code.program;
+            assert!(
+                !program
+                    .extended
+                    .iter()
+                    .any(|ext| matches!(ext, Extended::Shovel(_, true))),
+                "{source}"
+            );
+        }
     }
 }
