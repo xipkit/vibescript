@@ -285,10 +285,20 @@ fn large_sets_consume_work_and_bad_calls_stop_before_host_effects() {
             .unwrap();
         assert_eq!(effects.load(Ordering::Relaxed), 1);
         effects.store(0, Ordering::Relaxed);
-        let error = script
+        let result = script
             .call(
                 "run",
                 &[Value::bytes("z".repeat(4096)), Value::bytes(large.clone())],
+                options.clone(),
+            )
+            .unwrap();
+        assert!(result.stats.steps < 16384, "{call}");
+        assert_eq!(effects.load(Ordering::Relaxed), 1);
+        effects.store(0, Ordering::Relaxed);
+        let error = script
+            .call(
+                "run",
+                &[Value::bytes("界".repeat(4096)), Value::bytes(large.clone())],
                 options,
             )
             .unwrap_err();
