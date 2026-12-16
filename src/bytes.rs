@@ -1,12 +1,41 @@
-//! Byte helpers shared across the builtins: a fixed-size text buffer and a
-//! metered byte comparison.
+//! Byte helpers shared across the builtins.
 
 use crate::{
     CallContext, Result,
-    budget::CHUNK,
+    budget::{Buffer, CHUNK},
     checked::{Access, Checked, violation},
 };
 use std::fmt::{self, Write};
+
+/// Appends `len` bytes of a repeating pattern to a preallocated buffer.
+/// The last repetition may end partway through the pattern.
+pub(crate) fn repeat_into(
+    ctx: &mut CallContext,
+    out: &mut Buffer<u8>,
+    pattern: &[u8],
+    len: usize,
+) -> Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    let base = out.data.len();
+    if pattern.is_empty() || len > out.data.capacity() - base {
+        return Err(violation("repetition requires a pattern and reserved space").into());
+    }
+    let mut filled = len.min(pattern.len());
+    out.extend(ctx, pattern.span(0, filled)?)?;
+    while filled < len {
+        ctx.charge(1)?;
+        let count = filled.min(len - filled);
+        for start in (0..count).step_by(CHUNK) {
+            let end = count.min(start + CHUNK);
+            ctx.work_bytes(end - start)?;
+            out.data.extend_from_within(base + start..base + end);
+        }
+        filled += count;
+    }
+    Ok(())
+}
 
 pub(crate) fn bytes_equal(ctx: &mut CallContext, a: &[u8], b: &[u8]) -> Result<bool> {
     if a.len() != b.len() {

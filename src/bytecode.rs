@@ -93,7 +93,10 @@ pub(crate) enum Op {
     BindEnd,
     Declare(u32),
     Shadow(u32),
-    BlockArg(u32, bool),
+    /// Reads a block argument at `.0`; `.1` enables autosplat when one array
+    /// was passed to multiple parameters; `.2` marks the prologue's final read,
+    /// which moves the value out when possible and clears the argument slice.
+    BlockArg(u32, bool, bool),
     Attach(u32),
     BlockGiven(bool, bool),
     CheckBlock,
@@ -657,6 +660,10 @@ pub(crate) struct Function {
     /// evaluated the last expression for effect: a function the static
     /// language compiles without `-> T` (ADR-007).
     pub returns_nil: bool,
+    /// Whether callers ignore what [`Op::Finish`] leaves on the stack:
+    /// true for functions with `returns_nil` and blocks whose callers discard
+    /// their result.
+    pub discards_result: bool,
 }
 
 #[derive(Debug, Default)]
@@ -1159,6 +1166,7 @@ pub(crate) fn compile_parsed(
             locals: narrow(c.slots)?,
             local_names: names,
             returns_nil,
+            discards_result: returns_nil,
             return_type: return_type.map(narrow).transpose()?,
             return_check: return_check.map(narrow).transpose()?,
             ..Function::default()
@@ -1170,7 +1178,7 @@ pub(crate) fn compile_parsed(
     program.shared_slots = HashMap::new();
     program.members = members.finish();
     program.types = types.finish();
-    loops::discarded(&mut program)?;
+    loops::discarded(&mut program, work)?;
     let plain_bits_end = program.bits.len();
     program.prove_instance_variables(work)?;
     if facts.keep_type_checks {
@@ -2236,7 +2244,12 @@ impl Compiler<'_> {
         scope
     }
     // Finish the block generated since `begin_block` and restore its parent.
-    fn finish_block(&mut self, parent: Scope, block_arity: usize) -> Result<usize> {
+    fn finish_block(
+        &mut self,
+        parent: Scope,
+        block_arity: usize,
+        discards_result: bool,
+    ) -> Result<usize> {
         let start = self.program.captures.len();
         let mut len = 0;
         for (name, &slot) in self.locals.iter(self.work)? {
@@ -2268,6 +2281,7 @@ impl Compiler<'_> {
             local_names,
             captures,
             block_arity: narrow(block_arity)?,
+            discards_result,
             ..Function::default()
         };
         child.instructions.finish(self.program, &mut function)?;
@@ -3819,11 +3833,12 @@ impl<'a, 'x> Compiling<'a, 'x> {
     }
 
     async fn compile_block(&self, block: &'x Block) -> Result<usize> {
+        let discards_result = self.c().facts.discarded_block(block);
         let parent = self.c().begin_block()?;
         let result = self.block_function(block).await;
         let mut c = self.c();
         match result {
-            Ok(block_arity) => c.finish_block(parent, block_arity),
+            Ok(block_arity) => c.finish_block(parent, block_arity, discards_result),
             Err(error) => {
                 c.swap_scope(parent);
                 Err(error)
@@ -3850,11 +3865,13 @@ impl<'a, 'x> Compiling<'a, 'x> {
             }
         }
         let plain_params = self.c().facts.plain_block(block);
+        let mut last_arg = None;
         for (index, target) in block.params.iter().enumerate() {
             {
                 let mut c = self.c();
-                let ip = c.emit(Op::BlockArg(narrow(index)?, block.params.len() > 1));
+                let ip = c.emit(Op::BlockArg(narrow(index)?, block.params.len() > 1, false));
                 c.mark_plain(ip, plain_params);
+                last_arg = Some(ip);
             }
             self.assign_value(target).await?;
             self.c().emit(Op::Pop);
@@ -3874,12 +3891,18 @@ impl<'a, 'x> Compiling<'a, 'x> {
                     let slot = c.slot(&name)?;
                     c.parameters.insert(work, name, ())?;
                     c.emit(Op::Shadow(narrow(slot)?));
-                    let ip = c.emit(Op::BlockArg(narrow(index)?, false));
+                    let ip = c.emit(Op::BlockArg(narrow(index)?, false, false));
                     c.mark_plain(ip, plain_params);
+                    last_arg = Some(ip);
                     c.emit(Op::Store(narrow(slot)?));
                     c.emit(Op::Pop);
                 }
             }
+        }
+        if let Some(ip) = last_arg
+            && let Op::BlockArg(_, _, last) = self.c().instructions.code.at_mut(ip)?
+        {
+            *last = true;
         }
         self.block(&block.body).await?;
         let mut c = self.c();

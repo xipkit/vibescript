@@ -307,15 +307,14 @@ pub(super) fn run(
                 step(ctx, frame)?;
                 store(storage, frame.local_base() + slot as usize, Value::nil())?;
             }
-            Op::BlockArg(index, autosplat) => {
+            Op::BlockArg(index, autosplat, last) => {
                 // Exported values need their depth checked when read, unless
                 // the checker proved the block's parameters plain.
                 if ctx.has_exports && !function.plain_value(program, frame.ip) {
                     return Ok(());
                 }
                 step(ctx, frame)?;
-                let value = block_arg(frame, stack, index as usize, autosplat)?
-                    .map_or_else(Value::nil, copy);
+                let value = block_arg(frame, stack, index as usize, autosplat, last)?;
                 // Plain block parameters already have their own shadowed slot.
                 // Keep each instruction's charge and location, while avoiding
                 // the temporary operand and the Store/Pop dispatches.
@@ -394,7 +393,7 @@ pub(super) fn run(
                 step(ctx, frame)?;
             }
             Op::Extended(_) => {
-                if !addressed(ctx, program, function, frame, storage, stack)? {
+                if !addressed(ctx, program, function, outer, frame, storage, stack)? {
                     return Ok(());
                 }
             }
@@ -585,15 +584,16 @@ fn addressed(
     ctx: &mut CallContext,
     program: &Program,
     function: &Function,
+    outer: &[Frame],
     frame: &mut Frame,
     storage: &mut Storage,
     stack: &mut Buffer<Value>,
 ) -> Result<bool> {
     match instruction(program, function, frame)? {
-        Extended::Mutate(..) => mutate(ctx, program, function, frame, storage, stack),
-        Extended::Shovel(..) => shovel(ctx, program, function, frame, storage, stack),
+        Extended::Mutate(..) => mutate(ctx, program, function, outer, frame, storage, stack),
+        Extended::Shovel(..) => shovel(ctx, program, function, outer, frame, storage, stack),
         Extended::AddressTarget(n, read) => address_target(ctx, frame, storage, stack, n, read),
-        Extended::AddressStore => address_store(ctx, frame, storage, stack),
+        Extended::AddressStore => address_store(ctx, outer, frame, storage, stack),
         Extended::TextStart => text_start(ctx, frame, storage),
         Extended::TextPart => text_part(ctx, frame, storage, stack),
         Extended::TextEnd(symbol) => text_end(ctx, frame, storage, stack, symbol),
@@ -621,6 +621,7 @@ fn mutate(
     ctx: &mut CallContext,
     program: &Program,
     function: &Function,
+    outer: &[Frame],
     frame: &mut Frame,
     storage: &mut Storage,
     stack: &mut Buffer<Value>,
@@ -640,7 +641,8 @@ fn mutate(
     step(ctx, frame)?;
     let base = stack.data.len() - n as usize;
     let name = program.members.at(site.name as usize)?;
-    let value = update(ctx, storage, site, name, stack.tail(base)?)?;
+    let recover = handlers::recover_split(outer, frame, &storage.handlers.data);
+    let value = update(ctx, storage, recover, site, name, stack.tail(base)?)?;
     stack.data.truncate(base);
     push(ctx, stack, value)?;
     Ok(true)
@@ -652,6 +654,7 @@ fn shovel(
     ctx: &mut CallContext,
     program: &Program,
     function: &Function,
+    outer: &[Frame],
     frame: &mut Frame,
     storage: &mut Storage,
     stack: &mut Buffer<Value>,
@@ -667,10 +670,11 @@ fn shovel(
     step(ctx, frame)?;
     let value = stack.pop()?;
     let args = std::slice::from_ref(&value);
+    let recover = handlers::recover_split(outer, frame, &storage.handlers.data);
     let result = if last {
-        append_loop_tail(ctx, storage, args)?
+        append_loop_tail(ctx, storage, recover, args)?
     } else {
-        update(ctx, storage, site, "push", args)?
+        update(ctx, storage, recover, site, "push", args)?
     };
     push(ctx, stack, result)?;
     Ok(true)
@@ -706,6 +710,7 @@ fn address_target(
 #[inline(never)]
 fn address_store(
     ctx: &mut CallContext,
+    outer: &[Frame],
     frame: &mut Frame,
     storage: &mut Storage,
     stack: &mut Buffer<Value>,
@@ -721,7 +726,8 @@ fn address_store(
     }
     step(ctx, frame)?;
     let value = stack.pop()?;
-    let value = assign(ctx, storage, value)?;
+    let recover = handlers::recover_split(outer, frame, &storage.handlers.data);
+    let value = assign(ctx, storage, recover, value)?;
     push(ctx, stack, value)?;
     Ok(true)
 }
@@ -854,6 +860,7 @@ fn updatable(address: &Address, site: crate::bytecode::CallSite, shovel: bool) -
 fn update(
     ctx: &mut CallContext,
     storage: &mut Storage,
+    recover: address::Recover,
     site: crate::bytecode::CallSite,
     name: &str,
     args: &[Value],
@@ -861,7 +868,7 @@ fn update(
     storage.addresses.apply_top(
         ctx,
         address::Bindings {
-            recover: !storage.handlers.data.is_empty(),
+            recover,
             guard: None,
             locals: &mut storage.locals.data,
             globals: &mut storage.globals.data,
@@ -879,12 +886,17 @@ fn update(
 
 /// Keeps loop-tail update machinery out of instruction dispatch, like `update`.
 #[inline(never)]
-fn append_loop_tail(ctx: &mut CallContext, storage: &mut Storage, args: &[Value]) -> Result<Value> {
+fn append_loop_tail(
+    ctx: &mut CallContext,
+    storage: &mut Storage,
+    recover: address::Recover,
+    args: &[Value],
+) -> Result<Value> {
     let remaining = storage.loops.top()?.remaining();
     storage.addresses.apply_top(
         ctx,
         address::Bindings {
-            recover: !storage.handlers.data.is_empty(),
+            recover,
             guard: None,
             locals: &mut storage.locals.data,
             globals: &mut storage.globals.data,
@@ -901,11 +913,16 @@ fn append_loop_tail(ctx: &mut CallContext, storage: &mut Storage, args: &[Value]
 /// Assigns `value` through the top address, as the general loop's store does for
 /// a root that needs no type guard.
 #[inline(never)]
-fn assign(ctx: &mut CallContext, storage: &mut Storage, value: Value) -> Result<Value> {
+fn assign(
+    ctx: &mut CallContext,
+    storage: &mut Storage,
+    recover: address::Recover,
+    value: Value,
+) -> Result<Value> {
     storage.addresses.assign_top(
         ctx,
         address::Bindings {
-            recover: !storage.handlers.data.is_empty(),
+            recover,
             guard: None,
             locals: &mut storage.locals.data,
             globals: &mut storage.globals.data,
@@ -1097,7 +1114,7 @@ fn captured(
 /// Clones a value, copying nil, booleans and numbers inline rather than
 /// through the general clone.
 #[inline(always)]
-fn copy(value: &Value) -> Value {
+pub(super) fn copy(value: &Value) -> Value {
     match value.0 {
         Kind::Nil => Value::nil(),
         Kind::Bool(value) => Value::boolean(value),
@@ -1115,7 +1132,7 @@ fn copy(value: &Value) -> Value {
     reason = "the drop fast path: only kinds that own no storage are forgotten, so nothing leaks"
 )]
 #[inline(always)]
-fn discard(value: Value) {
+pub(super) fn discard(value: Value) {
     if matches!(
         value.0,
         Kind::Nil | Kind::Bool(_) | Kind::Int(_) | Kind::Float(_)

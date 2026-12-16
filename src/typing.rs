@@ -186,8 +186,8 @@ pub(crate) struct Facts {
     /// and required modules can. The runtime skips its scan for them. Also
     /// records a single numeric type, when proved, for arithmetic dispatch.
     values: CountedMap<usize, ValueFact>,
-    /// Whether every parameter of each block is plain.
-    blocks: CountedMap<usize, bool>,
+    /// Whether every parameter of each block is plain and whether its result is discarded.
+    blocks: CountedMap<usize, BlockFact>,
     /// For each member call whose receiver is always an instance of one
     /// class this source declares, and whose member is that class's method,
     /// the class's qualified name; `None` where checks disagreed.
@@ -208,6 +208,34 @@ pub(crate) enum Number {
     Int,
     Float,
 }
+
+impl counted::Owned for BlockFact {
+    fn owned(&self) -> usize {
+        0
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BlockFact(u8);
+
+impl BlockFact {
+    const PLAIN: u8 = 1 << 0;
+    const DISCARDED: u8 = 1 << 1;
+
+    fn new(plain: bool, discarded: bool) -> Self {
+        Self(u8::from(plain) | (u8::from(discarded) << 1))
+    }
+
+    fn plain(self) -> bool {
+        self.0 & Self::PLAIN != 0
+    }
+
+    fn discarded(self) -> bool {
+        self.0 & Self::DISCARDED != 0
+    }
+}
+
+const _: () = assert!(size_of::<BlockFact>() == size_of::<bool>());
 
 impl counted::Owned for ValueFact {
     fn owned(&self) -> usize {
@@ -285,9 +313,16 @@ impl Facts {
         self.results.insert(tables, def.offset).is_ok()
     }
 
-    fn record_block(&mut self, tables: Ledger<'_>, block: &crate::syntax::Block, plain: bool) {
-        if let Ok(recorded) = self.blocks.get_or_insert_with(tables, key(block), || plain) {
-            *recorded &= plain;
+    fn record_block(
+        &mut self,
+        tables: Ledger<'_>,
+        block: &crate::syntax::Block,
+        plain: bool,
+        discarded: bool,
+    ) {
+        let fact = BlockFact::new(plain, discarded);
+        if let Ok(recorded) = self.blocks.get_or_insert_with(tables, key(block), || fact) {
+            recorded.0 &= fact.0;
         }
     }
 
@@ -318,7 +353,18 @@ impl Facts {
 
     /// Whether every parameter of `block` is plain.
     pub(crate) fn plain_block(&self, block: &crate::syntax::Block) -> bool {
-        self.blocks.get(&key(block)).copied().unwrap_or(false)
+        self.blocks
+            .get(&key(block))
+            .copied()
+            .is_some_and(BlockFact::plain)
+    }
+
+    /// Whether every caller of `block` discards its result.
+    pub(crate) fn discarded_block(&self, block: &crate::syntax::Block) -> bool {
+        self.blocks
+            .get(&key(block))
+            .copied()
+            .is_some_and(BlockFact::discarded)
     }
 
     /// What the facts' tables hold.

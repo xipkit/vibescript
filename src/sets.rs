@@ -12,14 +12,12 @@ use std::{
 };
 
 const VACANT: u32 = u32::MAX;
-/// Bytes hashed from each end of a longer string, symbol or pattern source.
-const SAMPLE_BYTES: usize = 256;
-/// Elements hashed from each end of a longer array key.
-const SAMPLE_ELEMENTS: usize = 16;
-/// Hash keys with more entries contribute only their size and kind.
-const HASHED_ENTRIES: usize = 32;
-/// Words hashed from each end of a big integer no float can equal.
-const SAMPLE_WORDS: usize = 16;
+/// Maximum sample sizes, split between the two ends.
+const SAMPLE_BYTES: usize = 512;
+const SAMPLE_ELEMENTS: usize = 32;
+const SAMPLE_WORDS: usize = 32;
+const HASH_DEPTH: usize = 4;
+const HASH_LEAVES: usize = 1024;
 
 /// Reports whether two values are the same set key.
 ///
@@ -48,11 +46,11 @@ pub(crate) fn contains(ctx: &mut CallContext, values: &[Value], key: &Value) -> 
 
 /// Hashes a value consistently with [`same_key`]: equal keys always hash alike.
 ///
-/// Long strings, arrays and big integers contribute bounded samples, and
-/// nested containers contribute only their kind and size, so hashing one key
-/// costs bounded work however large or shared its contents are. Collisions
-/// fall back to charged comparisons. The hasher has fixed keys, which keeps
-/// probe counts, and so work counters, reproducible.
+/// At most `HASH_LEAVES` values are visited at each of `HASH_DEPTH` levels
+/// below the root, even for shared subtrees. Arrays, strings and big integers
+/// contribute bounded samples. A hash wider than its share contributes only
+/// its kind and size. Collisions fall back to charged comparisons. Fixed
+/// hasher keys keep probe counts, and so work counters, reproducible.
 pub(crate) fn key_hash(ctx: &mut CallContext, value: &Value) -> Result<u64> {
     let mut hasher = DefaultHasher::new();
     // Times and zoned times compare as instants, so they share a kind here.
@@ -61,7 +59,7 @@ pub(crate) fn key_hash(ctx: &mut CallContext, value: &Value) -> Result<u64> {
     } else {
         discriminant(&value.0).hash(&mut hasher);
     }
-    hash_value(ctx, &mut hasher, value, true)?;
+    hash_value(ctx, &mut hasher, value, HASH_DEPTH, HASH_LEAVES)?;
     Ok(hasher.finish())
 }
 
@@ -71,7 +69,8 @@ fn hash_value(
     ctx: &mut CallContext,
     hasher: &mut DefaultHasher,
     value: &Value,
-    expand: bool,
+    levels: usize,
+    leaves: usize,
 ) -> Result<()> {
     ctx.charge(1)?;
     match &value.0 {
@@ -139,10 +138,11 @@ fn hash_value(
             let values = &array.buffer.data;
             hasher.write_u8(14);
             hasher.write_usize(values.len());
-            if expand {
-                let (head, tail) = sample(values, SAMPLE_ELEMENTS)?;
+            if levels > 0 && !values.is_empty() {
+                let (head, tail) = sample(values, SAMPLE_ELEMENTS.min(leaves))?;
+                let share = leaves / (head.len() + tail.len());
                 for value in head.iter().chain(tail) {
-                    hash_value(ctx, hasher, value, false)?;
+                    hash_value(ctx, hasher, value, levels - 1, share)?;
                 }
             }
         }
@@ -151,21 +151,40 @@ fn hash_value(
             hasher.write_u8(15);
             hasher.write_u8(u8::from(hash.object));
             hasher.write_usize(entries.len());
-            if expand && entries.len() <= HASHED_ENTRIES {
-                // Equal hashes can differ in insertion order, so entries
-                // combine commutatively. Keys are unique byte strings.
+            if levels > 0 && !entries.is_empty() && entries.len() <= leaves {
+                // Equal hashes may differ in insertion order. Give every entry
+                // the same budget and combine commutatively, visiting all or none.
+                let share = leaves / entries.len();
                 let mut sum = 0u64;
                 for (key, value) in entries {
                     let mut entry = DefaultHasher::new();
                     hash_bytes(ctx, &mut entry, key.require_bytes()?)?;
-                    hash_value(ctx, &mut entry, value, false)?;
+                    hash_value(ctx, &mut entry, value, levels - 1, share)?;
                     sum = sum.wrapping_add(entry.finish());
                 }
                 hasher.write_u64(sum);
             }
         }
-        // Identity-compared kinds share a bucket per kind rather than hash
-        // addresses, which would make probe counts vary between runs.
+        Kind::Instance(instance) => {
+            hasher.write_u8(16);
+            hasher.write_u64(instance.heap_sequence());
+        }
+        Kind::Function(function) => {
+            hasher.write_u8(17);
+            hasher.write_usize(function.index);
+            hasher.write_u64(function.environment.heap_sequence());
+        }
+        Kind::Namespace(namespace) => {
+            hasher.write_u8(18);
+            hasher.write_usize(namespace.definition.index);
+            hash_bytes(ctx, hasher, namespace.definition.name.as_bytes())?;
+            namespace
+                .environment
+                .as_ref()
+                .map(|env| env.heap_sequence())
+                .hash(hasher);
+        }
+        // Addresses would make probe counts vary between runs.
         _ => discriminant(&value.0).hash(hasher),
     }
     Ok(())
@@ -197,12 +216,15 @@ fn hash_bytes(ctx: &mut CallContext, hasher: &mut DefaultHasher, bytes: &[u8]) -
     Ok(())
 }
 
-/// Splits a slice into at most `count` leading and `count` trailing items.
+/// Samples up to `count` items, taking the extra item from the head when odd.
 fn sample<T>(items: &[T], count: usize) -> Access<(&[T], &[T])> {
-    if items.len() <= 2 * count {
+    if items.len() <= count {
         Ok((items, &[]))
     } else {
-        Ok((items.span(0, count)?, items.tail(items.len() - count)?))
+        Ok((
+            items.span(0, count.div_ceil(2))?,
+            items.tail(items.len() - count / 2)?,
+        ))
     }
 }
 
@@ -884,6 +906,123 @@ mod tests {
         }
     }
 
+    fn assert_unique_scales_linearly(values: &[Value]) {
+        let steps = |count: usize| {
+            let mut ctx = CallContext::new(CallOptions::default());
+            let result = unique(&mut ctx, &values[..count]).unwrap();
+            assert_eq!(result.as_array().unwrap().len(), count);
+            ctx.stats().steps
+        };
+        let (small, large) = (steps(values.len() / 2), steps(values.len()));
+        assert!(large < small * 9 / 4, "{small} then {large}");
+    }
+
+    #[test]
+    fn nested_and_wide_keys_scale_linearly() {
+        let mut arrays = Vec::new();
+        let mut hashes = Vec::new();
+        let mut records = Vec::new();
+        for i in 0..1024 {
+            let nested = Value::array(vec![Value::array(vec![Value::int(i)])]);
+            arrays.push(nested.clone());
+            let inner = Value::hash(vec![(b"value".to_vec(), nested)]);
+            hashes.push(Value::hash(vec![(b"inner".to_vec(), inner)]));
+            let mut fields: Vec<_> = (0..63)
+                .map(|j| (j.to_string().into_bytes(), Value::int(j)))
+                .collect();
+            fields.push((b"id".to_vec(), Value::int(i)));
+            records.push(Value::hash(fields));
+        }
+        for keys in [arrays, hashes, records] {
+            assert_unique_scales_linearly(&keys);
+        }
+    }
+
+    #[test]
+    fn wide_hashes_ignore_insertion_order_across_the_sampling_limit() {
+        let mut ctx = CallContext::new(CallOptions::default());
+        for width in [33, HASH_LEAVES, HASH_LEAVES + 1] {
+            let mut entries: Vec<_> = (1..width)
+                .map(|i| (i.to_string().into_bytes(), Value::nil()))
+                .collect();
+            entries.push((b"id".to_vec(), Value::array(vec![Value::int(1); 64])));
+            let left = ctx.import(&Value::hash(entries.clone())).unwrap();
+            entries.reverse();
+            entries[0].1 = Value::array(vec![Value::float(1.0); 64]);
+            let right = ctx.import(&Value::hash(entries)).unwrap();
+            assert!(same_key(&mut ctx, &left, &right).unwrap());
+            assert_eq!(
+                key_hash(&mut ctx, &left).unwrap(),
+                key_hash(&mut ctx, &right).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn shared_subtrees_have_bounded_and_metered_hash_work() {
+        let mut value = Value::int(1);
+        for _ in 0..20 {
+            value = Value::array(vec![value; SAMPLE_ELEMENTS]);
+        }
+        let mut ctx = CallContext::new(CallOptions::default());
+        key_hash(&mut ctx, &value).unwrap();
+        let steps = ctx.stats().steps;
+        assert!(steps > 1 + SAMPLE_ELEMENTS as u64);
+        assert!(steps <= 1 + (HASH_DEPTH * HASH_LEAVES) as u64);
+        let mut options = CallOptions::default();
+        options.limits.steps = Some(steps - 1);
+        let mut limited = CallContext::new(options);
+        assert_eq!(
+            key_hash(&mut limited, &value).unwrap_err().kind,
+            ErrorKind::Steps
+        );
+    }
+
+    #[test]
+    fn identity_hashes_are_reproducible_and_distinguish_bindings() {
+        use crate::{exports::Function, namespace::Namespace, objects};
+
+        let code = crate::code::Code::compile("class Box; end; nil", &Default::default()).unwrap();
+        let namespace = Namespace::declared(code.program.namespaces[0].clone(), &code);
+        let run = || {
+            let mut ctx = CallContext::new(CallOptions::default());
+            let mut instances = Vec::new();
+            let mut functions = Vec::new();
+            let mut namespaces = Vec::new();
+            for _ in 0..1024 {
+                let env = objects::environment(&mut ctx).unwrap();
+                let function = Function::new(&mut ctx, code.clone(), env.clone(), 0).unwrap();
+                let bound = Namespace::with_environment(&mut ctx, &namespace, env.clone()).unwrap();
+                instances.push(Value(Kind::Instance(env)));
+                functions.push(Value(Kind::Function(function)));
+                namespaces.push(Value(Kind::Namespace(bound)));
+            }
+            [instances, functions, namespaces].map(|keys| {
+                assert_unique_scales_linearly(&keys);
+                keys.iter()
+                    .map(|key| key_hash(&mut ctx, key).unwrap())
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(run(), run());
+    }
+
+    #[test]
+    fn instance_hash_survives_collection_and_handle_changes() {
+        let mut ctx = CallContext::new(CallOptions::default());
+        // Leave a hole before the live instance for collection to fill.
+        drop(crate::objects::environment(&mut ctx).unwrap());
+        let instance = crate::objects::environment(&mut ctx).unwrap();
+        let external = Value(Kind::Instance(instance.clone()));
+        let before = key_hash(&mut ctx, &external).unwrap();
+        for _ in 0..64 {
+            drop(crate::objects::environment(&mut ctx).unwrap());
+        }
+        let internal = Value(Kind::Instance(crate::objects::unroot(&instance).unwrap()));
+        assert!(same_key(&mut ctx, &external, &internal).unwrap());
+        assert_eq!(before, key_hash(&mut ctx, &internal).unwrap());
+    }
+
     #[test]
     fn index_storage_is_reserved_and_released() {
         let values = (0..4096).map(Value::int).collect::<Vec<_>>();
@@ -896,14 +1035,7 @@ mod tests {
         drop(result);
         assert_eq!(ctx.stats().retained_memory_bytes, 0);
 
-        let mut ctx = CallContext::new(CallOptions::default());
-        let steps = |ctx: &mut CallContext, count: usize| {
-            let before = ctx.stats().steps;
-            unique(ctx, &values[..count]).unwrap();
-            ctx.stats().steps - before
-        };
-        let (small, large) = (steps(&mut ctx, 2048), steps(&mut ctx, 4096));
-        assert!(large < small * 9 / 4, "{small} then {large}");
+        assert_unique_scales_linearly(&values);
     }
 
     #[test]
