@@ -130,14 +130,18 @@ pub(crate) fn fetch(ctx: &mut CallContext, value: &Value, args: &[Value]) -> Res
     }
     if let Kind::Array(array) = &value.0 {
         // The lookup accepted the index, so it converts.
-        let index = integer(key)?;
-        let length = array.len() as i128;
-        return Err(argument(&format!(
-            "array.fetch index {index} outside of array bounds: {}...{length}",
-            -length
-        )));
+        return Err(fetch_bounds(integer(key)?, array.len()));
     }
     Err(missing_key(ctx, "hash.fetch", key)?)
+}
+
+/// Reports a missing array element for a fetch without a default.
+pub(crate) fn fetch_bounds(index: i64, length: usize) -> Error {
+    let length = length as i128;
+    argument(&format!(
+        "array.fetch index {index} outside of array bounds: {}...{length}",
+        -length
+    ))
 }
 
 /// Follows successive selectors through arrays and hashes.

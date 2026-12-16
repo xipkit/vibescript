@@ -291,3 +291,55 @@ fn snapshot_limits_latch_and_release_partial_graphs_without_changing_sources() {
         Some(0)
     );
 }
+
+#[test]
+fn slot_element_roots_only_the_selected_subtree_until_release() {
+    let mut ctx = CallContext::new(CallOptions::default());
+    let holder = environment(&mut ctx).unwrap();
+    let selected = environment(&mut ctx).unwrap();
+    let sibling = environment(&mut ctx).unwrap();
+    set(&mut ctx, &selected, "v", &Value::int(7)).unwrap();
+    let first = selected.identity.clone();
+    let second = sibling.identity.clone();
+    let nested = ctx.array(&[Value(Kind::Instance(selected))]).unwrap();
+    let array = ctx
+        .array(&[nested, Value(Kind::Instance(sibling))])
+        .unwrap();
+    set(&mut ctx, &holder, "items", &array).unwrap();
+    drop(array);
+    let roots = || {
+        (
+            first.roots.load(Ordering::Relaxed),
+            second.roots.load(Ordering::Relaxed),
+        )
+    };
+    assert_eq!(roots(), (0, 0));
+
+    let Some(ArrayElement::Found(row)) = slot_element(&mut ctx, &holder, 0, -2).unwrap() else {
+        panic!("expected the first row");
+    };
+    assert_eq!(roots(), (1, 0));
+    let whole = get_slot(&mut ctx, &holder, 0).unwrap();
+    assert_eq!(roots(), (2, 1));
+    drop(whole);
+    assert_eq!(roots(), (1, 0));
+
+    let snapshot = ctx.snapshot(&row).unwrap();
+    let heap = holder.heap().unwrap();
+    drop(holder);
+    collect(&mut ctx, &heap, false).unwrap();
+    let original = instance(&row.as_array().unwrap()[0]);
+    let copy = instance(&snapshot.as_array().unwrap()[0]);
+    assert!(Arc::ptr_eq(&original.identity, &first));
+    assert!(!original.same(copy));
+    set(&mut ctx, original, "v", &Value::int(9)).unwrap();
+    assert_eq!(
+        field(&mut ctx, copy, "v").unwrap().unwrap().as_int(),
+        Some(7)
+    );
+    drop((row, snapshot));
+    assert_eq!(roots(), (0, 0));
+    drop((first, second, heap));
+    finish(&mut ctx).unwrap();
+    assert_eq!(ctx.stats().retained_memory_bytes, 0);
+}

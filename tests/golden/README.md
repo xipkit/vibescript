@@ -184,6 +184,10 @@ The [differential tests](../../docs/checker-diff.md), extended to hosts, nested 
 
 ## Counter log
 
+- Select a single array element before promoting an instance field for a
+  direct integer lookup. Against `4746ff56`, `safe_index_result_0` through
+  `safe_index_result_4` and `safe_native_6` charge one to three fewer steps.
+  Applied only those six deltas. Peak and retained bytes are unchanged.
 - Mutate uniquely-owned arrays in place in `Array#fill` and `Array#insert`
   (delegating end-inserts to `push_capacity` and reusing front slack on
   prepend) and add a `head: usize` offset to `Heap<Value>` (`size_of` 64 → 72

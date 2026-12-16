@@ -33,6 +33,8 @@ mod capabilities;
 mod checked_tests;
 mod dispatch;
 mod execution;
+#[cfg(test)]
+mod field_tests;
 mod file_bindings;
 #[cfg(test)]
 mod file_bindings_tests;

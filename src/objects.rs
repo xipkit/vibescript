@@ -760,6 +760,36 @@ pub(crate) fn get_slot(
     })
 }
 
+pub(crate) enum ArrayElement {
+    Found(Value),
+    Missing(usize),
+}
+
+/// Selects under the heap lock and promotes only the selected subtree. A
+/// non-array declines without charging so ordinary receiver dispatch can run.
+pub(crate) fn slot_element(
+    ctx: &mut CallContext,
+    instance: &Arc<Instance>,
+    slot: usize,
+    index: i64,
+) -> Result<Option<ArrayElement>> {
+    let heap = instance.heap()?;
+    heap.with(|data| {
+        let Some(field @ Value(Kind::Array(array))) = data.fields(instance)?.get(slot) else {
+            return Ok(None);
+        };
+        ctx.charge(1)?;
+        nesting(ctx, field.depth())?;
+        let Some(value) = crate::ops::normalized(index, array.len()).and_then(|i| array.get(i))
+        else {
+            return Ok(Some(ArrayElement::Missing(array.len())));
+        };
+        let value = value.clone();
+        let value = data.map(ctx, &heap, &value, false)?.unwrap_or(value);
+        Ok(Some(ArrayElement::Found(value)))
+    })
+}
+
 /// Addresses a compiler-selected field, preserving first-write order.
 pub(crate) fn address_slot(
     ctx: &mut CallContext,
