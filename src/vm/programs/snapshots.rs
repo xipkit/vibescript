@@ -36,7 +36,7 @@ impl Walk {
     fn next(&mut self, ctx: &mut CallContext) -> Result<Option<Source>> {
         while let Some(value) = self.values.data.pop() {
             ctx.charge(1)?;
-            if !self.visited.first(ctx, &value)? {
+            if value.summary().immutable() || !self.visited.first(ctx, &value)? {
                 continue;
             }
             match value.0 {

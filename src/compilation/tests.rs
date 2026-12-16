@@ -452,7 +452,7 @@ fn compiled_builtin_namespaces_retain_sorted_unique_members_without_the_budget()
         let crate::value::Kind::Hash(hash) = &value.0 else {
             panic!("expected namespace {name}")
         };
-        assert!(hash.object);
+        assert!(hash.is_object());
         assert_eq!(hash.depth, 1);
         let fields = &hash.buffer.data;
         assert_eq!(fields.len(), members.len());

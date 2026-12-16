@@ -14,6 +14,8 @@ pub(crate) mod destroy;
 mod import;
 mod plain;
 mod render;
+mod summary;
+pub(crate) use summary::Summary;
 
 /// An element type whose nested containers can be destroyed without deep recursion.
 ///
@@ -34,6 +36,7 @@ impl Element for Value {
 pub(crate) struct Heap<T: Element> {
     buffer: ContainerBuffer<T>,
     head: usize,
+    summary: Summary,
     depth: u16,
     /// How many elements sit at `depth - 1`, so overwriting one of them
     /// with a shallower value only rescans for a new maximum when the last
@@ -103,7 +106,7 @@ impl<T: Element> Heap<T> {
     }
 
     #[inline]
-    pub(crate) fn as_mut_slice(&mut self) -> &mut [T] {
+    fn as_mut_slice(&mut self) -> &mut [T] {
         self.buffer.data.get_mut(self.head..).unwrap_or(&mut [])
     }
 
@@ -130,7 +133,7 @@ impl<T: Element> Heap<T> {
 
     #[inline]
     #[track_caller]
-    pub(crate) fn at_mut(&mut self, index: usize) -> crate::checked::Access<&mut T> {
+    fn at_mut(&mut self, index: usize) -> crate::checked::Access<&mut T> {
         self.as_mut_slice().at_mut(index)
     }
 
@@ -184,6 +187,7 @@ impl<T: Element> Heap<T> {
         buffer: Buffer<T>,
         depth: usize,
         at_max: usize,
+        summary: Summary,
     ) -> Result<Arc<Self>> {
         if depth > ctx.depth_limit() {
             return ctx.guard(ErrorKind::Recursion, "value nesting too deep");
@@ -194,16 +198,18 @@ impl<T: Element> Heap<T> {
         Ok(Arc::new(Self {
             buffer,
             head: 0,
+            summary,
             depth,
             at_max,
             drop_parent: None,
         }))
     }
-    fn untracked(data: Vec<T>, depth: usize, at_max: usize) -> Arc<Self> {
+    fn untracked(data: Vec<T>, depth: usize, at_max: usize, summary: Summary) -> Arc<Self> {
         let (depth, at_max) = pack_depth_count(depth, at_max);
         Arc::new(Self {
             buffer: ContainerBuffer::untracked(data),
             head: 0,
+            summary,
             depth,
             at_max,
             drop_parent: None,
@@ -215,11 +221,29 @@ impl<T: Element + Clone> Heap<T> {
     fn copy_with_capacity(&self, ctx: &mut CallContext, capacity: usize) -> Result<Arc<Self>> {
         let mut buffer = Buffer::with_capacity(ctx, capacity)?;
         buffer.extend(ctx, self.as_slice())?;
-        Self::new(ctx, buffer, usize::from(self.depth), self.at_max as usize)
+        Self::new(
+            ctx,
+            buffer,
+            usize::from(self.depth),
+            self.at_max as usize,
+            self.summary,
+        )
     }
 }
 
 impl Heap<Value> {
+    /// Stores a child without changing the depth bookkeeping of a detached path.
+    pub(crate) fn replace_child(
+        &mut self,
+        slot: usize,
+        value: Value,
+    ) -> crate::checked::Access<()> {
+        let summary = self.summary.including(&value);
+        *self.at_mut(slot)? = value;
+        self.summary = summary;
+        Ok(())
+    }
+
     pub(crate) fn may_need_depth_rescan(&self, child_depth: usize) -> bool {
         let heap_depth = usize::from(self.depth);
         child_depth + 1 == heap_depth && !can_decrement_depth_count(self.at_max as usize)
@@ -292,7 +316,7 @@ impl Heap<Value> {
             }
             (depth, at_max)
         };
-        *self.at_mut(slot)? = value;
+        self.replace_child(slot, value)?;
         (self.depth, self.at_max) = pack_depth_count(depth, at_max);
         Ok(())
     }
@@ -466,8 +490,13 @@ impl Value {
     /// Creates a caller-owned array.
     pub fn array(values: Vec<Value>) -> Self {
         let depth = 1 + values.iter().map(Self::depth).max().unwrap_or(0);
-        let at_max = values.iter().filter(|v| v.depth() + 1 == depth).count();
-        Self(Kind::Array(Heap::untracked(values, depth, at_max)))
+        let mut summary = Summary::PLAIN;
+        let mut at_max = 0;
+        for value in &values {
+            summary = summary.including(value);
+            at_max += usize::from(value.depth() + 1 == depth);
+        }
+        Self(Kind::Array(Heap::untracked(values, depth, at_max, summary)))
     }
     /// Creates a caller-owned insertion-ordered hash with string keys, replacing duplicate values.
     pub fn hash(entries: Vec<(Vec<u8>, Value)>) -> Self {
@@ -497,7 +526,7 @@ impl Value {
     /// descriptors. Imports and script mutations follow ordinary value semantics.
     pub fn object(entries: Vec<(Vec<u8>, Value)>) -> Self {
         let mut hash = Self::hash_data(entries);
-        hash.object = true;
+        hash.set_object(true);
         Self(Kind::Hash(Arc::new(hash)))
     }
     /// Returns an integer when this value fits the compact signed 64-bit representation.
@@ -633,7 +662,7 @@ impl Value {
             Kind::Bytes(_) => "string",
             Kind::Symbol(_) => "symbol",
             Kind::Array(_) => "array",
-            Kind::Hash(ref hash) if hash.object => "object",
+            Kind::Hash(ref hash) if hash.is_object() => "object",
             Kind::Hash(_) => "hash",
             Kind::Range(_) => "range",
         }
@@ -773,23 +802,22 @@ impl Value {
     }
     pub(crate) fn from_array(ctx: &mut CallContext, values: Buffer<Value>) -> Result<Self> {
         ctx.charge_each(values.data.len() as u64)?;
-        // The elements are already charged; only the fold for the depth
-        // maximum and its count runs here.
-        let (depth, at_max) = {
-            let mut depth = 1;
-            let mut at_max = 0;
-            for value in &values.data {
-                let child = value.depth() + 1;
-                if child > depth {
-                    depth = child;
-                    at_max = 1;
-                } else if child == depth && depth > 1 {
-                    at_max += 1;
-                }
+        let mut depth = 1;
+        let mut at_max = 0;
+        let mut summary = Summary::PLAIN;
+        for value in &values.data {
+            summary = summary.including(value);
+            let child = value.depth() + 1;
+            if child > depth {
+                depth = child;
+                at_max = 1;
+            } else if child == depth && depth > 1 {
+                at_max += 1;
             }
-            (depth, at_max)
-        };
-        Ok(Self(Kind::Array(Heap::new(ctx, values, depth, at_max)?)))
+        }
+        Ok(Self(Kind::Array(Heap::new(
+            ctx, values, depth, at_max, summary,
+        )?)))
     }
     pub(crate) fn from_hash(ctx: &mut CallContext, hash: Hash) -> Result<Self> {
         Ok(Self(Kind::Hash(hash.into_arc(ctx)?)))
@@ -841,8 +869,10 @@ impl Value {
         };
         let mut depth = usize::from(heap.depth);
         let mut at_max = heap.at_max as usize;
+        let mut summary = heap.summary;
         for value in values {
             ctx.charge(1)?;
+            summary = summary.including(value);
             let child = value.depth() + 1;
             if child > depth {
                 depth = child;
@@ -865,10 +895,11 @@ impl Value {
                     writable.buffer.data.truncate(raw_len);
                     return Err(error);
                 }
+                writable.summary = summary;
                 (writable.depth, writable.at_max) = pack_depth_count(depth, at_max);
                 return Ok(());
             }
-            Self::push_capacity_slow(heap, ctx, values, remaining, depth, at_max)?;
+            Self::push_capacity_slow(heap, ctx, values, remaining, depth, at_max, summary)?;
         }
         Ok(())
     }
@@ -882,6 +913,7 @@ impl Value {
         remaining: usize,
         depth: usize,
         at_max: usize,
+        summary: Summary,
     ) -> Result<()> {
         let original_len = heap.len();
         let Some(capacity) = original_len.checked_add(values.len()) else {
@@ -960,6 +992,7 @@ impl Value {
             writable.buffer.data.truncate(raw_before_extend);
             return Err(error);
         }
+        writable.summary = summary;
         (writable.depth, writable.at_max) = pack_depth_count(depth, at_max);
         if let Some(copy) = copy {
             *heap = copy;
@@ -990,8 +1023,10 @@ impl Value {
         };
         let mut depth = usize::from(heap.depth);
         let mut at_max = heap.at_max as usize;
+        let mut summary = heap.summary;
         for value in values {
             ctx.charge(1)?;
+            summary = summary.including(value);
             let child = value.depth() + 1;
             if child > depth {
                 depth = child;
@@ -1011,7 +1046,7 @@ impl Value {
             out.extend(ctx, heap.span(0, at)?)?;
             out.extend(ctx, values)?;
             out.extend(ctx, heap.tail(at)?)?;
-            *heap = Heap::new(ctx, out, depth, at_max)?;
+            *heap = Heap::new(ctx, out, depth, at_max, summary)?;
             return Ok(());
         }
         let writable =
@@ -1029,6 +1064,7 @@ impl Value {
                 *slot = value.clone();
             }
             writable.head = new_head;
+            writable.summary = summary;
             (writable.depth, writable.at_max) = pack_depth_count(depth, at_max);
             return Ok(());
         }
@@ -1085,6 +1121,7 @@ impl Value {
                 .span_mut(at, new_len)?
                 .rotate_right(values.len());
         }
+        writable.summary = summary;
         (writable.depth, writable.at_max) = pack_depth_count(depth, at_max);
         Ok(())
     }
@@ -1110,6 +1147,7 @@ impl Value {
         let fill_len = end - start;
         let full = start == 0 && end == len;
         let heap_depth = usize::from(heap.depth);
+        let summary = if full { Summary::PLAIN } else { heap.summary }.including(value);
         let (new_depth, new_at_max) = if full {
             (new, if new > 1 { len } else { 0 })
         } else if new > heap_depth {
@@ -1180,7 +1218,9 @@ impl Value {
                 remaining -= count;
             }
             out.extend(ctx, heap.span(end, len)?)?;
-            let updated = Self(Kind::Array(Heap::new(ctx, out, new_depth, new_at_max)?));
+            let updated = Self(Kind::Array(Heap::new(
+                ctx, out, new_depth, new_at_max, summary,
+            )?));
             ctx.replace_value(self, updated);
             return Ok(());
         }
@@ -1192,6 +1232,7 @@ impl Value {
         for slot in writable.as_mut_slice().span_mut(start, end)? {
             *slot = value.clone();
         }
+        writable.summary = summary;
         (writable.depth, writable.at_max) = pack_depth_count(new_depth, new_at_max);
         Ok(())
     }
@@ -1326,14 +1367,15 @@ impl Value {
         if Arc::get_mut(heap).is_none() || (ctx.preserve_on_depth_drop() && depth < heap_depth) {
             let mut buffer = Buffer::with_capacity(ctx, len)?;
             buffer.extend(ctx, heap.as_slice())?;
+            let summary = heap.summary.including(&value);
             *buffer.at_mut(index)? = value;
-            let updated = Self(Kind::Array(Heap::new(ctx, buffer, depth, at_max)?));
+            let updated = Self(Kind::Array(Heap::new(ctx, buffer, depth, at_max, summary)?));
             ctx.replace_value(self, updated);
             return Ok(());
         }
         let writable =
             Arc::get_mut(heap).ok_or(crate::checked::violation("array must be uniquely owned"))?;
-        *writable.at_mut(index)? = value;
+        writable.replace_child(index, value)?;
         (writable.depth, writable.at_max) = pack_depth_count(depth, at_max);
         Ok(())
     }
@@ -1366,6 +1408,7 @@ impl Value {
                 Err(left) => return Ok(Err(left)),
             };
         let updated = slot.clone();
+        writable.summary = writable.summary.including(&updated);
         if new_depth > old_depth {
             let (depth, at_max) = grow_depth_count(
                 usize::from(writable.depth),

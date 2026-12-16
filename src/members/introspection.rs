@@ -58,7 +58,7 @@ pub(crate) fn applicable(
 /// that name reaches instead of a builtin member.
 pub(crate) fn field_named(ctx: &mut CallContext, name: &str, receiver: &Value) -> Result<bool> {
     if let Kind::Hash(hash) = &receiver.0
-        && hash.object
+        && hash.is_object()
         && let Some(index) = hash.find(ctx, name.as_bytes())?
     {
         return Ok(super::callable(&hash.buffer.at(index)?.1));

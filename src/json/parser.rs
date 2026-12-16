@@ -488,9 +488,7 @@ impl<'a, 'r, C: super::accounting::Context> Parser<'a, 'r, C> {
                                     .guard(ErrorKind::Recursion, "value nesting too deep");
                             }
                             out.buffer.ensure(&mut self.ctx, capacity)?;
-                            out.buffer.data.push((std::mem::take(key), value));
-                            let at_max = usize::from(depth > 1);
-                            out.set_depth_count(depth, at_max);
+                            out.push_first(std::mem::take(key), value);
                         } else {
                             let outcome =
                                 out.insert_replacing(&mut self.ctx, std::mem::take(key), value)?;

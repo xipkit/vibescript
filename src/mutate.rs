@@ -83,7 +83,7 @@ pub(crate) fn call(
                 return Err(argument("hash.clear does not take arguments"));
             }
             let mut hash = Hash::empty();
-            hash.object = original.object;
+            hash.set_object(original.is_object());
             let value = Value::from_hash(ctx, hash)?;
             ctx.replace_value(receiver, value.clone());
             Ok(value)
@@ -131,9 +131,9 @@ pub(crate) fn call(
             }
             let mut value = value.clone();
             if let Kind::Hash(hash) = &mut value.0
-                && hash.object != original.object
+                && hash.is_object() != original.is_object()
             {
-                Hash::make_mut(ctx, hash)?.object = original.object;
+                Hash::make_mut(ctx, hash)?.set_object(original.is_object());
             }
             ctx.replace_value(receiver, value.clone());
             Ok(value)

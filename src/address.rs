@@ -52,7 +52,7 @@ impl Hop {
                 if precharge_writeback {
                     ctx.charge(1)?;
                 }
-                *array.at_mut(index)? = Value::nil();
+                array.replace_child(index, Value::nil())?;
                 index
             }
             Kind::Hash(hash) if !hash.tag.protected() => {
@@ -68,7 +68,7 @@ impl Hop {
                     ctx.charge(1)?;
                     hash.charge_lookup_for_update(ctx, key)?;
                 }
-                hash.buffer.at_mut(index)?.1 = Value::nil();
+                hash.replace_child(index, Value::nil())?;
                 index
             }
             _ => return Ok(None),
@@ -84,17 +84,17 @@ impl Hop {
         use std::sync::Arc;
         match &mut self.container.0 {
             Kind::Array(array) => {
-                if let Some(array) = Arc::get_mut(array)
-                    && let Ok(slot_ref) = array.at_mut(slot)
-                {
-                    *slot_ref = child;
+                if let Some(array) = Arc::get_mut(array) {
+                    let Ok(()) = array.replace_child(slot, child) else {
+                        return;
+                    };
                 }
             }
             Kind::Hash(hash) => {
-                if let Some(hash) = Arc::get_mut(hash)
-                    && let Ok(entry) = hash.buffer.at_mut(slot)
-                {
-                    entry.1 = child;
+                if let Some(hash) = Arc::get_mut(hash) {
+                    let Ok(()) = hash.replace_child(slot, child) else {
+                        return;
+                    };
                 }
             }
             _ => {}
@@ -222,14 +222,11 @@ impl Bindings<'_> {
             Root::Local(slot) => *self.locals.at_mut(*slot)? = value,
             Root::Global(slot) => *self.globals.at_mut(*slot)? = value,
             Root::Binding(slot) => self.bindings.at_mut(*slot)?.1 = value.unwrap_or_default(),
-            Root::Field(module, field) => {
-                self.namespaces
-                    .at_mut(*module)?
-                    .fields
-                    .buffer
-                    .at_mut(*field)?
-                    .1 = value.unwrap_or_default()
-            }
+            Root::Field(module, field) => self
+                .namespaces
+                .at_mut(*module)?
+                .fields
+                .replace_child(*field, value.unwrap_or_default())?,
             Root::Object(instance, field) | Root::Environment(instance, field) => {
                 crate::objects::set_slot(ctx, instance, *field, value.unwrap_or_default())?
             }
@@ -449,9 +446,7 @@ fn take_root(
                 .namespaces
                 .at_mut(*module)?
                 .fields
-                .buffer
-                .at_mut(*field)?
-                .1 = Value::nil();
+                .replace_child(*field, Value::nil())?;
             Ok(Some(TakenRoot::Direct))
         }
         Root::Object(instance, field) | Root::Environment(instance, field) => Ok(
@@ -482,10 +477,10 @@ fn restore_root(bindings: &mut Bindings<'_>, root: &Root, taken: Option<TakenRoo
             }
         }
         (Root::Field(module, field), TakenRoot::Direct) => {
-            if let Ok(state) = bindings.namespaces.at_mut(*module)
-                && let Ok(entry) = state.fields.buffer.at_mut(*field)
-            {
-                entry.1 = value;
+            if let Ok(state) = bindings.namespaces.at_mut(*module) {
+                let Ok(()) = state.fields.replace_child(*field, value) else {
+                    return;
+                };
             }
         }
         (
@@ -663,7 +658,7 @@ impl Addresses {
         let stored = if single
             && !nil
             && (matches!(top.value.0, Kind::Array(_))
-                || matches!(&top.value.0, Kind::Hash(hash) if !hash.object))
+                || matches!(&top.value.0, Kind::Hash(hash) if !hash.is_object()))
         {
             true
         } else if let Some(key) = single_arg.filter(|_| top.root.is_some() || (nil && single)) {

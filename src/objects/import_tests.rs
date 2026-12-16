@@ -35,7 +35,7 @@ fn graph(count: usize) -> (CallContext, Arc<Instance>) {
             .unwrap();
         hash.insert(&mut source, Value::bytes("again"), next)
             .unwrap();
-        hash.object = true;
+        hash.set_object(true);
         hash.tag = crate::hash::Tag::Match;
         let hash = Value::from_hash(&mut source, hash).unwrap();
         set(
@@ -58,7 +58,7 @@ fn next(ctx: &mut CallContext, node: &Arc<Instance>) -> Arc<Instance> {
     let Kind::Hash(hash) = &links.as_array().unwrap()[0].0 else {
         panic!("hash")
     };
-    assert!(hash.object);
+    assert!(hash.is_object());
     assert_eq!(hash.tag, crate::hash::Tag::Match);
     let Kind::Instance(first) = &hash.buffer.data[0].1.0 else {
         panic!("instance")
