@@ -17,11 +17,10 @@ import subprocess
 import sys
 import tempfile
 
-ROOT = Path(__file__).resolve().parents[1]
+from wasi_tools import ROOT, TOOLCHAIN, WASMTIME
+
 WITNESS = ROOT / "tests/platforms/wasi"
 TARGET = "wasm32-wasip1"
-TOOLCHAIN = ROOT / ".cache/toolchains/rust-1.98.1-wasi/install"
-WASMTIME = ROOT / ".cache/toolchains/wasmtime-v48.0.2/wasmtime-v48.0.2-aarch64-macos/wasmtime"
 # Node refuses to create the link targeting "../../outside/file.vibe"
 # and resolves children by path after their directory has been renamed.
 NODE_SKIPS = [
