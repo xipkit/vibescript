@@ -184,10 +184,13 @@ The [differential tests](../../docs/checker-diff.md), extended to hosts, nested 
 
 ## Counter log
 
-- Select a single array element before promoting an instance field for a
-  direct integer lookup. Against `4746ff56`, `safe_index_result_0` through
-  `safe_index_result_4` and `safe_native_6` charge one to three fewer steps.
-  Applied only those six deltas. Peak and retained bytes are unchanged.
+- Skip object mapping, marking, export checks and snapshot walks when the
+  container summary proves the work unnecessary. Against `4746ff56`, 365
+  stable cases charge fewer steps and 211 use fewer peak bytes. Neither
+  counter increases and retained bytes are unchanged. Applied the 369
+  measured deltas only (195 conformance, 136 language, 14 compatibility,
+  24 replay), preserving existing offsets and observations. Replay cases
+  `call222` and `call225` reach the same 40,000-step limit later in the script.
 - Mutate uniquely-owned arrays in place in `Array#fill` and `Array#insert`
   (delegating end-inserts to `push_capacity` and reusing front slack on
   prepend) and add a `head: usize` offset to `Heap<Value>` (`size_of` 64 → 72

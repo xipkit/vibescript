@@ -70,7 +70,7 @@ impl<'a> Frame<'a> {
                     }
                 }
                 let mut hash = Hash::from_entries(ctx, out)?;
-                hash.object = source.object;
+                hash.set_object(source.is_object());
                 hash.tag = source.tag;
                 Value::from_hash(ctx, hash)
             }
@@ -222,9 +222,13 @@ impl CallContext {
         rooted: bool,
         frames: &mut Buffer<Frame<'a>>,
     ) -> Result<Option<Value>> {
+        // A rooted copy must rebind environments and instances even inside
+        // containers owned by this call. Immutable subtrees can share storage.
+        let can_share =
+            || !rooted || (value.summary().immutable() && value.depth() <= self.depth_limit());
         match &value.0 {
             Kind::Array(heap) => {
-                if !rooted && heap.owned_by(self) {
+                if heap.owned_by(self) && can_share() {
                     return Ok(Some(value.clone()));
                 }
                 let out = Buffer::with_capacity(self, heap.len())?;
@@ -232,7 +236,7 @@ impl CallContext {
                 Ok(None)
             }
             Kind::Hash(hash) => {
-                if !rooted && hash.buffer.owned_by(self) {
+                if hash.buffer.owned_by(self) && can_share() {
                     return Ok(Some(value.clone()));
                 }
                 let out = Buffer::with_capacity(self, hash.buffer.data.len())?;

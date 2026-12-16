@@ -333,7 +333,7 @@ fn imports_copy_shared_arrays_and_hashes_once_per_walk() {
         host.as_hash().unwrap().as_ptr(),
         imported.as_hash().unwrap().as_ptr()
     );
-    assert_ne!(
+    assert_eq!(
         imported.as_hash().unwrap().as_ptr(),
         snapshot.as_hash().unwrap().as_ptr()
     );
@@ -354,7 +354,7 @@ fn imports_copy_shared_arrays_and_hashes_once_per_walk() {
 }
 
 #[test]
-fn same_budget_containers_are_shared_unless_rooted() {
+fn immutable_same_budget_containers_are_shared_even_when_rooted() {
     let mut ctx = context();
     let owned = ctx.import(&mixed_chain(5)).unwrap();
     let stats = ctx.stats();
@@ -383,11 +383,16 @@ fn same_budget_containers_are_shared_unless_rooted() {
     assert_eq!(Arc::strong_count(heap), owners);
 
     let retained = ctx.stats().retained_memory_bytes;
-    let copied = ctx.import_rooted(&owned).unwrap();
+    let shared = ctx.import_rooted(&owned).unwrap();
+    assert_eq!(array_ptr(&shared), array_ptr(&owned));
+    assert_eq!(ctx.stats().retained_memory_bytes, retained);
+    let mut other = context();
+    let copied = other.import_rooted(&owned).unwrap();
     assert_ne!(array_ptr(&copied), array_ptr(&owned));
     assert_eq!(copied.to_string(), owned.to_string());
-    assert!(ctx.stats().retained_memory_bytes > retained);
-    drop((alias, copied, owned, wrapper));
+    assert!(other.stats().retained_memory_bytes > 0);
+    drop((alias, copied, shared, owned, wrapper));
+    assert_eq!(other.stats().retained_memory_bytes, 0);
     assert_eq!(ctx.stats().retained_memory_bytes, 0);
 }
 

@@ -193,7 +193,7 @@ fn walk(ctx: &mut CallContext, value: &Value, output: &mut Output, limit: usize)
                         .ok_or(violation("protected hash must contain to_s"))?;
                     output.append(ctx, hash.buffer.at(index)?.1.require_bytes()?)?;
                 }
-                Kind::Hash(hash) if hash.object => output.append(ctx, b"<object>")?,
+                Kind::Hash(hash) if hash.is_object() => output.append(ctx, b"<object>")?,
                 Kind::Hash(hash) => {
                     output.append(ctx, b"{")?;
                     stack.push(ctx, Frame::new(Entries::Hash(&hash.buffer.data), ()))?;

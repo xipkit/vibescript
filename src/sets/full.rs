@@ -68,7 +68,7 @@ impl<'a> Frame<'a> {
             }
             Kind::Hash(hash) => {
                 hasher.write_u8(15);
-                hasher.write_u8(u8::from(hash.object));
+                hasher.write_u8(u8::from(hash.is_object()));
                 hasher.write_usize(hash.buffer.data.len());
                 (
                     Children::Hash {

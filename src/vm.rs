@@ -2820,7 +2820,7 @@ impl Run {
                     }
                     let top = storage.addresses.top()?;
                     if (top.member_target
-                        && !matches!(&top.value.0, Kind::Hash(hash) if hash.object))
+                        && !matches!(&top.value.0, Kind::Hash(hash) if hash.is_object()))
                         || (!top.member_target && matches!(top.value.0, Kind::Instance(_)))
                     {
                         let value = ops::binary(ctx, "+", a, b)?;
@@ -4568,7 +4568,7 @@ fn address_store_value(
     }
     // Capability objects expose declared data through dot access;
     // ordinary hashes still require an index.
-    if top.member_target && !matches!(&top.value.0, Kind::Hash(hash) if hash.object) {
+    if top.member_target && !matches!(&top.value.0, Kind::Hash(hash) if hash.is_object()) {
         let kind = top.value.type_name();
         storage.addresses.discard()?;
         return Err(Error::new(
@@ -4939,7 +4939,7 @@ fn type_candidate(
     let Kind::Hash(namespace) = &value.0 else {
         return Ok(None);
     };
-    if !namespace.object {
+    if !namespace.is_object() {
         return Ok(None);
     }
     if let Some(index) = namespace.find(ctx, member.as_bytes())? {
@@ -6043,6 +6043,7 @@ fn build_distinct_hash(
     let base = stack.data.len() - count * 2;
     let mut buffer = Buffer::with_capacity(ctx, count)?;
     ctx.charge_each(count as u64)?;
+    let mut summary = crate::value::Summary::PLAIN;
     let mut depth = 1;
     let mut at_max = 0;
     let mut iter = stack.data.drain(base..);
@@ -6051,6 +6052,7 @@ fn build_distinct_hash(
         if !matches!(key.0, Kind::Bytes(_)) {
             return Err(violation("distinct hash key must be bytes").into());
         }
+        summary = summary.including(&value);
         let child = value.depth() + 1;
         if child > depth {
             depth = child;
@@ -6061,7 +6063,7 @@ fn build_distinct_hash(
         buffer.data.push((key, value));
     }
     drop(iter);
-    let values = Hash::from_distinct(ctx, buffer, depth, at_max)?;
+    let values = Hash::from_distinct(ctx, buffer, depth, at_max, summary)?;
     let value = Value::from_hash(ctx, values)?;
     stack.push(ctx, value)
 }

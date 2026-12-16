@@ -21,7 +21,7 @@ fn graph(ctx: &mut CallContext, count: usize) -> Value {
             .insert(ctx, Value::bytes("next"), next.clone())
             .unwrap();
         links.insert(ctx, Value::bytes("alias"), next).unwrap();
-        links.object = true;
+        links.set_object(true);
         links.tag = crate::hash::Tag::Match;
         let links = Value::from_hash(ctx, links).unwrap();
         let links = ctx.array(&[links]).unwrap();
@@ -42,7 +42,7 @@ fn next(ctx: &mut CallContext, node: &Arc<Instance>) -> Arc<Instance> {
     let Kind::Hash(links) = &links.as_array().unwrap()[0].0 else {
         panic!("hash required");
     };
-    assert!(links.object);
+    assert!(links.is_object());
     assert_eq!(links.tag, crate::hash::Tag::Match);
     let next = instance(&links.buffer.data[0].1);
     assert!(next.same(instance(&links.buffer.data[1].1)));
@@ -290,6 +290,53 @@ fn snapshot_limits_latch_and_release_partial_graphs_without_changing_sources() {
             .as_int(),
         Some(0)
     );
+}
+
+#[test]
+fn field_reads_and_marking_skip_plain_siblings_but_keep_nested_instances_alive() {
+    let mut ctx = CallContext::new(CallOptions::default());
+    let root = environment(&mut ctx).unwrap();
+    let plain = ctx.array(&vec![Value::int(1); 4096]).unwrap();
+    set(&mut ctx, &root, "items", &plain).unwrap();
+    let before = ctx.stats().steps;
+    let read = get_slot(&mut ctx, &root, 0).unwrap();
+    assert!(crate::address::same_storage(&plain, &read));
+    assert_eq!(ctx.stats().steps - before, 1);
+    let before = ctx.stats().steps;
+    let Some(ArrayElement::Found(item)) = slot_element(&mut ctx, &root, 0, 42).unwrap() else {
+        panic!("expected a plain element");
+    };
+    assert_eq!(item.as_int(), Some(1));
+    assert_eq!(ctx.stats().steps - before, 1);
+
+    let child = environment(&mut ctx).unwrap();
+    set(&mut ctx, &child, "id", &Value::int(42)).unwrap();
+    let links = Value::hash(vec![
+        (b"plain".to_vec(), plain),
+        (
+            b"node".to_vec(),
+            Value::array(vec![Value(Kind::Instance(child))]),
+        ),
+    ]);
+    set(&mut ctx, &root, "links", &links).unwrap();
+    drop(links);
+    let before = ctx.stats().steps;
+    collect(&mut ctx, &root.heap().unwrap(), false).unwrap();
+    let links = field(&mut ctx, &root, "links").unwrap().unwrap();
+    assert!(ctx.stats().steps - before < 100);
+    let node = instance(&links.as_hash().unwrap()[1].1.as_array().unwrap()[0]);
+    assert!(node.rooted());
+    assert_eq!(
+        field(&mut ctx, node, "id").unwrap().unwrap().as_int(),
+        Some(42)
+    );
+    let snapshot = ctx.snapshot(&links).unwrap();
+    let copy = instance(&snapshot.as_hash().unwrap()[1].1.as_array().unwrap()[0]);
+    assert!(!node.same(copy));
+    assert!(crate::address::same_storage(
+        &links.as_hash().unwrap()[0].1,
+        &snapshot.as_hash().unwrap()[0].1
+    ));
 }
 
 #[test]

@@ -119,9 +119,9 @@ fn open<'a>(
                 return Ok(Some(value));
             }
             let (prefix, close) = match mode {
-                Mode::Display if hash.object => return f.write_str("<object>").map(|()| None),
+                Mode::Display if hash.is_object() => return f.write_str("<object>").map(|()| None),
                 Mode::Display => ("{", "}"),
-                Mode::Debug if hash.object => ("Value(Object({", "}))"),
+                Mode::Debug if hash.is_object() => ("Value(Object({", "}))"),
                 Mode::Debug => (
                     match hash.tag {
                         Tag::None => "Value(Hash({",

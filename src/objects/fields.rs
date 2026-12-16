@@ -329,8 +329,7 @@ impl Fields {
                     ..
                 },
             ) => {
-                if let Some(entry) = named.buffer.data.get_mut(slot) {
-                    entry.1 = value;
+                if named.replace_child(slot, value).is_ok() {
                     named.depth = old_hash_depth;
                     named.at_max = old_hash_at_max;
                 }
@@ -352,7 +351,7 @@ impl Fields {
                 },
             ) => {
                 let new_depth = value.depth() + 1;
-                named.buffer.at_mut(slot)?.1 = value;
+                named.replace_child(slot, value)?;
                 let old_depth = old_value_depth + 1;
                 let current = usize::from(named.depth);
                 let depth = current.max(new_depth);

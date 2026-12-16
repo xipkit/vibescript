@@ -301,7 +301,7 @@ pub(super) fn run(
                 let receiver = receiver.ok_or(violation("member receiver must be present"))?;
                 // Only an object's fields can shadow a known hash builtin.
                 if let Kind::Hash(hash) = &receiver.0
-                    && (preparation != Preparation::HashBuiltin || hash.object)
+                    && (preparation != Preparation::HashBuiltin || hash.is_object())
                 {
                     return Ok(());
                 }
@@ -762,7 +762,7 @@ fn address_add(
     stack: &mut Buffer<Value>,
 ) -> Result<bool> {
     let address = storage.addresses.top()?;
-    if (address.member_target && !matches!(&address.value.0, Kind::Hash(hash) if hash.object))
+    if (address.member_target && !matches!(&address.value.0, Kind::Hash(hash) if hash.is_object()))
         || (!address.member_target && matches!(address.value.0, Kind::Instance(_)))
         || address.object_binding().is_some()
         || !plain_operand(stack)
@@ -902,7 +902,7 @@ fn index_literal(
     let Some(Value(Kind::Hash(hash))) = stack.data.last() else {
         return Ok(false);
     };
-    if hash.object
+    if hash.is_object()
         || hash.tag != crate::hash::Tag::None
         || (ctx.has_exports && !function.plain_value(program, frame.ip))
     {
