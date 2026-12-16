@@ -741,6 +741,7 @@ impl CallContext {
     fn check_memory_after_reclaim(&mut self, bytes: usize, limit: usize) -> Result<()> {
         self.regex_search = None;
         self.regex_captures = Buffer::empty();
+        self.entropy = None;
         if bytes > limit.saturating_sub(self.memory.used()) {
             self.regex_literals = crate::bytecode::RegexImports::empty();
         }
