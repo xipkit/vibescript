@@ -354,6 +354,8 @@ pub struct CallContext {
     pub(crate) output_writer: Option<crate::output::Writer>,
     pub(crate) error_writer: Option<crate::output::Writer>,
     pub(crate) random: Option<crate::random::Seeded>,
+    /// System entropy read ahead for unseeded draws without a random source.
+    pub(crate) entropy: Option<Box<crate::random::Pool>>,
     /// Idle buffers left by the invocation's last single regex search.
     pub(crate) regex_search: Option<crate::regex::Search>,
     /// A returned capture buffer available to the next search.
@@ -389,6 +391,7 @@ impl CallContext {
             output_writer: None,
             error_writer: None,
             random: None,
+            entropy: None,
             regex_search: None,
             regex_captures: Buffer::empty(),
             regex_literals: crate::bytecode::RegexImports::empty(),
@@ -738,6 +741,7 @@ impl CallContext {
     fn check_memory_after_reclaim(&mut self, bytes: usize, limit: usize) -> Result<()> {
         self.regex_search = None;
         self.regex_captures = Buffer::empty();
+        self.entropy = None;
         if bytes > limit.saturating_sub(self.memory.used()) {
             self.regex_literals = crate::bytecode::RegexImports::empty();
         }

@@ -1,11 +1,12 @@
 use crate::checked::Checked;
 use crate::{
     CallContext, Error, ErrorKind, Result, Value,
-    budget::Buffer,
+    budget::{Buffer, Charge},
     numeric::{to_i64, to_usize, wrapped},
     value::{Bytes, Kind},
 };
 use std::{
+    mem::size_of,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -96,7 +97,13 @@ fn read(ctx: &mut CallContext, mut output: &mut [u8]) -> Result<()> {
         let read = if let Some(reader) = &source {
             reader(ctx, output)
         } else {
-            getrandom::fill(output)
+            let pool = match ctx.entropy.take() {
+                Some(pool) => pool,
+                None => Box::new(Pool::new(ctx.reserve(size_of::<Pool>())?)),
+            };
+            ctx.entropy
+                .insert(pool)
+                .fill(output)
                 .map(|()| output.len())
                 .map_err(|error| {
                     Error::new(ErrorKind::Host, format!("entropy source failed: {error}"))
@@ -113,6 +120,46 @@ fn read(ctx: &mut CallContext, mut output: &mut [u8]) -> Result<()> {
         output = output.split_at_mut(count).1;
     }
     Ok(())
+}
+
+/// Bytes read from the operating system per refill of a [`Pool`].
+const POOL_BYTES: usize = 256;
+
+/// Operating-system entropy read ahead for one call, so unseeded draws make
+/// one system call per block rather than one per draw. The bytes are the
+/// system's own, handed out in order; each is cleared once handed out and
+/// none is shared with another call.
+pub(crate) struct Pool {
+    bytes: [u8; POOL_BYTES],
+    next: usize,
+    /// The call's charge for the pool, held for as long as it lives.
+    _charge: Option<Charge>,
+}
+
+impl Pool {
+    fn new(charge: Option<Charge>) -> Self {
+        Self {
+            bytes: [0; POOL_BYTES],
+            next: POOL_BYTES,
+            _charge: charge,
+        }
+    }
+
+    /// Fills `output` from the pool, refilling it from the system as it
+    /// runs out. A failed refill leaves the pool empty.
+    fn fill(&mut self, output: &mut [u8]) -> std::result::Result<(), getrandom::Error> {
+        for out in output {
+            if self.next >= POOL_BYTES {
+                getrandom::fill(&mut self.bytes)?;
+                self.next = 0;
+            }
+            if let Some(byte) = self.bytes.get_mut(self.next) {
+                *out = std::mem::take(byte);
+            }
+            self.next += 1;
+        }
+        Ok(())
+    }
 }
 
 fn entropy(ctx: &mut CallContext) -> Result<u64> {
@@ -383,6 +430,89 @@ mod tests {
     use super::*;
     use crate::CallOptions;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn the_pool_hands_out_each_system_byte_once_in_order() {
+        let mut pool = Pool::new(None);
+        let pattern = || (1..=u8::MAX).cycle();
+        for (byte, value) in pool.bytes.iter_mut().zip(pattern()) {
+            *byte = value;
+        }
+        pool.next = 0;
+        let mut head = [0; 8];
+        pool.fill(&mut head).unwrap();
+        assert_eq!(head, [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(pool.next, 8);
+        assert!(pool.bytes[..8].iter().all(|&byte| byte == 0));
+        let mut rest = [0; POOL_BYTES - 8];
+        pool.fill(&mut rest).unwrap();
+        assert!(
+            rest.iter()
+                .copied()
+                .eq(pattern().skip(8).take(POOL_BYTES - 8))
+        );
+        assert!(pool.bytes.iter().all(|&byte| byte == 0));
+        // The next draw refills from the system, across as many blocks as it needs.
+        let mut long = [0; 2 * POOL_BYTES + 3];
+        pool.fill(&mut long).unwrap();
+        assert_eq!(pool.next, 3);
+        assert!(long.iter().any(|&byte| byte != 0));
+        assert!(pool.bytes[..3].iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn unseeded_draws_share_one_pool_per_call_and_charge_as_before() {
+        let mut ctx = CallContext::new(CallOptions::default());
+        let mut draws = Vec::new();
+        for _ in 0..64 {
+            draws.push(entropy(&mut ctx).unwrap());
+        }
+        draws.sort_unstable();
+        draws.dedup();
+        assert_eq!(draws.len(), 64);
+        // 64 draws of 8 bytes took two blocks, the second used up.
+        assert_eq!(ctx.entropy.as_ref().unwrap().next, POOL_BYTES);
+        let steps = ctx.stats().steps;
+        let mut seeded = CallContext::new(CallOptions::default());
+        seeded.random_source = Some(Arc::new(|_, output: &mut [u8]| {
+            output.fill(7);
+            Ok(output.len())
+        }));
+        for _ in 0..64 {
+            entropy(&mut seeded).unwrap();
+        }
+        assert_eq!(seeded.stats().steps, steps);
+        assert!(seeded.entropy.is_none());
+        let other = CallContext::new(CallOptions::default());
+        assert!(other.entropy.is_none());
+    }
+
+    #[test]
+    fn the_entropy_pool_is_charged_to_the_call_for_its_lifetime() {
+        let pool = size_of::<Pool>();
+        let mut ctx = CallContext::new(CallOptions::default());
+        entropy(&mut ctx).unwrap();
+        assert_eq!(ctx.stats().retained_memory_bytes, pool);
+        entropy(&mut ctx).unwrap();
+        assert_eq!(ctx.stats().retained_memory_bytes, pool);
+        ctx.entropy = None;
+        assert_eq!(ctx.stats().retained_memory_bytes, 0);
+        let limited = |bytes| {
+            CallContext::new(CallOptions {
+                limits: crate::Limits {
+                    memory_bytes: Some(bytes),
+                    ..crate::Limits::default()
+                },
+                ..CallOptions::default()
+            })
+        };
+        let mut small = limited(pool - 1);
+        assert_eq!(entropy(&mut small).unwrap_err().kind, ErrorKind::Memory);
+        assert!(small.entropy.is_none());
+        assert_eq!(small.stats().retained_memory_bytes, 0);
+        let mut exact = limited(pool);
+        entropy(&mut exact).unwrap();
+    }
 
     #[test]
     fn stamps_increase_strictly_and_never_run_ahead_of_the_clock() {
