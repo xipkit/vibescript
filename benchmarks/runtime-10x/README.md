@@ -192,7 +192,8 @@ or bypass `try_append_in_place` and fall back to O(N²) copying:
   `Search::prepare` zeroing/DFS + `reuse_buffer` exact-capacity thrash,
   unaccelerated PikeVM + double full-text scans (`11.13 ms` on 100 KB capture
   `scan`), and literal `gsub` allocating a KMP `Buffer` on every match (`100,015`
-  allocs for 50k hits).
+  allocs for 50k hits). See the [search follow-up](regex-search.md) for
+  paired measurements on shannon and the memory cost of growing results.
 - **Uncharged O(N²) budget-bypass cliffs**
   ([src/format/render.rs:199-203](../../src/format/render.rs#L199-L203),
   [src/json/parser.rs:497-508](../../src/json/parser.rs#L497-L508),

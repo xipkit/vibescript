@@ -1,0 +1,65 @@
+[
+  {
+    "name": "regex-alternating-prefix-match-q",
+    "source": "def run -> int\n  text = \"xyzabc\"\n  first = /a{256}[0-9]+/\n  second = /xyz[a-z]+/\n  hits = 0\n  for i in 0...2000\n    hits += 1 if text.match?(first)\n    hits += 1 if text.match?(second)\n  end\n  hits\nend\n",
+    "args": [],
+    "iterations": 5,
+    "step_limit": 50000000
+  },
+  {
+    "name": "regex-alternating-anchored-match-q",
+    "source": "def run -> int\n  text = \"xyzabc\"\n  first = /\\A(?:a{1000}|[0-9]+)\\z/\n  second = /\\Axyz[a-z]+\\z/\n  hits = 0\n  for i in 0...2000\n    hits += 1 if text.match?(first)\n    hits += 1 if text.match?(second)\n  end\n  hits\nend\n",
+    "args": [],
+    "iterations": 5,
+    "step_limit": 50000000
+  },
+  {
+    "name": "regex-alternating-prefix-match-op",
+    "source": "def run -> int\n  text = \"xyzabc\"\n  first = /a{256}[0-9]+/\n  second = /xyz[a-z]+/\n  hits = 0\n  for i in 0...2000\n    hits += 1 if (text =~ first) != nil\n    hits += 1 if (text =~ second) != nil\n  end\n  hits\nend\n",
+    "args": [],
+    "iterations": 5,
+    "step_limit": 50000000
+  },
+  {
+    "name": "regex-alternating-anchored-match-op",
+    "source": "def run -> int\n  text = \"xyzabc\"\n  first = /\\A(?:a{1000}|[0-9]+)\\z/\n  second = /\\Axyz[a-z]+\\z/\n  hits = 0\n  for i in 0...2000\n    hits += 1 if (text =~ first) != nil\n    hits += 1 if (text =~ second) != nil\n  end\n  hits\nend\n",
+    "args": [],
+    "iterations": 5,
+    "step_limit": 50000000
+  },
+  {
+    "name": "gsub-multibyte-50000",
+    "source": "def run -> int\n  s = \"a::\" * 50000\n  s.gsub(\"::\", \";\").length\nend\n",
+    "args": [],
+    "iterations": 5,
+    "step_limit": 50000000
+  },
+  {
+    "name": "small-scan",
+    "source": "def run -> any\n  \"a2\".scan(/([a-z])(\\d)/).length\nend\n",
+    "args": [],
+    "iterations": 2500,
+    "step_limit": 50000000
+  },
+  {
+    "name": "small-gsub",
+    "source": "def run -> any\n  \"abc\".gsub(\"b\", \"z\")\nend\n",
+    "args": [],
+    "iterations": 2500,
+    "step_limit": 50000000
+  },
+  {
+    "name": "small-replace",
+    "source": "def run -> any\n  Regex.replace_all(\"abc\", \"(b)\", \"x$1\")\nend\n",
+    "args": [],
+    "iterations": 2500,
+    "step_limit": 50000000
+  },
+  {
+    "name": "small-match",
+    "source": "def run -> any\n  \"ab\".match?(/a[bc]/)\nend\n",
+    "args": [],
+    "iterations": 2500,
+    "step_limit": 50000000
+  }
+]
