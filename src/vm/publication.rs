@@ -67,7 +67,9 @@ pub(super) fn set_field(
                 ctx,
                 address::Bindings {
                     guard: None,
-                    recover: true,
+                    recover: crate::address::Recover::Active {
+                        locals_before: usize::MAX,
+                    },
                     locals: &mut storage.locals.data,
                     globals: &mut storage.globals.data,
                     bindings: &mut storage.bindings.buffer.data,

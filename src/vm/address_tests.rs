@@ -182,7 +182,7 @@ fn failed_assign_on_invalid_selector_count_empties_shared_stacks() {
             &mut ctx,
             address::Bindings {
                 guard: None,
-                recover: false,
+                recover: address::Recover::None,
                 locals: &mut locals,
                 globals: &mut globals,
                 bindings: &mut [],
@@ -219,7 +219,7 @@ fn failed_assign_on_invalid_selector_count_empties_shared_stacks() {
             &mut ctx,
             address::Bindings {
                 guard: None,
-                recover: false,
+                recover: address::Recover::None,
                 locals: &mut locals,
                 globals: &mut globals,
                 bindings: &mut [],
@@ -237,7 +237,7 @@ fn failed_assign_on_invalid_selector_count_empties_shared_stacks() {
             &mut ctx,
             address::Bindings {
                 guard: None,
-                recover: false,
+                recover: address::Recover::None,
                 locals: &mut locals,
                 globals: &mut globals,
                 bindings: &mut [],
@@ -287,4 +287,260 @@ acc["total"]
     }
     assert!(saw_memory_error);
     assert!(saw_success);
+}
+
+fn array_ref_count(value: &Value) -> usize {
+    match &value.0 {
+        Kind::Array(array) => std::sync::Arc::strong_count(array),
+        other => panic!("expected array value, got {other:?}"),
+    }
+}
+
+fn array_ints(value: &Value) -> Vec<i64> {
+    value
+        .as_array()
+        .expect("array value")
+        .iter()
+        .map(|item| item.as_int().expect("int element"))
+        .collect()
+}
+
+#[test]
+fn recover_guards_all_six_roots_on_error_and_allows_unobserved_locals() {
+    let source = r#"
+class Holder
+  @@class_field: array<array<int>> = [[1, 2]]
+  @item: array<array<int>>
+
+  def initialize
+    @item = [[3, 4]]
+  end
+end
+
+Holder.new
+"#;
+    let script = Engine::new().compile(source).unwrap();
+    let mut execution =
+        Execution::new(&script, "__main__", &[], &[], CallOptions::default()).unwrap();
+    let instance_val = execution
+        .run
+        .as_mut()
+        .unwrap()
+        .run(&mut execution.context)
+        .unwrap();
+    let Kind::Instance(instance) = instance_val.0 else {
+        panic!("expected instance");
+    };
+    let ctx = &mut execution.context;
+    let run = execution.run.as_mut().unwrap();
+    let namespaces = &mut run.storage.namespaces.data;
+    let (ns_idx, field_idx) = namespaces
+        .iter()
+        .enumerate()
+        .find_map(|(ns_i, state)| (!state.fields.buffer.data.is_empty()).then_some((ns_i, 0)))
+        .expect("namespace field");
+
+    let make_nested = |ctx: &mut CallContext, base: i64| {
+        let items: Vec<Value> = (0..16).map(|offset| Value::int(base + offset)).collect();
+        let inner = ctx.array(&items).unwrap();
+        ctx.array(&[inner]).unwrap()
+    };
+
+    let mut locals = vec![
+        Some(make_nested(ctx, 100)), // slot 0: guarded under locals_before = 1
+        Some(make_nested(ctx, 200)), // slot 1: unobserved under locals_before = 1
+    ];
+    let mut globals = vec![Some(make_nested(ctx, 300))];
+    let mut bindings = vec![(Value::nil(), make_nested(ctx, 400))];
+    let field_val = make_nested(ctx, 500);
+    namespaces[ns_idx].fields.buffer.data[field_idx].1 = field_val;
+    let obj_val = make_nested(ctx, 600);
+    crate::objects::set_slot(ctx, &instance, 0, obj_val).unwrap();
+
+    let make_addr = |name: &str,
+                     ctx: &mut CallContext,
+                     locals: &[Option<Value>],
+                     globals: &[Option<Value>],
+                     bindings: &[(Value, Value)],
+                     namespaces: &[crate::namespace::State]|
+     -> Address {
+        match name {
+            "local0" => Address::new(Some(0), locals[0].clone().unwrap()),
+            "global0" => Address::global(0, globals[0].clone().unwrap()),
+            "binding0" => Address::binding(0, bindings[0].1.clone()),
+            "field" => Address::field(
+                ns_idx,
+                field_idx,
+                namespaces[ns_idx].fields.buffer.data[field_idx].1.clone(),
+            ),
+            "object" => Address::object(
+                instance.clone(),
+                0,
+                crate::objects::get_slot(ctx, &instance, 0).unwrap(),
+            ),
+            "environment" => Address::object(
+                instance.clone(),
+                0,
+                crate::objects::get_slot(ctx, &instance, 0).unwrap(),
+            )
+            .in_environment()
+            .unwrap(),
+            other => panic!("unexpected root {other}"),
+        }
+    };
+
+    let guarded = address::Recover::Active { locals_before: 1 };
+    let mut addresses = address::Addresses::empty();
+    let cases: [(&str, Vec<i64>); 6] = [
+        ("local0", (100..116).collect()),
+        ("global0", (300..316).collect()),
+        ("binding0", (400..416).collect()),
+        ("field", (500..516).collect()),
+        ("object", (600..616).collect()),
+        ("environment", (600..616).collect()),
+    ];
+
+    for (name, expected) in &cases {
+        // 1. Direct apply_top keeps the root ref alive and intact on Err.
+        let addr = make_addr(name, ctx, &locals, &globals, &bindings, namespaces);
+        addresses.push(ctx, addr).unwrap();
+        let err = addresses
+            .apply_top(
+                ctx,
+                address::Bindings {
+                    guard: None,
+                    recover: guarded,
+                    locals: &mut locals,
+                    globals: &mut globals,
+                    bindings: &mut bindings,
+                    namespaces,
+                },
+                |_ctx, val| {
+                    assert_eq!(
+                        array_ref_count(&val),
+                        2,
+                        "{name} should retain root ref under Recover::Active"
+                    );
+                    Err(Error::new(ErrorKind::Argument, "simulated failure"))
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Argument);
+
+        // 2. Nested apply_top skips hop.detach on large children and keeps root + leaf intact on Err.
+        let addr = make_addr(name, ctx, &locals, &globals, &bindings, namespaces);
+        addresses.push(ctx, addr).unwrap();
+        addresses.index_top(ctx, &[Value::int(0)]).unwrap();
+        let err = addresses
+            .apply_top(
+                ctx,
+                address::Bindings {
+                    guard: None,
+                    recover: guarded,
+                    locals: &mut locals,
+                    globals: &mut globals,
+                    bindings: &mut bindings,
+                    namespaces,
+                },
+                |_ctx, leaf| {
+                    assert_eq!(
+                        array_ref_count(&leaf),
+                        2,
+                        "{name} should skip hop.detach under Recover::Active"
+                    );
+                    assert_eq!(array_ints(&leaf), *expected);
+                    Err(Error::new(ErrorKind::Argument, "nested failure"))
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Argument);
+
+        // 3. Failing nested assign_top also leaves the root container intact.
+        let addr = make_addr(name, ctx, &locals, &globals, &bindings, namespaces);
+        addresses.push(ctx, addr).unwrap();
+        addresses.index_top(ctx, &[Value::int(0)]).unwrap();
+        addresses.push_selector_top(ctx, Value::int(99)).unwrap();
+        let err = addresses
+            .assign_top(
+                ctx,
+                address::Bindings {
+                    guard: None,
+                    recover: guarded,
+                    locals: &mut locals,
+                    globals: &mut globals,
+                    bindings: &mut bindings,
+                    namespaces,
+                },
+                Value::int(999),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Argument);
+
+        let root_after = match *name {
+            "local0" => locals[0].as_ref().unwrap().clone(),
+            "global0" => globals[0].as_ref().unwrap().clone(),
+            "binding0" => bindings[0].1.clone(),
+            "field" => namespaces[ns_idx].fields.buffer.data[field_idx].1.clone(),
+            "object" | "environment" => crate::objects::get_slot(ctx, &instance, 0).unwrap(),
+            other => panic!("unexpected root {other}"),
+        };
+        assert_eq!(
+            array_ints(&root_after.as_array().unwrap()[0]),
+            *expected,
+            "{name} value must remain intact after failed updates"
+        );
+    }
+
+    // Local(1) >= locals_before is unobserved on unwind: ownership moves even under Recover::Active.
+    addresses
+        .push(ctx, Address::new(Some(1), locals[1].clone().unwrap()))
+        .unwrap();
+    addresses
+        .apply_top(
+            ctx,
+            address::Bindings {
+                guard: None,
+                recover: guarded,
+                locals: &mut locals,
+                globals: &mut globals,
+                bindings: &mut bindings,
+                namespaces,
+            },
+            |_ctx, val| {
+                assert_eq!(
+                    array_ref_count(&val),
+                    1,
+                    "Local(1) >= locals_before must move ownership under Recover::Active"
+                );
+                Ok((val.clone(), val))
+            },
+        )
+        .unwrap();
+
+    // With Recover::None, every non-local root also moves ownership for in-place updates.
+    for (name, _) in &cases {
+        let addr = make_addr(name, ctx, &locals, &globals, &bindings, namespaces);
+        addresses.push(ctx, addr).unwrap();
+        addresses
+            .apply_top(
+                ctx,
+                address::Bindings {
+                    guard: None,
+                    recover: address::Recover::None,
+                    locals: &mut locals,
+                    globals: &mut globals,
+                    bindings: &mut bindings,
+                    namespaces,
+                },
+                |_ctx, val| {
+                    assert_eq!(
+                        array_ref_count(&val),
+                        1,
+                        "{name} should move ownership under Recover::None"
+                    );
+                    Ok((val.clone(), val))
+                },
+            )
+            .unwrap();
+    }
 }
