@@ -960,18 +960,19 @@ mod tests {
             ctx.options.limits.memory_bytes = Some(limit);
 
             let max_exact_len = budget.div_ceil(2);
-            let mut ptr = bytes.data().as_ptr();
-            let mut reallocs = 0usize;
+            let mut retained = ctx.stats().retained_memory_bytes;
+            let mut resizes = 0usize;
             while bytes.data().len() < max_exact_len {
                 assert!(bytes.try_append_in_place(&mut ctx, b"x").unwrap());
-                let next_ptr = bytes.data().as_ptr();
-                if next_ptr != ptr {
-                    reallocs += 1;
-                    ptr = next_ptr;
+                let next_retained = ctx.stats().retained_memory_bytes;
+                if next_retained != retained {
+                    resizes += 1;
+                    retained = next_retained;
                 }
             }
             // Halfway clamp grows once straight to the exact-growth ceiling.
-            assert_eq!(reallocs, 1);
+            assert_eq!(resizes, 1);
+            assert_eq!(retained, Bytes::header_bytes() + max_exact_len);
             assert_eq!(bytes.data().len(), max_exact_len);
             assert!(ctx.stats().peak_memory_bytes <= limit);
 
