@@ -140,6 +140,14 @@ impl Key<'_> {
     }
 }
 
+/// Result of inserting a key-value pair into a hash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InsertOutcome {
+    Inserted,
+    ReplacedScalar,
+    ReplacedContainer,
+}
+
 #[derive(Debug)]
 pub(crate) struct Hash {
     pub buffer: ContainerBuffer<(Value, Value)>,
@@ -351,6 +359,17 @@ impl Hash {
         self.write(ctx, key, value, None)
     }
 
+    /// Stores a value and reports whether it inserted a new key, overwrote a
+    /// scalar or empty container, or overwrote a non-empty container.
+    pub(crate) fn insert_replacing(
+        &mut self,
+        ctx: &mut CallContext,
+        key: Value,
+        value: Value,
+    ) -> Result<InsertOutcome> {
+        self.insert_with_limit(ctx, Key::Value(key), value, MAX_VALUE_DEPTH, None)
+    }
+
     /// Stores a value, accounting for the original depth of a detached child.
     pub(crate) fn write(
         &mut self,
@@ -359,12 +378,15 @@ impl Hash {
         value: Value,
         detached_depth: Option<usize>,
     ) -> Result<()> {
-        self.insert_with_limit(ctx, Key::Value(key), value, MAX_VALUE_DEPTH, detached_depth)
+        let _ =
+            self.insert_with_limit(ctx, Key::Value(key), value, MAX_VALUE_DEPTH, detached_depth)?;
+        Ok(())
     }
 
     /// Stores a field without counting the internal field table as a value container.
     pub fn insert_field(&mut self, ctx: &mut CallContext, key: Value, value: Value) -> Result<()> {
-        self.insert_with_limit(ctx, Key::Value(key), value, MAX_VALUE_DEPTH + 1, None)
+        let _ = self.insert_with_limit(ctx, Key::Value(key), value, MAX_VALUE_DEPTH + 1, None)?;
+        Ok(())
     }
 
     /// Stores a field by `name`, as [`Self::insert_field`] does, copying the
@@ -375,7 +397,8 @@ impl Hash {
         name: &[u8],
         value: Value,
     ) -> Result<()> {
-        self.insert_with_limit(ctx, Key::Name(name), value, MAX_VALUE_DEPTH + 1, None)
+        let _ = self.insert_with_limit(ctx, Key::Name(name), value, MAX_VALUE_DEPTH + 1, None)?;
+        Ok(())
     }
 
     fn insert_with_limit(
@@ -385,7 +408,7 @@ impl Hash {
         value: Value,
         limit: usize,
         detached_depth: Option<usize>,
-    ) -> Result<()> {
+    ) -> Result<InsertOutcome> {
         ctx.charge(1)?;
         let hash = if self.index.is_some() || self.buffer.data.len() >= INDEX_THRESHOLD - 1 {
             hash_key(ctx, key.bytes()?)?
@@ -444,8 +467,21 @@ impl Hash {
         if depth > limit {
             return ctx.guard(ErrorKind::Recursion, "value nesting too deep");
         }
-        if let Some(i) = existing {
-            self.buffer.at_mut(i)?.1 = value;
+        let outcome = if let Some(i) = existing {
+            let slot = &mut self.buffer.at_mut(i)?.1;
+            let outcome = if matches!(
+                &slot.0,
+                crate::value::Kind::Array(array) if !array.buffer.data.is_empty()
+            ) || matches!(
+                &slot.0,
+                crate::value::Kind::Hash(hash) if !hash.buffer.data.is_empty()
+            ) {
+                InsertOutcome::ReplacedContainer
+            } else {
+                InsertOutcome::ReplacedScalar
+            };
+            *slot = value;
+            outcome
         } else {
             let Some(len) = self.buffer.data.len().checked_add(1) else {
                 return ctx.fail(ErrorKind::Memory, "hash size overflow");
@@ -473,9 +509,10 @@ impl Hash {
                 ))?;
                 *index.buckets.at_mut(slot)? = len - 1;
             }
-        }
+            InsertOutcome::Inserted
+        };
         self.set_depth_count(depth, at_max);
-        Ok(())
+        Ok(outcome)
     }
 
     /// Removes the entries at the distinct positions in `indices` in one

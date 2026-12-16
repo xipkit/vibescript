@@ -121,7 +121,7 @@ impl Failure {
 // Only the low five bits select a cache set. Multiplication by 33 leaves
 // those bits unchanged, so the original polynomial reduces to a byte XOR.
 #[inline(always)]
-fn cache_slot(bytes: &[u8]) -> usize {
+pub(super) fn cache_slot(bytes: &[u8]) -> usize {
     let mut rest = bytes;
     let mut hash = 0u32;
     while let Some((word, tail)) = rest.split_first_chunk::<4>() {
@@ -492,18 +492,21 @@ impl<'a, 'r, C: super::accounting::Context> Parser<'a, 'r, C> {
                             let at_max = usize::from(depth > 1);
                             out.set_depth_count(depth, at_max);
                         } else {
-                            let previous = out.buffer.data.len();
-                            out.insert(&mut self.ctx, std::mem::take(key), value)?;
-                            if (INDEX || RECORDS) && out.buffer.data.len() == previous {
+                            let outcome =
+                                out.insert_replacing(&mut self.ctx, std::mem::take(key), value)?;
+                            if (INDEX || RECORDS) && outcome != crate::hash::InsertOutcome::Inserted
+                            {
                                 // A duplicate can release a whole subtree. Drop
                                 // cached scalar references before the next charge
                                 // so sharing cannot retain discarded values.
                                 self.clear_strings();
-                                if RECORDS {
+                                if RECORDS
+                                    && outcome == crate::hash::InsertOutcome::ReplacedContainer
+                                {
                                     self.records
                                         .as_mut()
                                         .ok_or(violation("record parser must have sharing tables"))?
-                                        .discard_unused(self.keys.as_ref());
+                                        .discard_unused(&mut self.ctx, self.keys.as_ref())?;
                                 }
                             }
                         }

@@ -30,6 +30,10 @@ pub(super) struct Records<'a> {
     children: [Option<Child<'a>>; 4],
     names: u64,
     records: [Option<Record<'a>>; 16],
+    #[cfg(test)]
+    pub discard_calls: usize,
+    #[cfg(test)]
+    pub discard_iterations: usize,
 }
 
 impl Default for Records<'_> {
@@ -40,6 +44,10 @@ impl Default for Records<'_> {
             children: [None; 4],
             names: 0,
             records: [const { None }; 16],
+            #[cfg(test)]
+            discard_calls: 0,
+            #[cfg(test)]
+            discard_iterations: 0,
         }
     }
 }
@@ -246,42 +254,167 @@ impl<'a> Records<'a> {
         Ok(())
     }
 
+    fn field_at(&self, index: usize) -> Option<&Value> {
+        self.records
+            .get(index / FIELD_CHUNK)?
+            .as_ref()?
+            .fields
+            .get(index % FIELD_CHUNK)
+    }
+
     /// Releases names from discarded subtrees while preserving surviving sharing.
     #[cold]
-    pub fn discard_unused(&mut self, keys: Option<&[[Value; 2]; 32]>) {
+    pub fn discard_unused(
+        &mut self,
+        ctx: &mut CallContext,
+        keys: Option<&[[Value; 2]; 32]>,
+    ) -> Result<()> {
         use crate::value::Kind;
+
+        #[cfg(test)]
+        {
+            self.discard_calls += 1;
+        }
+
+        if self.names == 0 {
+            return Ok(());
+        }
 
         // All values are still private to this parser. Count its bounded cache
         // references before releasing any, so names shared across shapes are
         // removed together only when no output container owns them.
-        let mut discard = [false; 128];
+        #[derive(Clone, Copy)]
+        struct Slot {
+            ptr: usize,
+            len: usize,
+            index: usize,
+            count: usize,
+            cached: usize,
+        }
+        let mut slots = [Slot {
+            ptr: 0,
+            len: 0,
+            index: 0,
+            count: 0,
+            cached: 0,
+        }; 128];
+        let mut len = 0usize;
+        #[cfg(test)]
+        let mut iterations = 0usize;
         for (slot, record) in self.entries().enumerate() {
             for field in 0..record.fields.len() {
+                ctx.charge(1)?;
+                #[cfg(test)]
+                {
+                    iterations += 1;
+                }
                 let Some(Value(Kind::Bytes(name))) = record.fields.get(field) else {
                     continue;
                 };
                 let Some(count) = name.strong_count() else {
                     continue;
                 };
-                let same = |value: &Value| matches!(&value.0, Kind::Bytes(other) if name.same_storage(other));
-                let fields = self
-                    .entries()
-                    .flat_map(|record| {
-                        (0..record.fields.len()).filter_map(|i| record.fields.get(i))
-                    })
-                    .filter(|value| same(value))
-                    .count();
-                let cached = keys
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .filter(|value| same(value))
-                    .count();
-                if let Some(discard) = discard.get_mut(slot * FIELD_CHUNK + field) {
-                    *discard = count == fields + cached;
+                let bytes = name.data();
+                let cached = if bytes.len() <= 64 {
+                    keys.and_then(|keys| keys.get(super::parser::cache_slot(bytes)))
+                        .into_iter()
+                        .flatten()
+                        .filter(|value| {
+                            matches!(&value.0, Kind::Bytes(other) if name.same_storage(other))
+                        })
+                        .count()
+                } else {
+                    0
+                };
+                if let Some(entry) = slots.get_mut(len) {
+                    *entry = Slot {
+                        ptr: bytes.as_ptr().addr(),
+                        len: bytes.len(),
+                        index: slot * FIELD_CHUNK + field,
+                        count,
+                        cached,
+                    };
+                    len += 1;
                 }
             }
         }
+        let populated = slots.span_mut(0, len)?;
+        populated.sort_unstable_by_key(|entry| (entry.ptr, entry.len));
+        let mut discard = [false; 128];
+        let mut i = 0;
+        while i < populated.len() {
+            let first = *populated.at(i)?;
+            let key = (first.ptr, first.len);
+            let mut end = i + 1;
+            while end < populated.len() && (populated.at(end)?.ptr, populated.at(end)?.len) == key {
+                end += 1;
+            }
+            if end - i == 1 {
+                if first.count == 1 + first.cached
+                    && let Some(flag) = discard.get_mut(first.index)
+                {
+                    *flag = true;
+                }
+            } else {
+                let all_same = self.field_at(first.index).is_some_and(|first_value| {
+                    let Value(Kind::Bytes(name_a)) = first_value else {
+                        return false;
+                    };
+                    populated
+                        .get(i + 1..end)
+                        .unwrap_or_default()
+                        .iter()
+                        .all(|other| {
+                            #[cfg(test)]
+                            {
+                                iterations += 1;
+                            }
+                            matches!(
+                                self.field_at(other.index),
+                                Some(Value(Kind::Bytes(name_b))) if name_a.same_storage(name_b)
+                            )
+                        })
+                });
+                if all_same {
+                    let fields = end - i;
+                    for entry in populated.span(i, end)? {
+                        if entry.count == fields + entry.cached
+                            && let Some(flag) = discard.get_mut(entry.index)
+                        {
+                            *flag = true;
+                        }
+                    }
+                } else {
+                    for a in i..end {
+                        let entry = *populated.at(a)?;
+                        let Some(Value(Kind::Bytes(name_a))) = self.field_at(entry.index) else {
+                            continue;
+                        };
+                        let mut fields = 0usize;
+                        for b in i..end {
+                            ctx.charge(1)?;
+                            #[cfg(test)]
+                            {
+                                iterations += 1;
+                            }
+                            if let Some(Value(Kind::Bytes(name_b))) =
+                                self.field_at(populated.at(b)?.index)
+                                && name_a.same_storage(name_b)
+                            {
+                                fields += 1;
+                            }
+                        }
+                        if entry.count == fields + entry.cached
+                            && let Some(flag) = discard.get_mut(entry.index)
+                        {
+                            *flag = true;
+                        }
+                    }
+                }
+            }
+            i = end;
+        }
+        let mut names = 0u64;
         for (slot, record) in self
             .records
             .iter_mut()
@@ -295,11 +428,19 @@ impl<'a> Records<'a> {
                     .unwrap_or(false)
                 {
                     record.fields.forget(field);
+                } else if let Some(bytes) = record.fields.get(field).and_then(Value::as_bytes) {
+                    names |= name_bit(bytes);
                 }
             }
         }
+        self.names = names;
         self.ready.fill(false);
         self.children.fill(None);
+        #[cfg(test)]
+        {
+            self.discard_iterations += iterations;
+        }
+        Ok(())
     }
 
     /// Releases all names before allocating a failed document's diagnostic.
@@ -409,14 +550,18 @@ mod tests {
                     },
                     ..CallOptions::default()
                 });
-                let (value, _) = crate::json::parse_typed(
+                let (value, calls, iterations) = crate::json::parse_typed_counts(
                     &mut ctx,
                     input.as_bytes(),
                     "JSON.parse_as",
-                    Some(&ty),
+                    &ty,
                 )
                 .unwrap();
-                assert_eq!(ctx.stats().steps, before.steps);
+                assert_eq!(calls, 1);
+                assert_eq!(iterations, names.len());
+                // Overwriting a container runs discard_unused, which charges one
+                // step per inspected field table slot.
+                assert_eq!(ctx.stats().steps, before.steps + names.len() as u64);
                 assert!(ctx.stats().peak_memory_bytes <= before.peak_memory_bytes);
                 let mut encoder = CallContext::new(CallOptions::default());
                 assert_eq!(
@@ -741,6 +886,195 @@ mod tests {
                 .unwrap()
                 .as_bytes()
         );
+        drop(parsed);
+        assert_eq!(ctx.stats().retained_memory_bytes, 0);
+    }
+
+    #[test]
+    fn duplicate_scalar_keys_skip_discard_unused_and_scale_linearly() {
+        let names: Vec<_> = (0..128)
+            .map(|i| format!("field_long_name_{i:03}"))
+            .collect();
+        let name_refs: Vec<_> = names.iter().map(String::as_str).collect();
+        let ty = Type {
+            name: "array".into(),
+            nullable: false,
+            kind: TypeKind::Array(Some(Box::new(shape(&name_refs, true)))),
+        };
+        let full_row = format!(
+            "{{{}}}",
+            names
+                .iter()
+                .map(|name| format!("\"{name}\":1"))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let dup_doc = |count: usize, value: &str| {
+            let dups = vec![format!("\"{}\":{value}", names[0]); count].join(",");
+            padded(format!("[{full_row},{{{dups}}}]"))
+        };
+
+        for value in ["1", "\"scalar\"", "{}", "[]"] {
+            let input = dup_doc(200, value);
+            let mut ordinary = CallContext::new(CallOptions::default());
+            let _ = crate::json::parse(&mut ordinary, &input).unwrap();
+            let mut ctx = CallContext::new(CallOptions::default());
+            let (parsed, calls, iterations) =
+                crate::json::parse_typed_counts(&mut ctx, &input, "JSON.parse_as", &ty).unwrap();
+            assert_eq!((calls, iterations), (0, 0), "value={value}");
+            assert_eq!(ctx.stats().steps, ordinary.stats().steps, "value={value}");
+            drop(parsed);
+            assert_eq!(ctx.stats().retained_memory_bytes, 0);
+        }
+
+        let input2000 = dup_doc(2000, "1");
+        let input4000 = dup_doc(4000, "1");
+        let mut ctx2000 = CallContext::new(CallOptions::default());
+        let (parsed2000, calls2000, iters2000) =
+            crate::json::parse_typed_counts(&mut ctx2000, &input2000, "JSON.parse_as", &ty)
+                .unwrap();
+        assert_eq!((calls2000, iters2000), (0, 0));
+        let steps2000 = ctx2000.stats().steps;
+        drop(parsed2000);
+        assert_eq!(ctx2000.stats().retained_memory_bytes, 0);
+
+        let mut ctx4000 = CallContext::new(CallOptions::default());
+        let (parsed4000, calls4000, iters4000) =
+            crate::json::parse_typed_counts(&mut ctx4000, &input4000, "JSON.parse_as", &ty)
+                .unwrap();
+        assert_eq!((calls4000, iters4000), (0, 0));
+        let steps4000 = ctx4000.stats().steps;
+        drop(parsed4000);
+        assert_eq!(ctx4000.stats().retained_memory_bytes, 0);
+        assert!(
+            steps4000 <= 2 * steps2000,
+            "steps2000={steps2000}, steps4000={steps4000}"
+        );
+
+        let mut bounded = CallContext::new(CallOptions {
+            limits: crate::Limits {
+                steps: Some(steps2000 - 1),
+                ..crate::Limits::default()
+            },
+            ..CallOptions::default()
+        });
+        assert_eq!(
+            crate::json::parse_typed(&mut bounded, &input2000, "JSON.parse_as", Some(&ty))
+                .unwrap_err()
+                .kind,
+            crate::ErrorKind::Steps
+        );
+        assert_eq!(bounded.stats().retained_memory_bytes, 0);
+    }
+
+    #[test]
+    fn duplicate_container_keys_bound_and_charge_discard_unused() {
+        let names: Vec<_> = (0..128)
+            .map(|i| format!("field_long_name_{i:03}"))
+            .collect();
+        let name_refs: Vec<_> = names.iter().map(String::as_str).collect();
+        let ty = Type {
+            name: "array".into(),
+            nullable: false,
+            kind: TypeKind::Array(Some(Box::new(shape(&name_refs, true)))),
+        };
+        let full_row = format!(
+            "{{{}}}",
+            names
+                .iter()
+                .map(|name| format!("\"{name}\":1"))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let dups = [r#""box":{"x":1}"#; 20].join(",");
+        let input = padded(format!("[{full_row},{{{dups}}}]"));
+
+        let mut ordinary = CallContext::new(CallOptions::default());
+        let _ = crate::json::parse(&mut ordinary, &input).unwrap();
+        let untyped_steps = ordinary.stats().steps;
+
+        let mut ctx = CallContext::new(CallOptions::default());
+        let (parsed, calls, iterations) =
+            crate::json::parse_typed_counts(&mut ctx, &input, "JSON.parse_as", &ty).unwrap();
+        assert_eq!(calls, 19);
+        assert_eq!(iterations, 19 * 128);
+        assert_eq!(ctx.stats().steps, untyped_steps + iterations as u64);
+        drop(parsed);
+        assert_eq!(ctx.stats().retained_memory_bytes, 0);
+
+        // The untyped step budget cannot cover the extra discard_unused work,
+        // proving duplicate containers cannot bypass step accounting.
+        let mut too_tight = CallContext::new(CallOptions {
+            limits: crate::Limits {
+                steps: Some(untyped_steps),
+                ..crate::Limits::default()
+            },
+            ..CallOptions::default()
+        });
+        assert_eq!(
+            crate::json::parse_typed(&mut too_tight, &input, "JSON.parse_as", Some(&ty))
+                .unwrap_err()
+                .kind,
+            crate::ErrorKind::Steps
+        );
+        assert_eq!(too_tight.stats().retained_memory_bytes, 0);
+    }
+
+    #[test]
+    fn discard_unused_releases_shared_names_across_shapes_only_when_unowned() {
+        let shared = format!("shared_field_{}", "x".repeat(72));
+        let unique_a = format!("unique_a_{}", "y".repeat(72));
+        let unique_b = format!("unique_b_{}", "z".repeat(72));
+        let shape_a = shape(&[shared.as_str(), unique_a.as_str()], false);
+        let shape_b = shape(&[shared.as_str(), unique_b.as_str()], false);
+        let mut root = shape(&["a", "b", "padding"], false);
+        let TypeKind::Shape(fields, _) = &mut root.kind else {
+            panic!("unexpected test fixture")
+        };
+        fields[0].ty = shape_a;
+        fields[1].ty = shape_b;
+
+        // Discarding both "a" and "b" releases the shared key across both shapes
+        // before allocating the trailing padding string.
+        let both_discarded = format!(
+            r#"{{"a":{{"{shared}":1,"{unique_a}":2}},"b":{{"{shared}":3,"{unique_b}":4}},"a":{{}},"b":{{}},"padding":"{}"}}"#,
+            "x".repeat(8192)
+        );
+        let mut ordinary = CallContext::new(CallOptions::default());
+        let _ = crate::json::parse(&mut ordinary, both_discarded.as_bytes()).unwrap();
+        let before = ordinary.stats();
+        let mut ctx = CallContext::new(CallOptions {
+            limits: crate::Limits {
+                memory_bytes: Some(before.peak_memory_bytes),
+                ..crate::Limits::default()
+            },
+            ..CallOptions::default()
+        });
+        let (parsed, _) = crate::json::parse_typed(
+            &mut ctx,
+            both_discarded.as_bytes(),
+            "JSON.parse_as",
+            Some(&root),
+        )
+        .unwrap();
+        assert!(ctx.stats().peak_memory_bytes <= before.peak_memory_bytes);
+        drop(parsed);
+        assert_eq!(ctx.stats().retained_memory_bytes, 0);
+
+        // Discarding only "a" preserves the shared key owned by surviving "b",
+        // so a later "a" still shares storage with "b".
+        let one_surviving = padded(format!(
+            r#"{{"a":{{"{shared}":1,"{unique_a}":2}},"b":{{"{shared}":3,"{unique_b}":4}},"a":{{}},"a":{{"{shared}":5,"{unique_a}":6}}}}"#
+        ));
+        let mut ctx = CallContext::new(CallOptions::default());
+        let (parsed, _) =
+            crate::json::parse_typed(&mut ctx, &one_surviving, "JSON.parse_as", Some(&root))
+                .unwrap();
+        let entries = parsed.as_hash().unwrap();
+        assert_eq!(entries.len(), 2);
+        let a_shared = entries[0].1.as_hash().unwrap()[0].0.as_bytes().unwrap();
+        let b_shared = entries[1].1.as_hash().unwrap()[0].0.as_bytes().unwrap();
+        assert!(std::ptr::eq(a_shared, b_shared));
         drop(parsed);
         assert_eq!(ctx.stats().retained_memory_bytes, 0);
     }
