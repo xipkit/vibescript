@@ -88,9 +88,38 @@ impl From<usize> for Root {
     }
 }
 
+/// Whether an active `begin ... rescue` or `ensure` handler can observe a
+/// failed mutation, and which local slots belong to guarded frames.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Recover {
+    /// No active handler can observe a failed mutation.
+    None,
+    /// An active handler exists; non-local roots and local slots below
+    /// `locals_before` may still be observed on unwind.
+    Active { locals_before: usize },
+}
+
+impl Recover {
+    /// Reports whether `root` could be observed if the mutation unwinds into an
+    /// active handler.
+    pub(crate) fn guards(self, root: &Root) -> bool {
+        match self {
+            Self::None => false,
+            Self::Active { locals_before } => match root {
+                Root::Local(slot) => *slot < locals_before,
+                Root::Global(_)
+                | Root::Binding(_)
+                | Root::Field(..)
+                | Root::Object(..)
+                | Root::Environment(..) => true,
+            },
+        }
+    }
+}
+
 pub(crate) struct Bindings<'a> {
     pub guard: Option<crate::types::Prepared<'a>>,
-    pub recover: bool,
+    pub recover: Recover,
     pub locals: &'a mut [Option<Value>],
     pub globals: &'a mut [Option<Value>],
     pub bindings: &'a mut [(Value, Value)],
@@ -597,7 +626,7 @@ impl Addresses {
         };
         // A handler or type guard can observe a rejected update. Keep the binding
         // intact until publication; otherwise transfer ownership for in-place writes.
-        let can_move = bindings.guard.is_none() && !bindings.recover;
+        let can_move = bindings.guard.is_none() && !bindings.recover.guards(&root);
         if can_move {
             if let Root::Local(slot) = root
                 && path_len == 0

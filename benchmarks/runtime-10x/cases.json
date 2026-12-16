@@ -287,6 +287,13 @@
     "step_limit": 50000000
   },
   {
+    "name": "uniq-wide-2000",
+    "source": "def run -> int\n  a = (0...2000).map { |i| {id: i, k0: 0, k1: 1, k2: 2, k3: 3, k4: 4, k5: 5, k6: 6, k7: 7, k8: 8, k9: 9, k10: 10, k11: 11, k12: 12, k13: 13, k14: 14, k15: 15, k16: 16, k17: 17, k18: 18, k19: 19, k20: 20, k21: 21, k22: 22, k23: 23, k24: 24, k25: 25, k26: 26, k27: 27, k28: 28, k29: 29, k30: 30, k31: 31, k32: 32, k33: 33, k34: 34, k35: 35, k36: 36, k37: 37, k38: 38} }\n  a.uniq.length\nend\n",
+    "args": [],
+    "iterations": 1,
+    "step_limit": 50000000
+  },
+  {
     "name": "uniq-class-2000",
     "source": "class Node\n  @v: int\n  def initialize(v: int)\n    @v = v\n  end\nend\ndef run -> int\n  a = (0...2000).map { |i| Node.new(i) }\n  a.uniq.length\nend\n",
     "args": [],

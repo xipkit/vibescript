@@ -387,3 +387,33 @@ fn a_hash_argument_to_a_call_without_parentheses_is_refused_with_a_fix() {
     let value = value_of("[1].map { total: int = 2\n  total }.fetch(0)");
     assert_eq!(value.as_int(), Some(2));
 }
+
+#[test]
+fn block_argument_clearing_preserves_implicit_aliases_autosplat_and_exports() {
+    // Implicit `_1` and `it` can both read argument 0 in the same prologue.
+    assert_eq!(value_of("[10].map { _1 + it }.fetch(0)").as_int(), Some(20));
+
+    // Autosplatting a single array into multiple parameters reads every element
+    // before dropping the stack reference.
+    let value = value_of(
+        "out: array<int> = []\npairs: array<[array<int>, int]> = [[[1, 2], 3]]\npairs.each { |arr, extra| out = arr; out << extra }\nout.sum",
+    );
+    assert_eq!(value.as_int(), Some(6));
+
+    // Capabilities trigger `ctx.has_exports` and exercise the general `Op::BlockArg` path.
+    let mut engine = Engine::new();
+    engine.register("noop", |_, _| Ok(Value::nil()));
+    let script = engine
+        .compile(
+            "def run -> int\n  init: array<any> = []\n  out = (1..4).reduce(init) { |acc, i| acc << i }\n  out.length\nend",
+        )
+        .unwrap();
+    assert_eq!(
+        script
+            .call("run", &[], CallOptions::default())
+            .unwrap()
+            .value
+            .as_int(),
+        Some(4)
+    );
+}

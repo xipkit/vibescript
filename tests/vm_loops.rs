@@ -628,3 +628,64 @@ fn unused_loop_discards_previous_result_when_switching_to_string() {
     assert_eq!(outcome.value.as_int(), Some(21));
     assert!(outcome.stats.peak_memory_bytes <= limit);
 }
+
+#[test]
+fn nested_pop_and_push_pop_hysteresis_stay_linear_in_steps() {
+    let nested_pop = Engine::new()
+        .compile(
+            "def run -> int\n\
+               s: array<array<int>> = []\n\
+               for i in 0...512; s << [i]; end\n\
+               total = 0\n\
+               while s.length > 0\n\
+                 total += s.pop.as(array<int>).fetch(0)\n\
+               end\n\
+               total\n\
+             end",
+        )
+        .unwrap();
+    let flat_pop = Engine::new()
+        .compile(
+            "def run -> int\n\
+               s: array<int> = []\n\
+               for i in 0...512; s << i; end\n\
+               total = 0\n\
+               while s.length > 0\n\
+                 total += s.pop.as(int)\n\
+               end\n\
+               total\n\
+             end",
+        )
+        .unwrap();
+    let nested = nested_pop.call("run", &[], CallOptions::default()).unwrap();
+    let flat = flat_pop.call("run", &[], CallOptions::default()).unwrap();
+    assert_eq!(nested.value.as_int(), Some(512 * 511 / 2));
+    assert_eq!(flat.value.as_int(), Some(512 * 511 / 2));
+    // Without at_max tracking, nested pop takes >130k rescan steps (~6x flat at N=512).
+    assert!(
+        nested.stats.steps < flat.stats.steps * 2,
+        "nested={} flat={}",
+        nested.stats.steps,
+        flat.stats.steps
+    );
+
+    let thrash = Engine::new()
+        .compile(
+            "def run -> int\n\
+               a = (0...512).to_a\n\
+               n = 0\n\
+               while a.length >= 2\n\
+                 a.push(0)\n\
+                 a.pop\n\
+                 a.pop\n\
+                 n += 1\n\
+               end\n\
+               n\n\
+             end",
+        )
+        .unwrap();
+    let out = thrash.call("run", &[], CallOptions::default()).unwrap();
+    assert_eq!(out.value.as_int(), Some(511));
+    // Without shrink hysteresis, 511 iterations copy O(N^2) elements (>150k steps).
+    assert!(out.stats.steps < 30_000, "steps={}", out.stats.steps);
+}

@@ -33,6 +33,25 @@ impl Token {
         Ok(token)
     }
 
+    // Keep malformed bytes in a separate interval above all rune ranges.
+    const RAW: u32 = 0x110000;
+
+    fn key(self) -> u32 {
+        if self.raw {
+            Self::RAW + self.code
+        } else {
+            self.code
+        }
+    }
+
+    fn from_key(key: u32) -> Self {
+        let raw = key >= Self::RAW;
+        Self {
+            code: if raw { key - Self::RAW } else { key },
+            raw,
+        }
+    }
+
     fn encode(self, scratch: &mut [u8; 4]) -> crate::checked::Access<&[u8]> {
         if self.raw {
             scratch[0] = convert(self.code)?;
@@ -50,7 +69,7 @@ impl Token {
 struct Span {
     low: u32,
     high: u32,
-    raw: bool,
+    base: u64,
 }
 
 impl Span {
@@ -58,9 +77,90 @@ impl Span {
         u64::from(self.high - self.low) + 1
     }
 
-    fn contains(self, token: Token) -> bool {
-        self.raw == token.raw && (self.low..=self.high).contains(&token.code)
+    fn index(self, key: u32) -> u64 {
+        self.base.saturating_add(u64::from(key - self.low))
     }
+
+    fn ascii(self) -> u128 {
+        if self.low >= 128 {
+            return 0;
+        }
+        (u128::MAX << self.low) & (u128::MAX >> 127u32.saturating_sub(self.high))
+    }
+}
+
+/// Find the last span starting at or before the lookup position. Charge
+/// for the binary search and final comparison before doing either.
+fn predecessor(
+    ctx: &mut CallContext,
+    spans: &[Span],
+    before: impl Fn(&Span) -> bool,
+) -> Result<Option<Span>> {
+    if spans.is_empty() {
+        return Ok(None);
+    }
+    ctx.charge(u64::from(
+        usize::BITS - (spans.len() - 1).leading_zeros() + 1,
+    ))?;
+    let end = spans.partition_point(before);
+    Ok(spans.span(0, end)?.last().copied())
+}
+
+/// Merge disjoint runs, cutting earlier spans wherever a later one overrides
+/// them. Each half retains its original translation indices. Halving bounds
+/// the depth by the number of bits in a slice length.
+fn overlay(
+    ctx: &mut CallContext,
+    spans: &[Span],
+    out: &mut Buffer<Span>,
+    scratch: &mut Buffer<Span>,
+) -> Result<()> {
+    ctx.charge(1)?;
+    if spans.len() <= 1 {
+        return out.extend(ctx, spans);
+    }
+    let mid = spans.len() / 2;
+    let start = scratch.data.len();
+    overlay(ctx, spans.span(0, mid)?, scratch, out)?;
+    let split = scratch.data.len();
+    overlay(ctx, spans.tail(mid)?, scratch, out)?;
+    let mut earlier = scratch.data.span(start, split)?.iter().copied();
+    let mut current = earlier.next();
+    for &later in scratch.data.tail(split)? {
+        ctx.charge(1)?;
+        while let Some(old) = current {
+            if old.low > later.high {
+                break;
+            }
+            ctx.charge(1)?;
+            if old.low < later.low {
+                out.push(
+                    ctx,
+                    Span {
+                        high: old.high.min(later.low - 1),
+                        ..old
+                    },
+                )?;
+            }
+            if old.high > later.high {
+                let low = later.high + 1;
+                current = Some(Span {
+                    low,
+                    base: old.index(low),
+                    ..old
+                });
+                break;
+            }
+            current = earlier.next();
+        }
+        out.push(ctx, later)?;
+    }
+    for span in current.into_iter().chain(earlier) {
+        ctx.charge(1)?;
+        out.push(ctx, span)?;
+    }
+    scratch.data.truncate(start);
+    Ok(())
 }
 
 struct Set {
@@ -110,9 +210,9 @@ impl Set {
                 }));
             }
             let span = Span {
-                low: start.code,
-                high: end.code,
-                raw: start.raw,
+                low: start.key(),
+                high: end.key(),
+                base: set.length,
             };
             set.length = set.length.saturating_add(span.length());
             set.spans.push(ctx, span)?;
@@ -120,61 +220,177 @@ impl Set {
         Ok(set)
     }
 
-    fn matches(&self, ctx: &mut CallContext, token: Token) -> Result<bool> {
-        for span in &self.spans.data {
-            ctx.charge(1)?;
-            if span.contains(token) {
-                return Ok(!self.complement);
-            }
-        }
-        Ok(self.complement)
-    }
-
-    fn index(&self, ctx: &mut CallContext, token: Token) -> Result<Option<u64>> {
+    /// Resolve each ASCII character once. Later spans override earlier ones.
+    fn translate_ascii(
+        &self,
+        ctx: &mut CallContext,
+        to: &Set,
+        translations: &mut [Option<Token>; 128],
+    ) -> Result<()> {
         if self.complement {
-            return Ok(self.matches(ctx, token)?.then_some(u64::MAX));
+            translations.fill(to.at(ctx, u64::MAX)?);
+            return Ok(());
         }
-        let mut base = 0_u64;
-        let mut found = None;
-        for span in &self.spans.data {
+        let mut seen = 0;
+        for &span in self.spans.data.iter().rev() {
             ctx.charge(1)?;
-            if span.contains(token) {
-                found = Some(base.saturating_add(u64::from(token.code - span.low)));
+            let mask = span.ascii();
+            let mut pending = mask & !seen;
+            seen |= mask;
+            while pending != 0 {
+                let code = pending.trailing_zeros();
+                *translations.at_mut(code as usize)? = to.at(ctx, span.index(code))?;
+                pending &= pending - 1;
             }
-            base = base.saturating_add(span.length());
         }
-        Ok(found)
+        Ok(())
     }
 
+    /// Compile membership into an ASCII bitset and disjoint non-ASCII spans.
+    fn into_source(mut self, ctx: &mut CallContext) -> Result<Source> {
+        let mut ascii = 0;
+        let mut sorted = true;
+        let mut kept = 0;
+        let mut previous = 0;
+        for i in 0..self.spans.data.len() {
+            ctx.charge(1)?;
+            let span = *self.spans.at(i)?;
+            ascii |= span.ascii();
+            if span.high >= 128 {
+                sorted &= kept == 0 || previous < span.low;
+                previous = span.high;
+                *self.spans.at_mut(kept)? = span;
+                kept += 1;
+            }
+        }
+        self.spans.data.truncate(kept);
+        if self.complement {
+            ascii = !ascii;
+        }
+        if !sorted {
+            let mut out = Buffer::empty();
+            overlay(ctx, &self.spans.data, &mut out, &mut Buffer::empty())?;
+            self.spans = out;
+        }
+        Ok(Source {
+            ascii,
+            spans: self.spans,
+            complement: self.complement,
+        })
+    }
+
+    /// Look up a replacement by its position in the original sequence.
     fn at(&self, ctx: &mut CallContext, index: u64) -> Result<Option<Token>> {
         if self.length == 0 {
             return Ok(None);
         }
-        let mut index = index.min(self.length - 1);
-        for span in &self.spans.data {
-            ctx.charge(1)?;
-            if index < span.length() {
-                return Ok(Some(Token {
-                    code: span.low + convert::<u32, _>(index)?,
-                    raw: span.raw,
-                }));
-            }
-            index -= span.length();
-        }
-        Err(crate::checked::internal(
-            "character set index is out of range",
-        ))
+        let index = index.min(self.length - 1);
+        let span = predecessor(ctx, &self.spans.data, |span| span.base <= index)?
+            .ok_or(crate::checked::violation("replacement index out of range"))?;
+        Ok(Some(Token::from_key(
+            span.low + convert::<u32, _>(index - span.base)?,
+        )))
     }
 }
 
-fn matches(ctx: &mut CallContext, sets: &[Set], token: Token) -> Result<bool> {
-    for set in sets {
-        ctx.charge(1)?;
-        if !set.matches(ctx, token)? {
-            return Ok(false);
-        }
+struct Source {
+    ascii: u128,
+    spans: Buffer<Span>,
+    complement: bool,
+}
+
+impl Source {
+    fn index(&self, ctx: &mut CallContext, token: Token) -> Result<Option<u64>> {
+        let key = token.key();
+        let found = predecessor(ctx, &self.spans.data, |span| span.low <= key)?
+            .filter(|span| key <= span.high);
+        Ok(if self.complement {
+            found.is_none().then_some(u64::MAX)
+        } else {
+            found.map(|span| span.index(key))
+        })
     }
-    Ok(true)
+}
+
+struct Pattern {
+    sources: Buffer<Source>,
+    replacement: Option<Set>,
+    ascii: u128,
+    translations: [Option<Token>; 128],
+}
+
+impl Pattern {
+    fn parse(
+        ctx: &mut CallContext,
+        name: &str,
+        operation: Operation,
+        args: &[Value],
+    ) -> Result<Self> {
+        let translate = matches!(operation, Operation::Translate);
+        let mut sources = Buffer::with_capacity(ctx, if translate { 1 } else { args.len() })?;
+        let mut ascii = u128::MAX;
+        let mut replacement = None;
+        let mut translations = [None; 128];
+        if translate {
+            let [Value(Kind::Bytes(from)), Value(Kind::Bytes(to))] = args else {
+                return Err(argument(&format!(
+                    "string.{name} character sets must be strings"
+                )));
+            };
+            let from = Set::parse(ctx, name, from.data(), true)?;
+            let to = Set::parse(ctx, name, to.data(), false)?;
+            from.translate_ascii(ctx, &to, &mut translations)?;
+            let source = from.into_source(ctx)?;
+            ascii = source.ascii;
+            sources.data.push(source);
+            replacement = Some(to);
+        } else {
+            for arg in args {
+                ctx.charge(1)?;
+                let Kind::Bytes(bytes) = &arg.0 else {
+                    return Err(argument(&format!(
+                        "string.{name} character set must be string"
+                    )));
+                };
+                let source = Set::parse(ctx, name, bytes.data(), true)?.into_source(ctx)?;
+                ascii &= source.ascii;
+                sources.data.push(source);
+            }
+        }
+        Ok(Self {
+            sources,
+            replacement,
+            ascii,
+            translations,
+        })
+    }
+
+    fn matches(&self, ctx: &mut CallContext, token: Token) -> Result<bool> {
+        if token.code < 128 {
+            return Ok(self.ascii & (1 << token.code) != 0);
+        }
+        for set in &self.sources.data {
+            ctx.charge(1)?;
+            if set.index(ctx, token)?.is_none() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn translate(&self, ctx: &mut CallContext, token: Token) -> Result<Option<Token>> {
+        if token.code < 128 {
+            if self.ascii & (1 << token.code) != 0 {
+                return Ok(*self.translations.at(token.code as usize)?);
+            }
+        } else if let Some(index) = self.sources.at(0)?.index(ctx, token)? {
+            let to = self.replacement.as_ref().ok_or(crate::checked::violation(
+                "translation needs a replacement set",
+            ))?;
+            return to.at(ctx, index);
+        }
+        Ok(Some(token))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -188,7 +404,7 @@ enum Operation {
 fn walk(
     ctx: &mut CallContext,
     operation: Operation,
-    sets: &[Set],
+    pattern: &Pattern,
     bytes: &[u8],
     mut emit: impl FnMut(&mut CallContext, &[u8]) -> Result<()>,
 ) -> Result<usize> {
@@ -200,19 +416,13 @@ fn walk(
         let token = Token::read(bytes, &mut position)?;
         let output = match operation {
             Operation::Count => {
-                count += usize::from(matches(ctx, sets, token)?);
+                count += usize::from(pattern.matches(ctx, token)?);
                 None
             }
-            Operation::Delete => (!matches(ctx, sets, token)?).then_some(token),
-            Operation::Translate => {
-                if let Some(index) = sets.at(0)?.index(ctx, token)? {
-                    sets.at(1)?.at(ctx, index)?
-                } else {
-                    Some(token)
-                }
-            }
+            Operation::Delete => (!pattern.matches(ctx, token)?).then_some(token),
+            Operation::Translate => pattern.translate(ctx, token)?,
             Operation::Squeeze => {
-                let repeated = previous == Some(token) && matches(ctx, sets, token)?;
+                let repeated = previous == Some(token) && pattern.matches(ctx, token)?;
                 previous = Some(token);
                 (!repeated).then_some(token)
             }
@@ -264,34 +474,14 @@ pub(crate) fn call(
     if block {
         return Err(argument(&format!("string.{name} does not accept a block")));
     }
-    let mut sets = Buffer::with_capacity(ctx, args.len())?;
-    for (index, arg) in args.iter().enumerate() {
-        ctx.charge(1)?;
-        let strings = || args.iter().all(|arg| matches!(arg.0, Kind::Bytes(_)));
-        if matches!(operation, Operation::Translate) && index == 0 && !strings() {
-            return Err(argument(&format!(
-                "string.{name} character sets must be strings"
-            )));
-        }
-        let Kind::Bytes(bytes) = &arg.0 else {
-            return Err(argument(&format!(
-                "string.{name} character set must be string"
-            )));
-        };
-        sets.data.push(Set::parse(
-            ctx,
-            name,
-            bytes.data(),
-            !matches!(operation, Operation::Translate) || index == 0,
-        )?);
-    }
+    let pattern = Pattern::parse(ctx, name, operation, args)?;
     if matches!(operation, Operation::Count) {
-        let count = walk(ctx, operation, &sets.data, bytes.data(), |_, _| Ok(()))?;
+        let count = walk(ctx, operation, &pattern, bytes.data(), |_, _| Ok(()))?;
         return Ok(Some(Value::int(crate::numeric::to_i64(count))));
     }
     let mut length = 0_usize;
     let mut changed = false;
-    walk(ctx, operation, &sets.data, bytes.data(), |ctx, piece| {
+    walk(ctx, operation, &pattern, bytes.data(), |ctx, piece| {
         let Some(end) = length.checked_add(piece.len()) else {
             return ctx.fail(ErrorKind::Memory, "character-set output size overflow");
         };
@@ -304,7 +494,7 @@ pub(crate) fn call(
         return Ok(Some(if bang { Value::nil() } else { receiver.clone() }));
     }
     let mut output = Buffer::with_capacity(ctx, length)?;
-    walk(ctx, operation, &sets.data, bytes.data(), |ctx, piece| {
+    walk(ctx, operation, &pattern, bytes.data(), |ctx, piece| {
         output.extend(ctx, piece)
     })?;
     Value::from_bytes(ctx, output).map(Some)
@@ -333,6 +523,52 @@ mod tests {
         assert_eq!(set.at(&mut ctx, u64::MAX).unwrap().unwrap().code, 0x10ffff);
         drop(set);
         assert_eq!(ctx.stats().retained_memory_bytes, 0);
+    }
+
+    #[test]
+    fn overlapping_ranges_use_the_last_position_in_the_unexpanded_source() {
+        let mut ctx = CallContext::new(CallOptions::default());
+        let ranges = [
+            ('x', 'Ā'),
+            ('À', 'Ö'),
+            ('~', 'È'),
+            ('Ô', 'Ü'),
+            ('y', 'z'),
+            ('É', 'Ê'),
+        ];
+        let mut from = String::new();
+        let mut expanded = Vec::new();
+        for (low, high) in ranges {
+            from.push_str(&format!("{low}-{high}"));
+            expanded.extend(low..=high);
+        }
+        let to: Vec<char> = ('0'..='9').chain('α'..='ω').chain('一'..='龥').collect();
+        let args = [Value::bytes(from), Value::bytes("0-9α-ω一-龥")];
+        let pattern = Pattern::parse(&mut ctx, "tr", Operation::Translate, &args).unwrap();
+        for ch in '\0'..='ā' {
+            let last = expanded.iter().rposition(|&c| c == ch);
+            let expected = last.map_or(ch, |index| to[index]);
+            let token = Token::from_key(ch as u32);
+            assert_eq!(
+                pattern.translate(&mut ctx, token).unwrap(),
+                Some(Token::from_key(expected as u32)),
+                "{ch:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn raw_byte_ranges_do_not_overlap_runes_with_the_same_code() {
+        let mut ctx = CallContext::new(CallOptions::default());
+        let args = [
+            Value::bytes(b"\xfc-\xff\xc3\xbc-\xc3\xbf\xfe"),
+            Value::bytes("1-9"),
+        ];
+        let input = Value::bytes(b"\xff\xc3\xbf\xfe\xc3\xbe\xfc\xc3\xbc");
+        let result = call(&mut ctx, "tr", &input, &args, false, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.as_bytes(), Some(b"489715".as_slice()));
     }
 
     #[test]
@@ -430,7 +666,7 @@ mod tests {
     }
 
     #[test]
-    fn both_passes_charge_comparisons_and_interruption_releases_output() {
+    fn ascii_lookups_bound_both_passes_and_interruption_releases_output() {
         let text = Value::bytes(format!("{}a", "z".repeat(512)));
         let set: String = (0..128)
             .map(|i| char::from_u32(0x3000 + i).unwrap())
@@ -450,6 +686,7 @@ mod tests {
         .unwrap();
         assert_eq!(result.as_int(), Some(512));
         let count_steps = ctx.stats().steps;
+        assert!(count_steps < 1024);
         for (method, args) in [
             ("delete", vec![set.clone()]),
             ("tr", vec![set.clone(), Value::bytes("X")]),
@@ -460,6 +697,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert!(complete.stats().steps > count_steps * 3 / 2, "{method}");
+            assert!(complete.stats().steps < 3072, "{method}");
             drop(value);
             assert_eq!(complete.stats().retained_memory_bytes, 0);
 

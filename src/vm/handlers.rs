@@ -1,6 +1,6 @@
 use super::*;
 use crate::{ErrorClass, budget::Charge};
-use std::{mem::size_of, sync::Arc};
+use std::{mem::size_of, num::NonZeroU32, sync::Arc};
 
 pub(super) enum Event {
     Host,
@@ -319,11 +319,49 @@ pub(super) enum Pending {
 pub(super) struct Handler {
     frame: usize,
     spec: usize,
+    /// Innermost error-observing handler's `frame + 1` across `0..=self_index`.
+    observer: Option<NonZeroU32>,
+    has_rescue: bool,
+    has_ensure: bool,
     snapshot: Snapshot,
     phase: Phase,
     binding: Option<usize>,
     error: Option<Arc<SavedError>>,
     pending: Option<Pending>,
+}
+
+impl Handler {
+    fn observes_error(&self) -> bool {
+        match self.phase {
+            Phase::Body => self.has_rescue || self.has_ensure,
+            Phase::Rescue | Phase::Else => self.has_ensure,
+            Phase::Ensure => false,
+        }
+    }
+}
+
+fn observer_tag(frame: usize) -> Access<NonZeroU32> {
+    let child = frame
+        .checked_add(1)
+        .ok_or(violation("handler frame index overflowed"))?;
+    NonZeroU32::new(crate::bytecode::narrow(child)?)
+        .ok_or(violation("handler child frame index must be non-zero"))
+}
+
+fn set_phase(handlers: &mut [Handler], index: usize, phase: Phase) -> Access<()> {
+    debug_assert_eq!(index + 1, handlers.len());
+    let prior = index
+        .checked_sub(1)
+        .and_then(|prev| handlers.get(prev))
+        .and_then(|handler| handler.observer);
+    let handler = handlers.at_mut(index)?;
+    handler.phase = phase;
+    handler.observer = if handler.observes_error() {
+        Some(observer_tag(handler.frame)?)
+    } else {
+        prior
+    };
+    Ok(())
 }
 
 fn declare(
@@ -391,7 +429,23 @@ pub(super) fn begin(
     stack: &Buffer<Value>,
     spec: usize,
 ) -> Result<()> {
-    let owner = frames.data.len() - 1;
+    let owner = frames
+        .data
+        .len()
+        .checked_sub(1)
+        .ok_or(violation("active frame stack cannot be empty"))?;
+    let try_spec = frames.at(owner)?.program.handlers.at(spec)?;
+    let (has_rescue, has_ensure) = (!try_spec.rescues.is_empty(), try_spec.ensure.is_some());
+    let prior = storage
+        .handlers
+        .data
+        .last()
+        .and_then(|handler| handler.observer);
+    let observer = if has_rescue || has_ensure {
+        Some(observer_tag(owner)?)
+    } else {
+        prior
+    };
     let snapshot = Snapshot {
         stack: stack.data.len(),
         addresses: storage.addresses.len(),
@@ -406,6 +460,9 @@ pub(super) fn begin(
         Handler {
             frame: owner,
             spec,
+            observer,
+            has_rescue,
+            has_ensure,
             snapshot,
             phase: Phase::Body,
             binding: None,
@@ -460,9 +517,8 @@ fn prepare_ensure(
     clear_binding(storage, handler)?;
     restore(frames, storage, stack, handler)?;
     if let Some(ensure) = spec.ensure {
-        let h = storage.handlers.at_mut(handler)?;
-        h.phase = Phase::Ensure;
-        h.pending = Some(pending);
+        set_phase(&mut storage.handlers.data, handler, Phase::Ensure)?;
+        storage.handlers.at_mut(handler)?.pending = Some(pending);
         frames.at_mut(owner)?.ip = ensure;
         Ok(None)
     } else {
@@ -490,7 +546,7 @@ pub(super) fn normal(
             declare(ctx, frames, storage, owner, &clause.locals)?;
         }
         if let Some(alternate) = spec.alternate {
-            storage.handlers.at_mut(index)?.phase = Phase::Else;
+            set_phase(&mut storage.handlers.data, index, Phase::Else)?;
             frames.at_mut(owner)?.ip = alternate;
             return Ok(());
         }
@@ -560,8 +616,8 @@ pub(super) fn error(
                     if clause.empty {
                         break;
                     }
+                    set_phase(&mut storage.handlers.data, index, Phase::Rescue)?;
                     let h = storage.handlers.at_mut(index)?;
-                    h.phase = Phase::Rescue;
                     h.error = Some(error.clone());
                     frames.at_mut(owner)?.ip = clause.start;
                     if let Some(slot) = clause.binding {
@@ -599,6 +655,37 @@ pub(super) fn guards(storage: &Storage, frame: usize) -> bool {
         .data
         .last()
         .is_some_and(|handler| handler.frame >= frame)
+}
+
+fn recover_with<'a>(
+    handlers: &[Handler],
+    frame_at: impl FnOnce(usize) -> Option<&'a Frame>,
+) -> crate::address::Recover {
+    let Some(observer) = handlers.last().and_then(|handler| handler.observer) else {
+        return crate::address::Recover::None;
+    };
+    let locals_before = frame_at(observer.get() as usize).map_or(usize::MAX, Frame::local_base);
+    crate::address::Recover::Active { locals_before }
+}
+
+/// Computes which locals an active handler can still observe during execution
+/// when all call frames reside in `frames`.
+pub(super) fn recover(frames: &[Frame], handlers: &[Handler]) -> crate::address::Recover {
+    recover_with(handlers, |index| frames.get(index))
+}
+
+/// Computes which locals an active handler can still observe while `current`
+/// executes outside `outer` (as in the simple loop runner).
+pub(super) fn recover_split(
+    outer: &[Frame],
+    current: &Frame,
+    handlers: &[Handler],
+) -> crate::address::Recover {
+    recover_with(handlers, |index| {
+        outer
+            .get(index)
+            .or_else(|| (index == outer.len()).then_some(current))
+    })
 }
 
 pub(super) fn intercept(
@@ -673,8 +760,8 @@ pub(super) fn restart(
     ctx.charge(1)?;
     clear_binding(storage, index)?;
     restore(frames, storage, stack, index)?;
+    set_phase(&mut storage.handlers.data, index, Phase::Body)?;
     let h = storage.handlers.at_mut(index)?;
-    h.phase = Phase::Body;
     h.pending = None;
     frames.at_mut(h.frame)?.ip = frames.at(h.frame)?.program.handlers.at(h.spec)?.body;
     Ok(())
@@ -1007,4 +1094,116 @@ pub(super) fn apply_control(
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CallOptions, Engine};
+
+    #[test]
+    fn cached_observer_tracks_bare_and_handling_transitions_in_constant_time() {
+        let bare = |frame: usize| Handler {
+            frame,
+            spec: 0,
+            observer: None,
+            has_rescue: false,
+            has_ensure: false,
+            snapshot: Snapshot {
+                stack: 0,
+                addresses: 0,
+                bypasses: 0,
+                texts: 0,
+                arguments: 0,
+                loops: 0,
+                iterations: 0,
+            },
+            phase: Phase::Body,
+            binding: None,
+            error: None,
+            pending: None,
+        };
+        let push = |stack: &mut Vec<Handler>, frame: usize, has_rescue: bool, has_ensure: bool| {
+            let mut handler = bare(frame);
+            handler.has_rescue = has_rescue;
+            handler.has_ensure = has_ensure;
+            let prior = stack.last().and_then(|top| top.observer);
+            handler.observer = if has_rescue || has_ensure {
+                Some(observer_tag(frame).unwrap())
+            } else {
+                prior
+            };
+            stack.push(handler);
+        };
+        let expected_scan = |stack: &[Handler]| -> Option<NonZeroU32> {
+            stack
+                .iter()
+                .rev()
+                .find(|h| h.observes_error())
+                .map(|h| observer_tag(h.frame).unwrap())
+        };
+
+        let mut stack = Vec::new();
+        push(&mut stack, 0, false, false);
+        assert_eq!(stack.last().unwrap().observer, None);
+
+        push(&mut stack, 1, true, false);
+        assert_eq!(stack.last().unwrap().observer, expected_scan(&stack));
+
+        // Nested bare begin blocks inherit frame 1's observer in O(1).
+        for depth in 0..64 {
+            push(&mut stack, 2 + depth, false, false);
+            assert_eq!(stack.last().unwrap().observer, expected_scan(&stack));
+        }
+        // Truncate/unwind restores frame 1 cleanly.
+        stack.truncate(2);
+        assert_eq!(stack.last().unwrap().observer, expected_scan(&stack));
+
+        // Frame 1 enters Rescue (no ensure): observer falls back to None (frame 0 is bare).
+        set_phase(&mut stack, 1, Phase::Rescue).unwrap();
+        assert_eq!(stack.last().unwrap().observer, expected_scan(&stack));
+        assert_eq!(stack.last().unwrap().observer, None);
+
+        // Retry returns frame 1 back to Body: observer returns to frame 1.
+        set_phase(&mut stack, 1, Phase::Body).unwrap();
+        assert_eq!(stack.last().unwrap().observer, expected_scan(&stack));
+
+        // Handler with both rescue and ensure observes in Else, Rescue, and drops in Ensure.
+        push(&mut stack, 2, true, true);
+        assert_eq!(stack.last().unwrap().observer, expected_scan(&stack));
+        set_phase(&mut stack, 2, Phase::Else).unwrap();
+        assert_eq!(stack.last().unwrap().observer, expected_scan(&stack));
+        set_phase(&mut stack, 2, Phase::Rescue).unwrap();
+        assert_eq!(stack.last().unwrap().observer, expected_scan(&stack));
+        set_phase(&mut stack, 2, Phase::Ensure).unwrap();
+        assert_eq!(stack.last().unwrap().observer, expected_scan(&stack));
+        assert_eq!(
+            stack.last().unwrap().observer,
+            NonZeroU32::new(2) // frame 1 + 1
+        );
+
+        // End-to-end CoW execution nested inside bare begin blocks under an outer rescue frame.
+        let mut source = String::from("def build(n: int) -> array<int>\n  out: array<int> = []\n");
+        for _ in 0..48 {
+            source.push_str("begin\n");
+        }
+        source.push_str("for i in 1..n\n  out << i\nend\n");
+        for _ in 0..48 {
+            source.push_str("end\n");
+        }
+        source.push_str(
+            "out\nend\ndef run(n: int) -> int\n  begin\n    build(n).sum\n  rescue\n    0\n  end\nend\n",
+        );
+        let script = Engine::new().compile(&source).unwrap();
+        let out_1024 = script
+            .call("run", &[Value::int(1024)], CallOptions::default())
+            .unwrap();
+        let out_2048 = script
+            .call("run", &[Value::int(2048)], CallOptions::default())
+            .unwrap();
+        assert_eq!(out_1024.value.as_int(), Some(1024 * 1025 / 2));
+        assert_eq!(out_2048.value.as_int(), Some(2048 * 2049 / 2));
+        assert!(out_2048.stats.peak_memory_bytes <= 3 * out_1024.stats.peak_memory_bytes);
+        assert!(out_2048.stats.steps <= 3 * out_1024.stats.steps);
+    }
 }

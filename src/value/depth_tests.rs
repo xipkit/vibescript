@@ -628,4 +628,90 @@ mod at_max_tests {
             }
         }
     }
+
+    #[test]
+    fn array_keep_range_keeps_depth_and_at_max_exact() {
+        let mut rng = Steps(19);
+        for trial in 0..200 {
+            let mut ctx = context();
+            let mut slots: Vec<usize> = Vec::new();
+            let mut value = Value::from_array(&mut ctx, Buffer::empty()).unwrap();
+            for _ in 0..80 {
+                let op = rng.next() % 5;
+                if op < 2 || slots.is_empty() {
+                    let depth = (rng.next() % 7) as usize;
+                    value = value.push(&mut ctx, &[deep(depth)]).unwrap();
+                    slots.push(depth);
+                } else if op == 2 {
+                    // Single or multi-element pop (start == 0).
+                    let remove = 1 + (crate::numeric::hash_word(rng.next()) % slots.len().min(4));
+                    let end = slots.len() - remove;
+                    value = value.keep_array_range(&mut ctx, 0, end).unwrap();
+                    slots.truncate(end);
+                } else if op == 3 {
+                    // Single or multi-element shift (end == len).
+                    let remove = 1 + (crate::numeric::hash_word(rng.next()) % slots.len().min(4));
+                    let len = slots.len();
+                    value = value.keep_array_range(&mut ctx, remove, len).unwrap();
+                    slots.drain(0..remove);
+                } else {
+                    // Arbitrary sub-range (exercises both start <= length and start > length).
+                    let len = slots.len();
+                    let a = crate::numeric::hash_word(rng.next()) % (len + 1);
+                    let b = crate::numeric::hash_word(rng.next()) % (len + 1);
+                    let (start, end) = if a <= b { (a, b) } else { (b, a) };
+                    value = value.keep_array_range(&mut ctx, start, end).unwrap();
+                    slots = slots[start..end].to_vec();
+                }
+                let Kind::Array(heap) = &value.0 else {
+                    panic!("unexpected test fixture")
+                };
+                let expected = true_depth(&slots);
+                assert_eq!(usize::from(heap.depth), expected, "trial {trial} depth");
+                let expected_at = true_at_max(&slots, expected);
+                assert_eq!(heap.at_max as usize, expected_at, "trial {trial} at_max");
+            }
+        }
+
+        // Popping nested elements while at_max > 1 stays O(1) per pop without rescanning,
+        // and popping the last deepest element rescans to the new maximum.
+        let mut ctx = context();
+        let mut elements: Vec<Value> = (0..200).map(|_| deep(1)).collect();
+        elements[0] = Value::int(0);
+        elements[1] = deep(2);
+        elements[199] = deep(3);
+        let mut value = ctx.array(&elements).unwrap();
+        let Kind::Array(heap) = &value.0 else {
+            panic!("expected array")
+        };
+        assert_eq!((heap.depth, heap.at_max), (4, 1));
+
+        // Pop the unique depth-3 tail: must rescan and find depth-2 at index 1.
+        value = value.keep_array_range(&mut ctx, 0, 199).unwrap();
+        let Kind::Array(heap) = &value.0 else {
+            panic!("expected array")
+        };
+        assert_eq!((heap.depth, heap.at_max), (3, 1));
+
+        // Shift off elements[0..2] (scalar + unique depth-2): must rescan to 197 depth-1 items.
+        value = value.keep_array_range(&mut ctx, 2, 199).unwrap();
+        let Kind::Array(heap) = &value.0 else {
+            panic!("expected array")
+        };
+        assert_eq!((heap.depth, heap.at_max), (2, 197));
+
+        // Pop 100 depth-1 items one by one: no rescan should occur (1 step per pop).
+        let before = ctx.stats().steps;
+        for _ in 0..100 {
+            let len = value.as_array().unwrap().len();
+            value = value.keep_array_range(&mut ctx, 0, len - 1).unwrap();
+        }
+        assert_eq!(ctx.stats().steps - before, 100);
+        let Kind::Array(heap) = &value.0 else {
+            panic!("expected array")
+        };
+        assert_eq!((heap.depth, heap.at_max), (2, 97));
+        drop(value);
+        assert_eq!(ctx.stats().retained_memory_bytes, 0);
+    }
 }

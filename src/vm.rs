@@ -749,7 +749,10 @@ impl Run {
                                     value = storage.addresses.apply_top(
                                         ctx,
                                         address::Bindings {
-                                            recover: !storage.handlers.data.is_empty(),
+                                            recover: handlers::recover(
+                                                &frames.data,
+                                                &storage.handlers.data,
+                                            ),
                                             guard,
                                             locals: &mut storage.locals.data,
                                             globals: &mut storage.globals.data,
@@ -1977,9 +1980,9 @@ impl Run {
                 Op::Shadow(slot) => {
                     *storage.locals.at_mut(frame.local_base() + slot as usize)? = Some(Value::nil())
                 }
-                Op::BlockArg(index, autosplat) => {
-                    let value = block_arg(frame, stack, index as usize, autosplat)?.cloned();
-                    stack.push(ctx, value.unwrap_or_default())?;
+                Op::BlockArg(index, autosplat, last) => {
+                    let value = block_arg(frame, stack, index as usize, autosplat, last)?;
+                    stack.push(ctx, value)?;
                 }
                 Op::Attach(function) => {
                     storage.arguments.top_mut()?.block =
@@ -2150,7 +2153,7 @@ impl Run {
                     let result = storage.addresses.apply_top(
                         ctx,
                         address::Bindings {
-                            recover: !storage.handlers.data.is_empty(),
+                            recover: handlers::recover(&frames.data, &storage.handlers.data),
                             guard,
                             locals: &mut storage.locals.data,
                             globals: &mut storage.globals.data,
@@ -2478,7 +2481,7 @@ impl Run {
                         let value = storage.addresses.apply_top(
                             ctx,
                             address::Bindings {
-                                recover: !storage.handlers.data.is_empty(),
+                                recover: handlers::recover(&frames.data, &storage.handlers.data),
                                 guard,
                                 locals: &mut storage.locals.data,
                                 globals: &mut storage.globals.data,
@@ -2692,7 +2695,7 @@ impl Run {
                     let value = storage.addresses.assign_top(
                         ctx,
                         address::Bindings {
-                            recover: !storage.handlers.data.is_empty(),
+                            recover: handlers::recover(&frames.data, &storage.handlers.data),
                             guard,
                             locals: &mut storage.locals.data,
                             globals: &mut storage.globals.data,
@@ -2843,7 +2846,7 @@ impl Run {
                     let value = storage.addresses.apply_top(
                         ctx,
                         address::Bindings {
-                            recover: !storage.handlers.data.is_empty(),
+                            recover: handlers::recover(&frames.data, &storage.handlers.data),
                             guard,
                             locals: &mut storage.locals.data,
                             globals: &mut storage.globals.data,
@@ -5543,19 +5546,38 @@ fn visible_top<'a>(frames: &[Frame], stack: &'a Buffer<Value>) -> Access<Option<
 }
 
 /// The argument a block's prologue reads at `index`: from the one argument
-/// when it is an array and the block names several.
-fn block_arg<'a>(
+/// when it is an array and the block names several. When `last` is set, the
+/// prologue is finished reading block arguments, so any extra `Arc` refs held
+/// in the argument slots are moved out or cleared to `nil`.
+fn block_arg(
     frame: &Frame,
-    stack: &'a Buffer<Value>,
+    stack: &mut Buffer<Value>,
     index: usize,
     autosplat: bool,
-) -> Access<Option<&'a Value>> {
-    let args = stack.span(frame.base(), frame.base() + frame.block_args())?;
-    let args = match args {
-        [single] if autosplat => single.as_array().unwrap_or(args),
-        _ => args,
+    last: bool,
+) -> Access<Value> {
+    let args = stack.span_mut(frame.base(), frame.base() + frame.block_args())?;
+    let value = if last {
+        let value = if let [single] = &*args
+            && autosplat
+            && let Some(items) = single.as_array()
+        {
+            items.get(index).map_or_else(Value::nil, simple::copy)
+        } else {
+            args.get_mut(index).map_or_else(Value::nil, std::mem::take)
+        };
+        for slot in args {
+            simple::discard(std::mem::take(slot));
+        }
+        value
+    } else {
+        let view = match &*args {
+            [single] if autosplat => single.as_array().unwrap_or(args),
+            _ => args,
+        };
+        view.get(index).map_or_else(Value::nil, simple::copy)
     };
-    Ok(args.get(index))
+    Ok(value)
 }
 
 fn unwind(

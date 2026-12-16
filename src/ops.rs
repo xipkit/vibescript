@@ -409,19 +409,7 @@ fn integers(ctx: &mut CallContext, op: &str, a: &Value, b: &Value) -> Result<Val
                 .checked_mul(n)
                 .ok_or_else(|| Error::new(ErrorKind::Memory, "string size overflow"))?;
             let mut out = Buffer::with_capacity(ctx, len)?;
-            if !s.data().is_empty() && n != 0 {
-                out.extend(ctx, s.data())?;
-                // Each pass copies everything written so far, doubling it.
-                while out.data.len() < len {
-                    ctx.charge(1)?;
-                    let count = out.data.len().min(len - out.data.len());
-                    for start in (0..count).step_by(CHUNK) {
-                        let end = count.min(start + CHUNK);
-                        ctx.work_bytes(end - start)?;
-                        out.data.extend_from_within(start..end);
-                    }
-                }
-            }
+            bytes::repeat_into(ctx, &mut out, s.data(), len)?;
             Value::from_bytes(ctx, out)
         }
         _ => Err(unsupported(op)),

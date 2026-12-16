@@ -2769,7 +2769,12 @@ impl<'a> Checker<'a> {
             .iter()
             .chain(rest.as_ref())
             .all(|&ty| self.types.plain(ty));
-        self.facts.record_block(self.meter.tables(), block, plain);
+        self.facts.record_block(
+            self.meter.tables(),
+            block,
+            plain,
+            matches!(want, Want::Discard),
+        );
         // Union receivers supply different block parameter types on each pass.
         let outer_memo = self.set_memo(None);
         if !self.open_scope() {
