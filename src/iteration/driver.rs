@@ -346,7 +346,7 @@ pub(crate) fn start_method(
         return Err(argument(&format!("{name} requires a block")));
     }
     state.length = match &receiver.0 {
-        Kind::Array(array) => array.buffer.data.len() as i128,
+        Kind::Array(array) => array.len() as i128,
         Kind::Hash(hash) => hash.buffer.data.len() as i128,
         Kind::Range(range) => {
             state.start = range
@@ -442,9 +442,7 @@ pub(crate) fn start_method(
     if method == Delete {
         let (updated, removed) = mutate::call(ctx, Method::Delete, name, receiver.clone(), args)?;
         let changed = match (&receiver.0, &updated.0) {
-            (Kind::Array(before), Kind::Array(after)) => {
-                before.buffer.data.len() != after.buffer.data.len()
-            }
+            (Kind::Array(before), Kind::Array(after)) => before.len() != after.len(),
             (Kind::Hash(before), Kind::Hash(after)) => {
                 before.buffer.data.len() != after.buffer.data.len()
             }
@@ -609,8 +607,6 @@ impl Loop {
                 Kind::Array(array) => {
                     let index = if matches!(self.method, ReverseEach | Rindex) {
                         array
-                            .buffer
-                            .data
                             .len()
                             .checked_sub(to_usize(index))
                             .and_then(|length| length.checked_sub(1))
@@ -624,14 +620,10 @@ impl Loop {
                     };
                     self.pending_index = index as u64;
                     args[0] = if matches!(self.method, EachSlice | EachCons) {
-                        let end = array
-                            .buffer
-                            .data
-                            .len()
-                            .min(index.saturating_add(self.width));
-                        array_copy(ctx, array.buffer.span(index, end)?)?
+                        let end = array.len().min(index.saturating_add(self.width));
+                        array_copy(ctx, array.span(index, end)?)?
                     } else {
-                        array.buffer.at(index)?.clone()
+                        array.at(index)?.clone()
                     };
                     if matches!(self.method, EachIndex | MapIndex) {
                         args[1] = Value::int(to_i64(index));

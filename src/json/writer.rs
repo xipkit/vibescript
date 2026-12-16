@@ -507,7 +507,7 @@ fn start<'a>(
             enter(ctx, open)?;
             out.push(ctx, b'[')?;
             return Ok(Some(Frame::Array {
-                items: &h.buffer.data,
+                items: h.as_slice(),
                 next: 0,
             }));
         }

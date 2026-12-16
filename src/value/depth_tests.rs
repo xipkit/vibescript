@@ -99,7 +99,7 @@ fn concurrent_last_owners_release_deep_subtrees() {
         for depth in 0..DEEP {
             owners[depth % 4].push(node.clone());
             node = match &node.0 {
-                Kind::Array(array) => &array.buffer.data[0],
+                Kind::Array(array) => &array.as_slice()[0],
                 Kind::Hash(hash) => &hash.buffer.data[0].1,
                 _ => panic!("unexpected test fixture"),
             };
@@ -520,7 +520,7 @@ mod at_max_tests {
                     let index = crate::numeric::hash_word(rng.next()) % slots.len();
                     let depth = (rng.next() % 7) as usize;
                     let previous = if let (2, Kind::Array(heap)) = (op, &mut value.0) {
-                        let child = Arc::get_mut(heap).unwrap().buffer.at_mut(index).unwrap();
+                        let child = Arc::get_mut(heap).unwrap().at_mut(index).unwrap();
                         Some(std::mem::take(child).depth())
                     } else {
                         None
@@ -677,6 +677,141 @@ mod at_max_tests {
             panic!("expected array")
         };
         assert_eq!((heap.depth, heap.at_max), (2, 97));
+        drop(value);
+        assert_eq!(ctx.stats().retained_memory_bytes, 0);
+    }
+
+    #[test]
+    fn array_fill_and_insert_keep_depth_and_at_max_exact() {
+        let mut rng = Steps(42);
+        for trial in 0..200 {
+            let mut ctx = context();
+            let mut slots: Vec<usize> = Vec::new();
+            let mut value = Value::from_array(&mut ctx, Buffer::empty()).unwrap();
+            for _ in 0..80 {
+                // Occasionally hold a clone to exercise both unique and shared paths.
+                let snapshot = rng
+                    .next()
+                    .is_multiple_of(7)
+                    .then(|| (value.clone(), slots.clone()));
+                let op = rng.next() % 7;
+                if op == 0 || slots.is_empty() {
+                    let depth = (rng.next() % 7) as usize;
+                    value = value.push(&mut ctx, &[deep(depth)]).unwrap();
+                    slots.push(depth);
+                } else if op == 1 {
+                    let remove = 1 + (crate::numeric::hash_word(rng.next()) % slots.len().min(4));
+                    let len = slots.len();
+                    value = value.keep_array_range(&mut ctx, remove, len).unwrap();
+                    slots.drain(0..remove);
+                } else if op == 2 {
+                    let remove = 1 + (crate::numeric::hash_word(rng.next()) % slots.len().min(4));
+                    let end = slots.len() - remove;
+                    value = value.keep_array_range(&mut ctx, 0, end).unwrap();
+                    slots.truncate(end);
+                } else if op == 3 || op == 4 {
+                    // Partial or full fill.
+                    let len = slots.len();
+                    let (start, end) = if op == 4 {
+                        (0, len)
+                    } else {
+                        let a = crate::numeric::hash_word(rng.next()) % (len + 1);
+                        let b = crate::numeric::hash_word(rng.next()) % (len + 1);
+                        if a <= b { (a, b) } else { (b, a) }
+                    };
+                    let depth = (rng.next() % 7) as usize;
+                    value = value
+                        .fill_array(&mut ctx, start, end, &deep(depth))
+                        .unwrap();
+                    for slot in &mut slots[start..end] {
+                        *slot = depth;
+                    }
+                } else {
+                    // Insert 1..=3 elements at front, middle, or end.
+                    let len = slots.len();
+                    let at = match rng.next() % 3 {
+                        0 => 0,
+                        1 => len,
+                        _ => crate::numeric::hash_word(rng.next()) % (len + 1),
+                    };
+                    let count = 1 + (rng.next() % 3) as usize;
+                    let mut depths = Vec::with_capacity(count);
+                    let mut inserted = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        let depth = (rng.next() % 7) as usize;
+                        depths.push(depth);
+                        inserted.push(deep(depth));
+                    }
+                    value = value.insert_array(&mut ctx, at, &inserted).unwrap();
+                    slots.splice(at..at, depths);
+                }
+
+                if let Some((saved, saved_slots)) = snapshot {
+                    let actual_saved: Vec<usize> =
+                        saved.as_array().unwrap().iter().map(Value::depth).collect();
+                    assert_eq!(actual_saved, saved_slots, "trial {trial} alias corrupted");
+                }
+
+                let Kind::Array(heap) = &value.0 else {
+                    panic!("unexpected test fixture")
+                };
+                assert!(heap.head <= heap.buffer.data.len());
+                let actual: Vec<usize> =
+                    value.as_array().unwrap().iter().map(Value::depth).collect();
+                assert_eq!(actual, slots, "trial {trial} elements");
+                let expected = true_depth(&slots);
+                assert_eq!(usize::from(heap.depth), expected, "trial {trial} depth");
+                let expected_at = true_at_max(&slots, expected);
+                assert_eq!(heap.at_max as usize, expected_at, "trial {trial} at_max");
+            }
+            drop(value);
+            assert_eq!(ctx.stats().retained_memory_bytes, 0);
+        }
+
+        // Filling over one of multiple deepest elements avoids rescanning; filling
+        // over the last deepest element rescans; full fill skips rescanning.
+        let mut ctx = context();
+        let mut elements: Vec<Value> = (0..128).map(|_| deep(1)).collect();
+        elements[10] = deep(3);
+        elements[20] = deep(3);
+        elements[30] = deep(2);
+        let mut value = ctx.array(&elements).unwrap();
+        let before = ctx.stats().steps;
+        value = value.fill_array(&mut ctx, 10, 11, &Value::int(0)).unwrap();
+        assert_eq!(ctx.stats().steps - before, 1);
+        let Kind::Array(heap) = &value.0 else {
+            panic!("expected array")
+        };
+        assert_eq!((heap.depth, heap.at_max), (4, 1));
+
+        // Overwriting the second (last) depth-3 element triggers a rescan to depth-2.
+        value = value.fill_array(&mut ctx, 20, 21, &Value::int(0)).unwrap();
+        let Kind::Array(heap) = &value.0 else {
+            panic!("expected array")
+        };
+        assert_eq!((heap.depth, heap.at_max), (3, 1));
+
+        // Full fill with a scalar drops depth to (1, 0) without a rescan pass.
+        let before = ctx.stats().steps;
+        value = value.fill_array(&mut ctx, 0, 128, &Value::int(7)).unwrap();
+        assert_eq!(ctx.stats().steps - before, 128);
+        let Kind::Array(heap) = &value.0 else {
+            panic!("expected array")
+        };
+        assert_eq!((heap.depth, heap.at_max), (1, 0));
+
+        // Nesting limit is enforced before mutating in both fill_array and insert_array.
+        let too_deep = array_chain(MAX_VALUE_DEPTH);
+        let err = value
+            .clone()
+            .fill_array(&mut ctx, 0, 1, &too_deep)
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Recursion);
+        let err = value
+            .clone()
+            .insert_array(&mut ctx, 0, &[too_deep])
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Recursion);
         drop(value);
         assert_eq!(ctx.stats().retained_memory_bytes, 0);
     }

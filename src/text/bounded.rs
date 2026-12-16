@@ -185,7 +185,7 @@ fn walk(ctx: &mut CallContext, value: &Value, output: &mut Output, limit: usize)
             match &value.0 {
                 Kind::Array(array) => {
                     output.append(ctx, b"[")?;
-                    stack.push(ctx, Frame::new(Entries::Array(&array.buffer.data), ()))?;
+                    stack.push(ctx, Frame::new(Entries::Array(array.as_slice()), ()))?;
                 }
                 Kind::Hash(hash) if hash.tag.protected() => {
                     let index = hash

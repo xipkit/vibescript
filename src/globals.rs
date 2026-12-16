@@ -66,7 +66,7 @@ fn walk<'a>(
         let parent: &'a Value = frame.value;
         let position = frame.position;
         let child = match &parent.0 {
-            Kind::Array(array) => array.buffer.data.get(position),
+            Kind::Array(array) => array.get(position),
             Kind::Hash(hash) => hash
                 .buffer
                 .data

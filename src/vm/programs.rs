@@ -512,7 +512,7 @@ fn admit(
                     .map(|owner| (owner, namespace.environment.as_ref()))
             }
             Kind::Array(array) => {
-                for value in array.buffer.data.iter().rev() {
+                for value in array.as_slice().iter().rev() {
                     ctx.charge(1)?;
                     values.push(ctx, value.clone())?;
                 }

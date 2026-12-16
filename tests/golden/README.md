@@ -184,6 +184,19 @@ The [differential tests](../../docs/checker-diff.md), extended to hosts, nested 
 
 ## Counter log
 
+- Mutate uniquely-owned arrays in place in `Array#fill` and `Array#insert`
+  (delegating end-inserts to `push_capacity` and reusing front slack on
+  prepend) and add a `head: usize` offset to `Heap<Value>` (`size_of` 64 → 72
+  bytes, header reservation 80 → 88 bytes on 64-bit targets) for amortized
+  O(1) `Array#shift`. Compared with `09af899d`, updated 88,883 stable counter
+  records (`717` conformance, `80,043` language, `68` compatibility, `8,055`
+  replay): 342 cases charge fewer steps (`126` conformance, `28` language,
+  `28` compatibility, `160` replay), zero cases charge more steps, and the
+  remaining 88,541 reflect only the +8-byte array header reservation. Applied
+  only these measured deltas, preserving all observations, varying cases, and
+  pre-existing offsets; among tight-quota `replay` cases, one former memory
+  error now succeeds, three former successes hit the memory limit, and three
+  memory errors move to another point.
 - Clamp container growth halfway to remaining memory headroom, shrink arrays
   and hashes only below one quarter of capacity, and track `at_max` depth
   counts in `keep_array_range`. Compared with `fc9f0a33`, 78 stable cases

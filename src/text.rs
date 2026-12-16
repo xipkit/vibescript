@@ -95,7 +95,7 @@ fn walk(ctx: &mut CallContext, value: &Value, out: &mut Buffer<u8>, limit: usize
             match &value.0 {
                 Kind::Array(h) => {
                     out.push(ctx, b'[')?;
-                    stack.push(ctx, Frame::new(Entries::Array(&h.buffer.data), ()))?;
+                    stack.push(ctx, Frame::new(Entries::Array(h.as_slice()), ()))?;
                 }
                 Kind::Hash(h) if h.tag.protected() => {
                     let index = h

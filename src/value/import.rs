@@ -30,7 +30,7 @@ enum Frame<'a> {
 impl<'a> Frame<'a> {
     fn next_child(&self) -> Option<&'a Value> {
         match self {
-            Self::Array { source, out } => source.buffer.data.get(out.data.len()),
+            Self::Array { source, out } => source.get(out.data.len()),
             Self::Hash { source, out, key } => {
                 let (k, v) = source.buffer.data.get(out.data.len())?;
                 Some(if key.is_none() { k } else { v })
@@ -159,7 +159,7 @@ impl CallContext {
                 frame.accept(value);
             }
             if let Frame::Array { source, out } = frame {
-                let rest = source.buffer.tail(out.data.len())?;
+                let rest = source.tail(out.data.len())?;
                 let scalars = Plain::prefix(rest, CHUNK)?;
                 let count = scalars.len();
                 if count > 0 {
@@ -209,10 +209,10 @@ impl CallContext {
     ) -> Result<Option<Value>> {
         match &value.0 {
             Kind::Array(heap) => {
-                if !rooted && heap.buffer.owned_by(self) {
+                if !rooted && heap.owned_by(self) {
                     return Ok(Some(value.clone()));
                 }
-                let out = Buffer::with_capacity(self, heap.buffer.data.len())?;
+                let out = Buffer::with_capacity(self, heap.len())?;
                 frames.push(self, Frame::Array { source: heap, out })?;
                 Ok(None)
             }

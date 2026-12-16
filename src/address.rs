@@ -12,7 +12,7 @@ struct Hop {
 /// small buffers can leave more capacity than the update itself needs.
 fn large_receiver(value: &Value) -> bool {
     let bytes = match &value.0 {
-        Kind::Array(array) => std::mem::size_of_val(array.buffer.data.as_slice()),
+        Kind::Array(array) => std::mem::size_of_val(array.as_slice()),
         Kind::Hash(hash) => std::mem::size_of_val(hash.buffer.data.as_slice()),
         _ => return false,
     };
@@ -30,12 +30,11 @@ impl Hop {
                 let Some(array) = Arc::get_mut(array) else {
                     return Ok(false);
                 };
-                let Some(index) =
-                    ops::normalized(ops::index_selector(&self.key)?, array.buffer.data.len())
+                let Some(index) = ops::normalized(ops::index_selector(&self.key)?, array.len())
                 else {
                     return Ok(false);
                 };
-                array.buffer.at_mut(index)?
+                array.at_mut(index)?
             }
             Kind::Hash(hash) if !hash.tag.protected() => {
                 let Some(hash) = Arc::get_mut(hash) else {
@@ -61,7 +60,7 @@ impl Hop {
             return crate::collections::missing_key(ctx, &format!("{WHAT}: hash"), &self.key);
         };
         let index = crate::sequence::integer(&self.key)?;
-        let length = array.buffer.data.len();
+        let length = array.len();
         Ok(Error::new(
             ErrorKind::Argument,
             format!(
@@ -717,7 +716,7 @@ fn captured_array_key(value: &Value, key: &Value) -> Result<Option<Value>> {
     if let Kind::Array(array) = &value.0
         && !matches!(key.0, Kind::Range(_))
     {
-        let length = array.buffer.data.len();
+        let length = array.len();
         if let Some(index) =
             ops::normalized(crate::sequence::integer(key)?, length).filter(|&index| index < length)
         {
@@ -736,12 +735,11 @@ fn captured_key(value: &Value, key: &Value) -> Result<Value> {
 
 fn stored_child(ctx: &mut CallContext, value: &Value, key: &Value) -> Result<Option<Value>> {
     match &value.0 {
-        Kind::Array(h) if !matches!(key.0, Kind::Range(_)) => Ok(ops::normalized(
-            crate::sequence::integer(key)?,
-            h.buffer.data.len(),
-        )
-        .and_then(|i| h.buffer.data.get(i))
-        .cloned()),
+        Kind::Array(h) if !matches!(key.0, Kind::Range(_)) => {
+            Ok(ops::normalized(crate::sequence::integer(key)?, h.len())
+                .and_then(|i| h.get(i))
+                .cloned())
+        }
         Kind::Hash(h) => Ok(h
             .find_key_bytes(ctx, key.hash_key_storage(None::<&str>)?)?
             .map(|i| h.buffer.at(i).map(|pair| pair.1.clone()))

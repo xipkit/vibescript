@@ -37,7 +37,7 @@ impl Walk {
         while let Some(value) = self.values.data.pop() {
             ctx.charge(1)?;
             match value.0 {
-                Kind::Array(array) => self.values.extend(ctx, &array.buffer.data)?,
+                Kind::Array(array) => self.values.extend(ctx, array.as_slice())?,
                 Kind::Hash(hash) => {
                     for (key, value) in &hash.buffer.data {
                         self.values.push(ctx, key.clone())?;

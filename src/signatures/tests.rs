@@ -676,7 +676,7 @@ fn shared(width: usize, depth: usize, hashes: bool) -> Value {
 fn unshared(value: &Value) -> Value {
     use crate::value::Kind;
     match &value.0 {
-        Kind::Array(array) => Value::array(array.buffer.data.iter().map(unshared).collect()),
+        Kind::Array(array) => Value::array(array.as_slice().iter().map(unshared).collect()),
         Kind::Hash(hash) => Value::hash(
             hash.buffer
                 .data

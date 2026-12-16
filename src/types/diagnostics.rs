@@ -183,7 +183,7 @@ fn actual(
             out.extend(ctx, member.enumeration.definition.name.as_bytes())?;
         }
         Kind::Array(array) => {
-            let values = &array.buffer.data;
+            let values = array.as_slice();
             if values.is_empty() {
                 out.extend(ctx, b"array<empty>")?;
                 return Ok(out);

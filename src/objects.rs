@@ -77,7 +77,7 @@ impl<'a> MapFrame<'a> {
     fn child(&self) -> Option<&'a Value> {
         let source: &'a Value = self.source;
         match &source.0 {
-            Kind::Array(array) => array.buffer.data.get(self.position),
+            Kind::Array(array) => array.get(self.position),
             Kind::Hash(hash) => hash.buffer.data.get(self.position).map(|(_, value)| value),
             _ => None,
         }
@@ -88,8 +88,8 @@ impl<'a> MapFrame<'a> {
         match &self.source.0 {
             Kind::Array(array) => {
                 if self.mapped.is_none() {
-                    let mut buffer = Buffer::with_capacity(ctx, array.buffer.data.len())?;
-                    buffer.extend(ctx, &array.buffer.data)?;
+                    let mut buffer = Buffer::with_capacity(ctx, array.len())?;
+                    buffer.extend(ctx, array.as_slice())?;
                     self.mapped = Some(Mapped::Array(buffer));
                 }
                 let Some(Mapped::Array(buffer)) = &mut self.mapped else {
@@ -1131,7 +1131,7 @@ fn mark_walk(
             return Ok(());
         };
         let child = match &container.0 {
-            Kind::Array(array) => array.buffer.data.get(*position),
+            Kind::Array(array) => array.get(*position),
             Kind::Hash(hash) => hash.buffer.data.get(*position).map(|(_, value)| value),
             _ => {
                 return Err(crate::checked::internal(

@@ -46,9 +46,7 @@ fn discard(value: Value) {
     };
     loop {
         let child = match &mut current {
-            Container::Array(array) => {
-                Arc::get_mut(array).and_then(|array| array.buffer.data.pop())
-            }
+            Container::Array(array) => Arc::get_mut(array).and_then(Heap::pop_for_drop),
             Container::Hash(hash) => {
                 Arc::get_mut(hash).and_then(|hash| {
                     let entries = &mut hash.buffer.data;
