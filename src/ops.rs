@@ -915,6 +915,17 @@ pub(crate) fn set_index(
     key: Value,
     value: Value,
 ) -> Result<Value> {
+    write_index(ctx, root, key, value, None)
+}
+
+/// Restores a detached slot using the depth it had before the update.
+pub(crate) fn write_index(
+    ctx: &mut CallContext,
+    root: Value,
+    key: Value,
+    value: Value,
+    detached_depth: Option<usize>,
+) -> Result<Value> {
     match &root.0 {
         Kind::Array(h) => {
             let n = normalized(index_selector(&key)?, h.buffer.data.len())
@@ -923,11 +934,11 @@ pub(crate) fn set_index(
             if n >= len {
                 return Err(Error::new(ErrorKind::Argument, "array index out of bounds"));
             }
-            root.set_array_index(ctx, n, value)
+            root.set_array_index(ctx, n, value, detached_depth)
         }
         Kind::Hash(_) => {
             key.hash_key()?;
-            root.set_hash_index(ctx, key, value)
+            root.set_hash_index(ctx, key, value, detached_depth)
         }
         _ => Err(cannot_index(&root)),
     }

@@ -31,6 +31,38 @@ fn refused(source: &str) -> Vec<(String, usize)> {
 }
 
 #[test]
+fn nested_writes_preserve_shared_ancestors_siblings_and_recovery_state() {
+    for (source, expected) in [
+        (
+            r#"a={rows:[[1,2,3,4,5]]};a["rows"][0] << 6;a"#,
+            serde_json::json!({"rows":[[1,2,3,4,5,6]]}),
+        ),
+        (
+            r#"a={rows:[[1,2,3,4,5]]};saved=a;a["rows"][0] << 6;[a,saved]"#,
+            serde_json::json!([{"rows":[[1,2,3,4,5,6]]},{"rows":[[1,2,3,4,5]]}]),
+        ),
+        (
+            r#"a={rows:[[1,2,3,4,5]]};saved=a.fetch("rows");a["rows"][0] << 6;[a,saved]"#,
+            serde_json::json!([{"rows":[[1,2,3,4,5,6]]},[[1,2,3,4,5]]]),
+        ),
+        (
+            "row=[1,2,3,4,5];a=[row,row];a[0] << 6;[a,row]",
+            serde_json::json!([[[1, 2, 3, 4, 5, 6], [1, 2, 3, 4, 5]], [1, 2, 3, 4, 5]]),
+        ),
+        (
+            r#"a={rows:[[1,2,3,4,5]]};begin;a["rows"][0][20]=4;rescue;nil;end;a"#,
+            serde_json::json!({"rows":[[1,2,3,4,5]]}),
+        ),
+        (
+            r#"a=[{x:1,y:3,z:4,w:5,v:6}];a[0]["x"]=2;a"#,
+            serde_json::json!([{"x":2,"y":3,"z":4,"w":5,"v":6}]),
+        ),
+    ] {
+        assert_eq!(evaluate(source), expected, "{source}");
+    }
+}
+
+#[test]
 fn negative_receivers_keep_selected_elements_when_their_parents_grow() {
     for (index, selected) in [("-1", 2), ("-2", 1)] {
         let argument = "(while true;a.push([9]);break 3;end)";

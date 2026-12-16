@@ -2,7 +2,7 @@ use super::{program::View, search::ABSENT};
 use crate::checked::{Checked, violation};
 use crate::{
     CallContext, Error, ErrorKind, Result, Value,
-    budget::{Buffer, Charge},
+    budget::{BYTES_PER_STEP, Buffer, CHUNK, Charge},
     hash::Hash,
     numeric::to_i64,
     ops,
@@ -43,6 +43,42 @@ fn window(ctx: &mut CallContext, subject: &Value, start: usize, end: usize) -> R
         Ok(Value::bytes_from_slice(b""))
     } else {
         super::window(ctx, subject, start, end)
+    }
+}
+
+/// Preflight and construction must agree on which windows need a copy.
+enum ContextWindow {
+    Shared(Value),
+    Copy(usize, usize),
+}
+
+impl ContextWindow {
+    fn new(ctx: &CallContext, subject: &Value, start: usize, end: usize) -> Self {
+        if end.saturating_sub(start) >= CHUNK
+            && let Kind::Bytes(bytes) = &subject.0
+            && (start != 0 || end != bytes.data().len())
+            && let Some(view) = bytes.view(ctx, start, end)
+        {
+            return Self::Shared(Value(Kind::Bytes(view)));
+        }
+        Self::Copy(start, end)
+    }
+
+    fn storage(&self, text: &[u8]) -> usize {
+        match self {
+            Self::Shared(_) => 0,
+            Self::Copy(start, end) => data_window_bytes(text, *start, *end),
+        }
+    }
+
+    fn value(self, ctx: &mut CallContext, subject: &Value) -> Result<Value> {
+        match self {
+            Self::Shared(value) => {
+                ctx.charge(1)?;
+                Ok(value)
+            }
+            Self::Copy(start, end) => window(ctx, subject, start, end),
+        }
     }
 }
 
@@ -180,9 +216,13 @@ pub(super) fn data(
             }
         }
     }
+    let first = *indices.at(0)?;
+    let last = *indices.at(1)?;
+    let pre = ContextWindow::new(ctx, subject, 0, first);
+    let post = ContextWindow::new(ctx, subject, last, text.len());
     projected = projected
-        .saturating_add(data_window_bytes(text, 0, *indices.at(0)?))
-        .saturating_add(data_window_bytes(text, *indices.at(1)?, text.len()))
+        .saturating_add(pre.storage(text))
+        .saturating_add(post.storage(text))
         .saturating_add(if named_count == 0 {
             0
         } else {
@@ -197,6 +237,31 @@ pub(super) fn data(
     let mut whole = Value::nil();
     let mut starts = Buffer::with_capacity(ctx, count)?;
     let mut ends = Buffer::with_capacity(ctx, count)?;
+    // Every participating group starts on a rune boundary inside the whole
+    // match. Count a long common prefix only once for all start/end offsets.
+    let base = if first >= BYTES_PER_STEP { first } else { 0 };
+    let prefix = if base == 0 {
+        0
+    } else {
+        ops::runes(ctx, text.span(0, base)?)?.0
+    };
+    let span = text.span(base, last)?;
+    let (width, valid) = ops::runes(ctx, span)?;
+    let ascii = valid && width == span.len();
+    let offset = |ctx: &mut CallContext, at: usize| -> Result<Value> {
+        let relative = if at == base {
+            0
+        } else if ascii {
+            // The whole match scan proved one byte per character. Charge a
+            // single lookup per nonempty offset instead of scanning it again.
+            ctx.charge(1)?;
+            at.checked_sub(base)
+                .ok_or(violation("capture precedes match"))?
+        } else {
+            ops::runes(ctx, text.span(base, at)?)?.0
+        };
+        Ok(Value::int(to_i64(prefix + relative)))
+    };
     for (index, &[start, end]) in indices.as_chunks::<2>().0.iter().enumerate() {
         ctx.charge(1)?;
         let value = if start == ABSENT {
@@ -205,11 +270,12 @@ pub(super) fn data(
             Value::nil()
         } else {
             let value = window(ctx, subject, start, end)?;
-            starts
-                .data
-                .push(Value::int(to_i64(ops::runes(ctx, text.span(0, start)?)?.0)));
-            ends.data
-                .push(Value::int(to_i64(ops::runes(ctx, text.span(0, end)?)?.0)));
+            starts.data.push(offset(ctx, start)?);
+            ends.data.push(if index == 0 {
+                Value::int(to_i64(prefix + width))
+            } else {
+                offset(ctx, end)?
+            });
             value
         };
         if index == 0 {
@@ -247,8 +313,8 @@ pub(super) fn data(
     let ends = Value::from_array(ctx, ends)?;
     let begin = Offset::value(ctx, starts, false)?;
     let end = Offset::value(ctx, ends, true)?;
-    let pre = window(ctx, subject, 0, *indices.at(0)?)?;
-    let post = window(ctx, subject, *indices.at(1)?, text.len())?;
+    let pre = pre.value(ctx, subject)?;
+    let post = post.value(ctx, subject)?;
     let mut entries = Buffer::with_capacity(ctx, 7)?;
     for (name, value) in keys()
         .iter()

@@ -116,11 +116,11 @@ fn service_footprint_stays_bounded() {
         .run(CallOptions::default())
         .unwrap();
 
-    discarded_loop_results_grow_linearly(&engine);
+    array_writes_grow_linearly(&engine);
     rescued_backtraces_escape_filenames_without_uncharged_copies();
 }
 
-fn discarded_loop_results_grow_linearly(engine: &Engine) {
+fn array_writes_grow_linearly(engine: &Engine) {
     for body in [
         "out.push(i)",
         "out += [i]",
@@ -128,31 +128,51 @@ fn discarded_loop_results_grow_linearly(engine: &Engine) {
         "out << i",
         "if i.even?\n out << i\nelse\n out.push(i)\nend",
     ] {
-        let script = engine
-            .compile(&format!(
-                "def run(n: int) -> int\n out: array<int> = []\n for i in 1..n\n {body}\n end\n out.sum\nend"
-            ))
-            .unwrap();
-        let measure = |n: i64| {
-            let before = allocations::snapshot();
-            let result = script
-                .call("run", &[Value::int(n)], CallOptions::default())
-                .unwrap();
-            let bytes = allocations::snapshot()[1] - before[1];
-            assert_eq!(result.value.as_int(), Some(n * (n + 1) / 2));
-            (bytes, result.stats.steps)
-        };
-        let (bytes, steps) = measure(1024);
-        let (twice_bytes, twice_steps) = measure(2048);
-        assert!(
-            twice_bytes <= 3 * bytes,
-            "{body}: {bytes} -> {twice_bytes} bytes"
-        );
-        assert!(
-            twice_steps <= 3 * steps,
-            "{body}: {steps} -> {twice_steps} steps"
+        check_array_growth(
+            engine,
+            &format!("out: array<int> = []\n for i in 1..n\n {body}\n end\n out.sum"),
         );
     }
+    for body in [
+        r#"groups: hash<string, array<int>> = {"k":[]}
+           for i in 1..n
+             groups["k"] << i
+           end
+           groups.fetch("k").sum"#,
+        "rows = [(0...n).map { |i| 0 }]\n for i in 0...n\n rows[0][i] = i+1\n end\n rows.fetch(0).sum",
+        r#"groups: hash<string, array<array<int>>> = {"k":[[]]}
+           for i in 1..n
+             groups["k"][0] << i
+           end
+           groups.fetch("k").fetch(0).sum"#,
+    ] {
+        check_array_growth(engine, body);
+    }
+}
+
+fn check_array_growth(engine: &Engine, body: &str) {
+    let script = engine
+        .compile(&format!("def run(n: int) -> int\n {body}\nend"))
+        .unwrap();
+    let measure = |n: i64| {
+        let before = allocations::snapshot();
+        let result = script
+            .call("run", &[Value::int(n)], CallOptions::default())
+            .unwrap();
+        let bytes = allocations::snapshot()[1] - before[1];
+        assert_eq!(result.value.as_int(), Some(n * (n + 1) / 2));
+        (bytes, result.stats.steps)
+    };
+    let (bytes, steps) = measure(1024);
+    let (twice_bytes, twice_steps) = measure(2048);
+    assert!(
+        twice_bytes <= 3 * bytes,
+        "{body}: {bytes} -> {twice_bytes} bytes"
+    );
+    assert!(
+        twice_steps <= 3 * steps,
+        "{body}: {steps} -> {twice_steps} steps"
+    );
 }
 
 fn rescued_backtraces_escape_filenames_without_uncharged_copies() {

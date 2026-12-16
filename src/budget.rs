@@ -12,6 +12,7 @@ use std::{
 };
 
 pub(crate) const CHUNK: usize = 4096;
+pub(crate) const BYTES_PER_STEP: usize = 64;
 
 /// Names the configured step quota, as Go reports it.
 pub(crate) fn step_quota_message(limit: u64) -> String {
@@ -620,7 +621,7 @@ impl CallContext {
     }
 
     pub(crate) fn work_bytes(&mut self, bytes: usize) -> Result<()> {
-        self.charge((bytes as u64).div_ceil(64))?;
+        self.charge(bytes.div_ceil(BYTES_PER_STEP) as u64)?;
         self.checkpoint()
     }
 
@@ -1200,7 +1201,7 @@ impl Buffer<u8> {
         // One work charge per started 64 bytes, as `extend` charges each chunk.
         *pending += bytes
             .chunks(CHUNK)
-            .map(|chunk| (chunk.len() as u64).div_ceil(64))
+            .map(|chunk| chunk.len().div_ceil(BYTES_PER_STEP) as u64)
             .sum::<u64>();
         Ok(())
     }

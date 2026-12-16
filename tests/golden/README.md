@@ -184,6 +184,17 @@ The [differential tests](../../docs/checker-diff.md), extended to hosts, nested 
 
 ## Counter log
 
+- Repair the index after a single hash deletion and skip redundant scans
+  for the deepest remaining value. Four language and 27 replay cases use
+  fewer steps than `1dfca42f`. The paired comparison found no changes to
+  stable results, memory counters or quota outcomes.
+- Share the scan of the match prefix and compute offsets directly within
+  an ASCII span. Compared with `1dfca42f`, replay case `call1227` uses
+  1,024 fewer steps. Its result, peak and retained bytes are unchanged.
+- Reuse uniquely owned nested containers and avoid looking up a present
+  hash element twice during address selection. Paired with `59185d86`,
+  88 stable cases charge fewer steps. Applied those deltas only. Stable
+  results, quota outcomes, peak and retained bytes are unchanged.
 - Track spare capacity where arrays grow, including ordinary pushes and
   loops with a non-array final expression. Compared with `1aa89b00`, 880
   stable cases retain fewer bytes. Four also have a higher cleanup peak.

@@ -105,6 +105,60 @@ Dynamic string patterns keep their existing compilation path. They would need a
 separate bounded cache with operation-specific errors and capacity charges;
 literal caching introduces no global pattern cache.
 
+## Match context and character offsets
+
+A match stays a protected seven-field object. Its `pre_match` and
+`post_match` strings can refer to the input allocation directly. The
+existing string handle has six spare bytes for two absolute 24-bit byte
+offsets. A view of a view still points directly to the original buffer.
+The all-zero bounds mean the full allocation. Values stay 16 bytes.
+
+Sharing requires a window of at least 4 KiB and an input capacity at most
+twice its length plus 14 bytes (a short delimiter). Smaller windows and
+unrepresentable ranges use the normal copy path. A call pays for the
+backing allocation while any view is live. Returning just one side can
+therefore retain more than a detached copy. Passing that view to another
+execution copies only its visible bytes. Appending to a view also copies.
+
+Each match counts the characters in a long prefix before the match once. Counting
+the rest of the span through the end of the match also proves whether one
+byte equals one character throughout that span. If so, every capture offset
+is a subtraction and addition. Other inputs use the existing rune counter
+for each offset from the shared boundary. Captures and the whole-match
+string keep their existing copy rules.
+
+## Deleting an ordered hash entry
+
+The ordered buffer keeps its public order. Each bounded rotation shifts a
+run of entries left and moves the deleted entry toward the end. The VM
+still charges a step for each entry moved.
+
+When the existing index is private and already the right size, a single
+pass renumbers the surviving positions and finds the empty bucket. Only
+the following collision cluster needs key hashes. An entry moves into
+the gap when that bucket lies on the path from its home to its current
+slot, including when the path wraps around the end of the table. The first
+empty bucket ends the repair. A shared or resized table takes the normal
+rebuild path. The ordered entries and buckets still require linear work.
+
+## Nested writes
+
+A pending write keeps each parent and its selected key until the arguments
+finish evaluating. For `groups[key] << item`, both the hash entry and the
+receiver point at the array. Keeping both live through the update forces a
+copy on every append.
+
+When the receiver contains more than one unit of copy work (64 bytes), the
+VM can release the redundant references from the root down. It stops at the
+first shared parent. A pending write to the same root, a type guard or a
+recovery handler keeps the original path intact. Smaller receivers keep the
+exact-sized copy to avoid retaining spare slots.
+
+Each detached slot temporarily holds nil. The owning parent stays private
+and keeps its original depth. As the VM puts the path back together from
+the leaf up, it uses the child's previous depth to update the parent's
+maximum depth and the count of children at that maximum.
+
 ## Array loop tails
 
 For a loop whose result is discarded or whose expression returns its

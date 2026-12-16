@@ -627,11 +627,12 @@ impl Value {
         ctx: &mut CallContext,
         key: Value,
         value: Value,
+        detached_depth: Option<usize>,
     ) -> Result<Self> {
         let Kind::Hash(mut hash) = self.0 else {
             return Err(Error::new(ErrorKind::Type, "expected hash"));
         };
-        Hash::make_mut(ctx, &mut hash)?.insert(ctx, key, value)?;
+        Hash::make_mut(ctx, &mut hash)?.write(ctx, key, value, detached_depth)?;
         Ok(Self(Kind::Hash(hash)))
     }
     pub(crate) fn push(mut self, ctx: &mut CallContext, values: &[Value]) -> Result<Self> {
@@ -769,11 +770,12 @@ impl Value {
         ctx: &mut CallContext,
         index: usize,
         value: Value,
+        detached_depth: Option<usize>,
     ) -> Result<Self> {
         let Kind::Array(mut heap) = self.0 else {
             return Err(Error::new(ErrorKind::Type, "expected array"));
         };
-        let old = heap.buffer.at(index)?.depth() + 1;
+        let old = detached_depth.unwrap_or(heap.buffer.at(index)?.depth()) + 1;
         let new = value.depth() + 1;
         let heap_depth = usize::from(heap.depth);
         let mut depth = heap_depth.max(new);

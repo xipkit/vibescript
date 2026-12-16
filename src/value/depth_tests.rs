@@ -519,7 +519,15 @@ mod at_max_tests {
                 } else {
                     let index = crate::numeric::hash_word(rng.next()) % slots.len();
                     let depth = (rng.next() % 7) as usize;
-                    value = value.set_array_index(&mut ctx, index, deep(depth)).unwrap();
+                    let previous = if let (2, Kind::Array(heap)) = (op, &mut value.0) {
+                        let child = Arc::get_mut(heap).unwrap().buffer.at_mut(index).unwrap();
+                        Some(std::mem::take(child).depth())
+                    } else {
+                        None
+                    };
+                    value = value
+                        .set_array_index(&mut ctx, index, deep(depth), previous)
+                        .unwrap();
                     slots[index] = depth;
                 }
                 let Kind::Array(heap) = &value.0 else {
@@ -551,22 +559,27 @@ mod at_max_tests {
                     }) {
                         value = value
                             .clone()
-                            .set_hash_index(&mut ctx, key.clone(), deep(depth))
+                            .set_hash_index(&mut ctx, key.clone(), deep(depth), None)
                             .unwrap();
                         slots[old].1 = depth;
                     } else {
                         value = value
                             .clone()
-                            .set_hash_index(&mut ctx, key.clone(), deep(depth))
+                            .set_hash_index(&mut ctx, key.clone(), deep(depth), None)
                             .unwrap();
                         slots.push((key, depth));
                     }
                 } else {
                     let pick = crate::numeric::hash_word(rng.next()) % slots.len();
                     let (key, _) = &slots[pick];
+                    let previous = if let (2, Kind::Hash(hash)) = (op, &mut value.0) {
+                        let child = Arc::get_mut(hash).unwrap().buffer.at_mut(pick).unwrap();
+                        Some(std::mem::take(&mut child.1).depth())
+                    } else {
+                        None
+                    };
                     value = value
-                        .clone()
-                        .set_hash_index(&mut ctx, key.clone(), deep(depth))
+                        .set_hash_index(&mut ctx, key.clone(), deep(depth), previous)
                         .unwrap();
                     slots[pick].1 = depth;
                 }

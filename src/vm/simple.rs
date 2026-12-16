@@ -126,7 +126,14 @@ pub(super) fn run(
                 };
                 let value = stack.top()?;
                 storage.addresses.refresh(ctx, slot, value, &[])?;
-                store(storage, slot, copy(value))?;
+                // A discarded assignment can transfer the operand directly.
+                // The pop still has its own step and source location.
+                if matches!(instructions.get(frame.ip), Some(Op::Pop)) {
+                    store(storage, slot, stack.pop()?)?;
+                    step(ctx, frame)?;
+                } else {
+                    store(storage, slot, copy(value))?;
+                }
             }
             Op::AddStore(n, number) => {
                 if !number && !plain_operand(stack) {

@@ -52,6 +52,27 @@ def workloads():
                 "input.match(/(a)/).as(match_data).captures\nend\n",
                 args=["x" * 500_000 + "a" + "x" * 500_000], expected=["a"])
     cases.append(long)
+
+    literal = Path(__file__).resolve().parents[1] / "benchmarks/xipkit/program/literal_skip.vibe"
+    cases.append(dict(name="literal_skip", source=literal.read_text(), args=[], expected=600 * 72_000))
+    for count in (1, 8, 32):
+        pattern = "X" + "(a)" * count
+        source = ("def run(text: string) -> int\n"
+                  f"  hit = text.match(/{pattern}/).as(match_data)\n"
+                  f"  hit.begin({count}).as(int) + hit.end({count}).as(int)\nend\n")
+        cases.append(dict(name=f"unicode_{count}", source=source, args=["茶" * 20_000 + "X" + "a" * 32],
+                          expected=40_001 + 2 * count))
+    for name, read, expected in [
+        ("whole_context", "[m.pre_match.length,m.to_s.length,m.post_match.length,m.end(0).as(int)]",
+         [100_000, 1, 100_000, 100_001]),
+        ("saved_prefix", "[m.pre_match.length,m.begin(0).as(int)]", [100_000, 100_000]),
+    ]:
+        source = ("def run(text: string) -> array<int>\n"
+                  "  matches = [text.match(/!/).as(match_data)]\n"
+                  "  m = matches.fetch(0)\n"
+                  f"  {read}\nend\n")
+        cases.append(dict(name=name, source=source, args=["q" * 100_000 + "!" + "b" * 100_000],
+                          expected=expected))
     return [{**case, "name": case["name"] + ("_unlimited" if not metered else ""),
              "accounting": metered} for metered in (True, False) for case in cases]
 
