@@ -604,7 +604,7 @@ impl Hash {
         drop(marked);
         if self.buffer.data.is_empty() {
             self.buffer.replace_storage(ctx, Buffer::empty())?;
-        } else if self.buffer.data.len() < self.buffer.data.capacity() / 2 {
+        } else if self.buffer.data.len() < self.buffer.data.capacity() / 4 {
             let mut buffer = Buffer::with_capacity(ctx, self.buffer.data.len())?;
             buffer.extend(ctx, &self.buffer.data)?;
             self.buffer.replace_storage(ctx, buffer)?;
@@ -617,7 +617,7 @@ impl Hash {
         let len = self.buffer.data.len() - 1;
         let mut reusable = self.index.take().filter(|table| {
             len >= INDEX_THRESHOLD
-                && len >= self.buffer.data.capacity() / 2
+                && len >= self.buffer.data.capacity() / 4
                 && index_size(len) == Some(table.buckets.data.len())
         });
         // Move the removed element to the end in bounded chunks, preserving
@@ -639,7 +639,7 @@ impl Hash {
             .ok_or(crate::checked::violation("removed hash entry expected"))?;
         if self.buffer.data.is_empty() {
             self.buffer.replace_storage(ctx, Buffer::empty())?;
-        } else if self.buffer.data.len() < self.buffer.data.capacity() / 2 {
+        } else if self.buffer.data.len() < self.buffer.data.capacity() / 4 {
             let mut buffer = Buffer::with_capacity(ctx, self.buffer.data.len())?;
             buffer.extend(ctx, &self.buffer.data)?;
             self.buffer.replace_storage(ctx, buffer)?;
@@ -1053,6 +1053,54 @@ mod tests {
                 .kind,
             ErrorKind::Recursion
         );
+        assert_eq!(ctx.stats().retained_memory_bytes, 0);
+    }
+
+    #[test]
+    fn shrink_hysteresis_avoids_thrashing_on_alternating_insert_and_delete() {
+        let mut ctx = CallContext::new(CallOptions::default());
+        let mut hash = Hash::empty();
+        let mut keys: Vec<String> = Vec::new();
+        for i in 0..64 {
+            let name = format!("k{i}");
+            let key = ctx.bytes(name.as_bytes()).unwrap();
+            hash.insert(&mut ctx, key, Value::int(i)).unwrap();
+            keys.push(name);
+        }
+        // One more insert doubles buffer capacity from 64 to 128.
+        let extra = ctx.bytes(b"k64").unwrap();
+        hash.insert(&mut ctx, extra, Value::int(64)).unwrap();
+        keys.push("k64".to_owned());
+        assert_eq!(hash.buffer.data.capacity(), 128);
+        let ptr_after_grow = hash.buffer.data.as_ptr();
+
+        // Alternating insert + delete + delete drains from 65 down to 32 with no buffer realloc.
+        let mut next_id = 65i64;
+        while hash.buffer.data.len() > 32 {
+            let name = format!("k{next_id}");
+            let key = ctx.bytes(name.as_bytes()).unwrap();
+            hash.insert(&mut ctx, key, Value::int(next_id)).unwrap();
+            keys.push(name);
+            next_id += 1;
+            for _ in 0..2 {
+                let last = hash.buffer.data.len() - 1;
+                hash.remove(&mut ctx, last).unwrap();
+                keys.pop();
+            }
+            assert_eq!(hash.buffer.data.as_ptr(), ptr_after_grow);
+        }
+        assert_eq!(hash.buffer.data.len(), 32);
+        assert_eq!(hash.buffer.data.capacity(), 128);
+
+        // Dropping to 31 crosses len < cap / 4 (31 < 32) and shrinks storage.
+        hash.remove(&mut ctx, 31).unwrap();
+        keys.pop();
+        assert_eq!(hash.buffer.data.len(), 31);
+        assert_eq!(hash.buffer.data.capacity(), 31);
+        for (i, key) in keys.iter().enumerate() {
+            assert_eq!(hash.find(&mut ctx, key.as_bytes()).unwrap(), Some(i));
+        }
+        drop(hash);
         assert_eq!(ctx.stats().retained_memory_bytes, 0);
     }
 }

@@ -184,6 +184,14 @@ The [differential tests](../../docs/checker-diff.md), extended to hosts, nested 
 
 ## Counter log
 
+- Clamp container growth halfway to remaining memory headroom, shrink arrays
+  and hashes only below one quarter of capacity, and track `at_max` depth
+  counts in `keep_array_range`. Compared with `fc9f0a33`, 78 stable cases
+  charge fewer steps (three conformance, two language, 73 replay, with 72
+  replay cases also lowering peak bytes) and one replay case (`call40495`)
+  takes one extra step and 64 peak bytes while keeping retained bytes
+  unchanged. Applied only these 79 measured deltas; stable results, retained
+  bytes and quota outcomes are unchanged.
 - Repair the index after a single hash deletion and skip redundant scans
   for the deepest remaining value. Four language and 27 replay cases use
   fewer steps than `1dfca42f`. The paired comparison found no changes to
