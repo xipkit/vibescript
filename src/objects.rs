@@ -45,6 +45,7 @@ struct Data {
     entries: Buffer<Entry>,
     classes: Buffer<Arc<Namespace>>,
     imports: Buffer<(u64, Arc<Identity>)>,
+    next_sequence: u64,
     allocations: usize,
     pending: Buffer<usize>,
     /// Container frames for garbage-collection marking. Capacity is reserved
@@ -147,6 +148,7 @@ struct Entry {
 
 struct Identity {
     id: u64,
+    sequence: u64,
     nominal_scope: u64,
     roots: AtomicUsize,
     marked: AtomicBool,
@@ -248,6 +250,12 @@ impl std::fmt::Debug for Instance {
 }
 
 impl Instance {
+    /// Allocation order within this heap, stable across collection and
+    /// independent of the process-wide IDs used for imports.
+    pub(crate) fn heap_sequence(&self) -> u64 {
+        self.identity.sequence
+    }
+
     /// Identifies a type scope independently of copies of its mutable state.
     pub(crate) fn nominal_scope(&self) -> u64 {
         self.identity.nominal_scope
@@ -321,6 +329,7 @@ fn local(ctx: &mut CallContext) -> Result<Arc<Heap>> {
             entries: Buffer::empty(),
             classes: Buffer::empty(),
             imports: Buffer::empty(),
+            next_sequence: 0,
             allocations: 0,
             pending: Buffer::empty(),
             scratch: Buffer::empty(),
@@ -413,6 +422,7 @@ fn new_scoped(
         }
         let identity = Arc::new(Identity {
             id,
+            sequence: data.next_sequence,
             nominal_scope: nominal_scope.unwrap_or(id),
             roots: AtomicUsize::new(1),
             marked: AtomicBool::new(false),
@@ -432,6 +442,8 @@ fn new_scoped(
         });
         let fields = Fields::new(internal.class());
         data.entries.push(ctx, Entry { internal, fields })?;
+        // The checked global ID counter advances at least once per allocation.
+        data.next_sequence += 1;
         data.allocations += 1;
         Ok(external)
     })
