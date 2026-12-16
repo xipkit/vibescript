@@ -1,4 +1,3 @@
-use super::pools::Types;
 use super::{Call, Compiler, Compiling, Op, Program, narrow, syntax, typing::Typing};
 use crate::checked::violation;
 use crate::{Result, Value, compilation::Name, namespace, syntax::modules::Module, value::Kind};
@@ -20,7 +19,6 @@ impl Program {
         functions: &mut crate::compilation::Buffer<syntax::Definition>,
         contexts: &mut crate::compilation::Buffer<(Option<usize>, bool, bool)>,
         typing: &mut Typing,
-        types: &mut Types,
         work: &dyn crate::compilation::Work,
     ) -> Result<usize> {
         let mut stack = vec![self.open_module(module, "", work)?];
@@ -37,7 +35,7 @@ impl Program {
                 .pop()
                 .ok_or(violation("completed module must have a frame"))?;
             let short = frame.short.clone();
-            let index = self.close_module(frame, functions, contexts, typing, types, work)?;
+            let index = self.close_module(frame, functions, contexts, typing, work)?;
             match stack.last_mut() {
                 Some(parent) => parent.nested.push((short.into_string(), index)),
                 None => return Ok(index),
@@ -82,7 +80,6 @@ impl Program {
         functions: &mut crate::compilation::Buffer<syntax::Definition>,
         contexts: &mut crate::compilation::Buffer<(Option<usize>, bool, bool)>,
         typing: &mut Typing,
-        types: &mut Types,
         work: &dyn crate::compilation::Work,
     ) -> Result<usize> {
         let Frame {
@@ -94,15 +91,7 @@ impl Program {
         let index = self.namespaces.len();
         let (ivars, defaults) = typing.class(module.offset);
         let mut fields: Vec<String> = ivars.iter().map(|ivar| ivar.name.to_string()).collect();
-        if !ivars.is_empty() {
-            let mut declared = Vec::with_capacity(ivars.len());
-            for ivar in ivars {
-                work.bytes(ivar.name.len())?;
-                let ty = types.intern(typing.aliases.compile(&name, &ivar.ty, work)?)?;
-                declared.push((ivar.name.into_string(), ty));
-            }
-            self.ivars.insert(index, declared);
-        }
+        typing.record_namespace(module.offset, index, ivars);
         let mut methods = Vec::<namespace::Method>::new();
         for (mut method, visibility) in module.methods {
             work.bytes(name.len() + method.name.len())?;

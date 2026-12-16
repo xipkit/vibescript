@@ -933,11 +933,13 @@ fn compile_mode(
     work: &dyn crate::compilation::Work,
 ) -> Result<Program> {
     let facts = crate::typing::Facts::default();
+    let declared = crate::declared::Declarations::new();
     compile_parsed(
         source,
         syntax::parse(source, work)?,
         hosts,
         file,
+        &declared,
         &facts,
         work,
     )
@@ -950,6 +952,7 @@ pub(crate) fn compile_parsed(
     parsed: syntax::Declarations,
     hosts: Vec<String>,
     file: bool,
+    host_declared: &crate::declared::Declarations,
     facts: &crate::typing::Facts,
     work: &dyn crate::compilation::Work,
 ) -> Result<Program> {
@@ -1035,22 +1038,39 @@ pub(crate) fn compile_parsed(
         extended: Vec::new(),
         outline,
     };
-    let declared = |name: &str| {
-        program.declaration_names.contains_key(name)
-            || parsed.modules.iter().any(|module| module.name == name)
-    };
-    let mut typing = typing::Typing::new(parsed.additions, &parsed.modules, declared, work)?;
+    let mut typing = typing::Typing::new(parsed.additions, work)?;
     let mut members = pools::Members::default();
     let mut types = pools::Types::default();
     for module in parsed.modules {
-        program.register_module(
-            module,
-            &mut defs,
-            &mut contexts,
-            &mut typing,
-            &mut types,
-            work,
-        )?;
+        program.register_module(module, &mut defs, &mut contexts, &mut typing, work)?;
+    }
+    let mut classes = HashMap::new();
+    if !file {
+        for (index, namespace) in program.namespaces.iter().enumerate() {
+            work.charge(1)?;
+            work.bytes(namespace.name.len())?;
+            let root = namespace
+                .name
+                .split_once("::")
+                .map_or(namespace.name.as_str(), |(head, _)| head);
+            let proven = namespace.constructor.is_some() && !host_declared.contains_key(root);
+            classes.insert(
+                namespace.name.clone(),
+                if proven { Some(narrow(index)?) } else { None },
+            );
+        }
+    }
+    let declared = |name: &str| program.declaration_names.contains_key(name);
+    let pending_ivars = typing.resolve_aliases(&program.namespaces, classes, declared, work)?;
+    for (index, ivars) in pending_ivars {
+        let scope = program.namespaces.at(index)?.name.as_str();
+        let mut declared = Vec::with_capacity(ivars.len());
+        for ivar in ivars {
+            work.bytes(ivar.name.len())?;
+            let ty = types.intern(typing.aliases.compile(scope, &ivar.ty, work)?)?;
+            declared.push((ivar.name.into_string(), ty));
+        }
+        program.ivars.insert(index, declared);
     }
     // Only named definitions have formal parameters. Their total is known
     // before any bytecode is emitted, including generated namespace methods.
@@ -4433,7 +4453,9 @@ mod budget_tests {
             let mut facts = crate::typing::Facts::default();
             facts.keep_type_checks = keep_type_checks;
             let parsed = syntax::parse(source, &()).unwrap();
-            let program = compile_parsed(source, parsed, Vec::new(), false, &facts, &()).unwrap();
+            let declared = crate::declared::Declarations::new();
+            let program =
+                compile_parsed(source, parsed, Vec::new(), false, &declared, &facts, &()).unwrap();
             let function = &program.functions[1];
             let params = function.params(&program).unwrap();
             assert_eq!(params[0].ty, params[1].ty);
@@ -4455,6 +4477,91 @@ mod budget_tests {
                 keep_type_checks,
             );
         }
+    }
+
+    #[test]
+    fn statically_known_classes_are_proven_while_enums_files_and_host_globals_stay_unproven() {
+        let source = "\
+class Node
+  @v: int
+  def initialize(@v: int)
+  end
+end
+class Bag
+  @items: array<Node>
+  def initialize
+    @items = []
+  end
+  def push(n: Node)
+    @items << n
+  end
+end
+enum Status
+  Open
+  Closed
+end
+type NodeList = array<Node>
+def take_class(n: Node, xs: NodeList) -> Node
+  n
+end
+def take_enum(s: Status) -> Status
+  s
+end
+";
+        let facts = crate::typing::Facts::default();
+        let empty = crate::declared::Declarations::new();
+
+        // Ordinary host script: local class and its alias/array are proven; enum stays unproven.
+        let parsed = syntax::parse(source, &()).unwrap();
+        let program =
+            compile_parsed(source, parsed, Vec::new(), false, &empty, &facts, &()).unwrap();
+        let take_class = &program.functions[program.names["take_class"]];
+        let take_enum = &program.functions[program.names["take_enum"]];
+        assert!(take_class.proven.is_some());
+        assert!(take_class.return_check.is_none());
+        let params = take_class.params(&program).unwrap();
+        assert!(!program.types[params[0].ty.unwrap()].unproven());
+        assert!(!program.types[params[1].ty.unwrap()].unproven());
+        assert!(take_enum.proven.is_none());
+        assert!(take_enum.return_check.is_some());
+        let enum_params = take_enum.params(&program).unwrap();
+        assert!(program.types[enum_params[0].ty.unwrap()].unproven());
+        let bag_push = program
+            .functions
+            .iter()
+            .find(|f| f.name() == "Bag#push")
+            .unwrap();
+        let has_proven_ivar = bag_push
+            .instructions(&program)
+            .unwrap()
+            .iter()
+            .enumerate()
+            .any(|(ip, _)| bag_push.proven_ivar(&program, ip));
+        assert!(
+            has_proven_ivar,
+            "Bag#push should mark @items write as proven"
+        );
+
+        // Required file (`file = true`): classes stay unproven.
+        let parsed = syntax::parse(source, &()).unwrap();
+        let required =
+            compile_parsed(source, parsed, Vec::new(), true, &empty, &facts, &()).unwrap();
+        let take_class = &required.functions[required.names["take_class"]];
+        assert!(take_class.proven.is_none());
+        assert!(take_class.return_check.is_some());
+
+        // Host-declared global with the same name as a class: stays unproven.
+        let mut declared = crate::declared::Declarations::new();
+        declared.insert(
+            "Node".to_owned(),
+            crate::declared::Declaration::global("Node", "any").unwrap(),
+        );
+        let parsed = syntax::parse(source, &()).unwrap();
+        let shadowed =
+            compile_parsed(source, parsed, Vec::new(), false, &declared, &facts, &()).unwrap();
+        let take_class = &shadowed.functions[shadowed.names["take_class"]];
+        assert!(take_class.proven.is_none());
+        assert!(take_class.return_check.is_some());
     }
 
     #[test]

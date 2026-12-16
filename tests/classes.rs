@@ -858,3 +858,255 @@ fn a_field_read_before_initialize_assigns_it_does_not_compile() {
         assert_eq!(diagnostic.span.start, source.find(at).unwrap(), "{source}");
     }
 }
+
+#[test]
+fn proven_class_types_skip_per_element_walks_and_keep_ivar_cow() {
+    // Passing `array<Node>` (directly or through a type alias) to a typed
+    // helper must do O(1) work per call regardless of array length.
+    let array_steps = |len: usize, alias: bool| -> u64 {
+        let param = if alias { "NodeList" } else { "array<Node>" };
+        let source = format!(
+            "class Node\n  @v: int\n  def initialize(@v: int)\n  end\n  def v -> int\n    @v\n  end\nend\n\
+             type NodeList = array<Node>\n\
+             def peek(xs: {param}, i: int) -> int\n  xs.fetch(i).v\nend\n\
+             def run -> int\n  xs: array<Node> = (0...{len}).map {{ |i| Node.new(i) }}\n  \
+             s = 0\n  for i in 0...64\n    s += peek(xs, i % {len})\n  end\n  s\nend\n"
+        );
+        steps(&source)
+    };
+    let build_only = |len: usize| -> u64 {
+        let source = format!(
+            "class Node\n  @v: int\n  def initialize(@v: int)\n  end\nend\n\
+             def run -> int\n  xs: array<Node> = (0...{len}).map {{ |i| Node.new(i) }}\n  xs.length\nend\n"
+        );
+        steps(&source)
+    };
+    for alias in [false, true] {
+        let small_calls = array_steps(64, alias) - build_only(64);
+        let large_calls = array_steps(512, alias) - build_only(512);
+        assert!(
+            large_calls <= small_calls + 512,
+            "alias={alias}: 64 calls over 512 nodes ({large_calls}) grew vs 64 nodes ({small_calls})"
+        );
+    }
+
+    // Passing `hash<string, Node>` to a typed helper also does O(1) work per call.
+    let hash_steps = |len: usize, calls: usize| -> u64 {
+        let source = format!(
+            "class Node\n  @v: int\n  def initialize(@v: int)\n  end\n  def v -> int\n    @v\n  end\nend\n\
+             def read_node(map: hash<string, Node>, k: string) -> int\n  map.fetch(k).v\nend\n\
+             def run -> int\n  map: hash<string, Node> = {{}}\n  \
+             for i in 0...{len}\n    map[\"k#{{i}}\"] = Node.new(i)\n  end\n  \
+             s = 0\n  for i in 0...{calls}\n    s += read_node(map, \"k0\")\n  end\n  s\nend\n"
+        );
+        steps(&source)
+    };
+    let hash_small = hash_steps(64, 64) - hash_steps(64, 0);
+    let hash_large = hash_steps(512, 64) - hash_steps(512, 0);
+    assert!(
+        hash_large <= hash_small + 512,
+        "hash<string, Node> call steps grew with map size: {hash_small} vs {hash_large}"
+    );
+
+    // Mutating `@items: array<Node>` via `@items << node` skips the per-write
+    // `types::visit` guard compared to `keep_type_checks = true`.
+    let bag_source = "\
+class Node
+  @v: int
+  def initialize(@v: int)
+  end
+end
+class Bag
+  @items: array<Node>
+  def initialize
+    @items = []
+  end
+  def push(n: Node)
+    @items << n
+  end
+  def count -> int
+    @items.length
+  end
+end
+def run -> int
+  b = Bag.new
+  n = Node.new(1)
+  for i in 0...256
+    b.push(n)
+  end
+  b.count
+end
+";
+    let bag_steps = |keep_checks: bool| -> u64 {
+        let mut engine = Engine::new();
+        engine.set_keep_type_checks(keep_checks);
+        let output = engine
+            .compile(bag_source)
+            .unwrap()
+            .call("run", &[], CallOptions::default())
+            .unwrap();
+        assert_eq!(output.value.as_int(), Some(256));
+        output.stats.steps
+    };
+    let proven_push = bag_steps(false);
+    let checked_push = bag_steps(true);
+    assert!(
+        proven_push < checked_push,
+        "proven @items << node ({proven_push}) should save steps over keep_type_checks ({checked_push})"
+    );
+}
+
+#[test]
+fn proven_class_typed_calls_still_reject_wrong_class_values() {
+    let source = "\
+class Node
+  @v: int
+  def initialize(@v: int)
+  end
+  def v -> int
+    @v
+  end
+end
+class Other
+  @v: int
+  def initialize(@v: int)
+  end
+end
+def make_node(v: int) -> Node
+  Node.new(v)
+end
+def make_other(v: int) -> Other
+  Other.new(v)
+end
+def take_scalar(n: Node) -> int
+  n.v
+end
+def take_array(xs: array<Node>) -> int
+  xs.fetch(0).v
+end
+def take_default(n: Node, bonus: int = 1) -> int
+  n.v + bonus
+end
+def cast_scalar(x: any) -> int
+  x.as(Node).v
+end
+def cast_array(x: any) -> int
+  x.as(array<Node>).fetch(0).v
+end
+";
+    let script = Engine::new().compile(source).unwrap();
+    let node = script
+        .call("make_node", &[Value::int(7)], CallOptions::default())
+        .unwrap()
+        .value;
+    let other = script
+        .call("make_other", &[Value::int(9)], CallOptions::default())
+        .unwrap()
+        .value;
+
+    // Valid values succeed.
+    assert_eq!(
+        script
+            .call(
+                "take_scalar",
+                std::slice::from_ref(&node),
+                CallOptions::default()
+            )
+            .unwrap()
+            .value
+            .as_int(),
+        Some(7)
+    );
+    assert_eq!(
+        script
+            .call(
+                "take_array",
+                &[Value::array(vec![node.clone()])],
+                CallOptions::default()
+            )
+            .unwrap()
+            .value
+            .as_int(),
+        Some(7)
+    );
+    assert_eq!(
+        script
+            .call(
+                "take_default",
+                std::slice::from_ref(&node),
+                CallOptions::default()
+            )
+            .unwrap()
+            .value
+            .as_int(),
+        Some(8)
+    );
+
+    // Wrong-class instances are rejected at every typed entry point and cast.
+    for (function, arg) in [
+        ("take_scalar", other.clone()),
+        ("take_array", Value::array(vec![other.clone()])),
+        ("take_default", other.clone()),
+        ("cast_scalar", other.clone()),
+        ("cast_array", Value::array(vec![other])),
+    ] {
+        let error = script
+            .call(function, &[arg], CallOptions::default())
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Type, "{function}: {error}");
+        assert!(
+            error.message.contains("Node"),
+            "{function} error should mention Node: {}",
+            error.message
+        );
+    }
+
+    // A same-named class from another script is also rejected.
+    let foreign = Engine::new()
+        .compile("class Node\n  @v: int\n  def initialize(@v: int)\n  end\nend\ndef make -> Node\n  Node.new(1)\nend\n")
+        .unwrap()
+        .call("make", &[], CallOptions::default())
+        .unwrap()
+        .value;
+    for (function, arg) in [
+        ("take_scalar", foreign.clone()),
+        ("take_array", Value::array(vec![foreign])),
+    ] {
+        let error = script
+            .call(function, &[arg], CallOptions::default())
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Type, "foreign {function}: {error}");
+    }
+
+    // Inside the script, the static checker rejects passing a wrong class.
+    let wrong_internal = format!("{source}\ndef bad -> int\n  take_scalar(Other.new(1))\nend\n");
+    let error = Engine::new().compile(&wrong_internal).err().unwrap();
+    assert_eq!(error.diagnostics()[0].code.to_string(), "V0101");
+}
+
+#[test]
+fn enum_coercion_and_indexed_type_resolution_stay_constant_with_many_declarations() {
+    let build = |extra: usize| -> u64 {
+        let mut source = String::from("enum Status\n  Draft\n  Done\nend\n");
+        for i in 0..extra {
+            source.push_str(&format!("class Extra{i}\nend\n"));
+        }
+        source.push_str(
+            "def take(s: Status) -> Status\n  s\nend\n\
+             def run -> int\n  count = 0\n  \
+             for i in 0...64\n    if take(:draft) == Status::Draft\n      count += 1\n    end\n  end\n  count\nend\n",
+        );
+        let script = Engine::new().compile(&source).unwrap();
+        let output = script.call("run", &[], CallOptions::default()).unwrap();
+        assert_eq!(output.value.as_int(), Some(64));
+        output.stats.steps
+    };
+    let few = build(0);
+    let many = build(64);
+    // Exact-match resolution uses `declaration_names` + direct-indexed
+    // declaration cache, so 64 extra declarations must not add O(64 * 64) steps.
+    assert!(
+        many <= few + 256,
+        "resolve_type scaled with declaration count: 0 extra={few}, 64 extra={many}"
+    );
+}

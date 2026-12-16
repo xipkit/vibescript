@@ -356,7 +356,7 @@ pub(crate) fn annotation(ty: &crate::types::Type) -> Type {
             "type".into(),
             described.as_deref().map(annotation).into_iter().collect(),
         ),
-        TypeKind::Named => Type::name(&ty.name),
+        TypeKind::Class(_) | TypeKind::Named => Type::name(&ty.name),
     };
     if ty.nullable {
         Type::Optional(Box::new(base))

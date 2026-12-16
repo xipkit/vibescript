@@ -74,6 +74,15 @@ pub(super) fn types(
     binding: &str,
     fold: bool,
 ) -> Result<()> {
+    if ctx.options.globals.is_empty() {
+        return Ok(());
+    }
+    if !fold {
+        if input_contains(ctx, binding)? {
+            requires::get(ctx, storage, binding)?;
+        }
+        return Ok(());
+    }
     let sources = std::mem::take(&mut ctx.options.globals);
     let result = (|| {
         let mut names = Buffer::empty();

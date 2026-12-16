@@ -20,7 +20,8 @@ pub(crate) struct Shape {
     _metadata: Option<Charge>,
 }
 
-pub(crate) fn compile(ty: Type) -> Value {
+pub(crate) fn compile(mut ty: Type) -> Value {
+    ty.strip_classes();
     let mut text = Vec::new();
     match format(&ty, &mut text) {
         Ok(()) => (),

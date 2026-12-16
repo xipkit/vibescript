@@ -268,7 +268,7 @@ struct Storage {
     discovered: usize,
     handlers: Buffer<handlers::Handler>,
     namespaces: Buffer<crate::namespace::State>,
-    declarations: Buffer<((usize, usize), Value)>,
+    declarations: Buffer<Option<Value>>,
     texts: TextStack,
     iterations: Buffer<Iteration>,
     iteration_pool: iteration::Pool,
@@ -1484,20 +1484,8 @@ impl Run {
                         )?;
                         continue;
                     }
-                    let mut found = false;
-                    for (key, value) in &mut storage.declarations.data {
-                        ctx.charge(1)?;
-                        if *key == (program.index, index as usize) {
-                            *value = stack.top()?.clone();
-                            found = true;
-                            break;
-                        }
-                    }
-                    if !found {
-                        storage
-                            .declarations
-                            .push(ctx, ((program.index, index as usize), stack.top()?.clone()))?;
-                    }
+                    let value = stack.top()?.clone();
+                    cache_declaration(program, ctx, storage, index as usize, value)?;
                 }
                 Op::Integer(n, radix) => {
                     let text = program
@@ -4068,11 +4056,21 @@ fn prepare_type<'a>(
     (ty, context): (usize, crate::types::Context<'_>),
 ) -> Result<crate::types::Prepared<'a>> {
     let mut failed = None;
-    let prepared = crate::types::prepare(ctx, program.types.at(ty)?, |ctx, name| {
-        resolve_type(program, ctx, frames, storage, lexical, name, false).inspect_err(|_| {
-            failed = Some(name.to_owned());
-        })
-    });
+    let nominal_scope = program
+        .environment
+        .as_ref()
+        .map_or(0, |environment| environment.nominal_scope());
+    let prepared = crate::types::prepare_in_program(
+        ctx,
+        program.types.at(ty)?,
+        &program.namespaces,
+        nominal_scope,
+        |ctx, name| {
+            resolve_type(program, ctx, frames, storage, lexical, name, false).inspect_err(|_| {
+                failed = Some(name.to_owned());
+            })
+        },
+    );
     match (prepared, failed) {
         (Err(error), Some(name)) => Err(crate::types::host_resolution(ctx, context, &name, error)?),
         (prepared, _) => prepared,
@@ -4109,9 +4107,17 @@ fn address_guard<'a>(
     let Some(ty) = property_type(program, ctx, instance, name)? else {
         return Ok(None);
     };
-    crate::types::prepare(ctx, program.types.at(ty)?, |ctx, name| {
-        resolve_type(program, ctx, frames, storage, None, name, false)
-    })
+    let nominal_scope = program
+        .environment
+        .as_ref()
+        .map_or(0, |environment| environment.nominal_scope());
+    crate::types::prepare_in_program(
+        ctx,
+        program.types.at(ty)?,
+        &program.namespaces,
+        nominal_scope,
+        |ctx, name| resolve_type(program, ctx, frames, storage, None, name, false),
+    )
     .map(Some)
 }
 
@@ -4192,11 +4198,15 @@ fn resolve_type(
             let mut found = None;
             for (slot, candidate) in function.local_names(&frame.program)?.iter().enumerate() {
                 ctx.charge(1)?;
-                if let Some(value) = storage.locals.at(frame.local_base() + slot)?
-                    && let Some(value) =
+                if let Some(value) = storage.locals.at(frame.local_base() + slot)? {
+                    if member.is_none() && !matches!(value.0, Kind::Enum(_) | Kind::Namespace(_)) {
+                        continue;
+                    }
+                    if let Some(value) =
                         type_candidate(ctx, candidate, value, binding, member, fold, enum_only)?
-                {
-                    merge_type(&mut found, value, binding)?;
+                    {
+                        merge_type(&mut found, value, binding)?;
+                    }
                 }
             }
             if let Some(value) = found {
@@ -4207,87 +4217,180 @@ fn resolve_type(
         let mut found = None;
         let mut declaration = None;
         if let Some(environment) = file_bindings::environment(program) {
-            for (key, value) in crate::objects::bindings(ctx, environment)?.data {
-                let candidate = requires::binding_name(&key)?;
-                if let Some(value) =
-                    type_candidate(ctx, candidate, &value, binding, member, fold, enum_only)?
+            if !fold {
+                if let Some(value) = file_bindings::get(program, ctx, binding)?
+                    && let Some(value) =
+                        type_candidate(ctx, binding, &value, binding, member, false, enum_only)?
                 {
-                    merge_type(&mut found, value, binding)?;
+                    return Ok(value);
                 }
-            }
-            if let Some(value) = found {
-                return Ok(value);
+            } else {
+                for (key, value) in crate::objects::bindings(ctx, environment)?.data {
+                    let candidate = requires::binding_name(&key)?;
+                    if let Some(value) =
+                        type_candidate(ctx, candidate, &value, binding, member, fold, enum_only)?
+                    {
+                        merge_type(&mut found, value, binding)?;
+                    }
+                }
+                if let Some(value) = found {
+                    return Ok(value);
+                }
             }
         }
         globals::types(ctx, storage, binding, fold)?;
         if !storage.bindings.buffer.data.is_empty() {
-            for index in 0..storage.bindings.buffer.data.len() {
+            if !fold {
+                if let Some(index) = storage.bindings.find(ctx, binding.as_bytes())? {
+                    let (key, value) = storage.bindings.buffer.at(index)?;
+                    let candidate = requires::binding_name(key)?;
+                    if let Some(value) =
+                        type_candidate(ctx, candidate, value, binding, member, false, enum_only)?
+                    {
+                        return Ok(value);
+                    }
+                }
+            } else {
+                for index in 0..storage.bindings.buffer.data.len() {
+                    ctx.charge(1)?;
+                    let (key, value) = storage.bindings.buffer.at(index)?;
+                    let candidate = requires::binding_name(key)?;
+                    if let Some(value) =
+                        type_candidate(ctx, candidate, value, binding, member, fold, enum_only)?
+                    {
+                        merge_type(&mut found, value, binding)?;
+                    }
+                }
+                if let Some(value) = found {
+                    return Ok(value);
+                }
+            }
+        }
+        if !fold {
+            if let Some(target) = Global::parse(binding) {
+                for (index, (global, original)) in program.globals.iter().enumerate() {
+                    ctx.charge(1)?;
+                    if *global != target {
+                        continue;
+                    }
+                    let scoped = if file_bindings::environment(program).is_some() {
+                        Some(global_value(program, ctx, storage, index)?)
+                    } else {
+                        None
+                    };
+                    let value = match scoped.as_ref() {
+                        Some(value) => value,
+                        None => storage
+                            .globals
+                            .at(program.global_base + index)?
+                            .as_ref()
+                            .unwrap_or(original),
+                    };
+                    if let Some(value) = type_candidate(
+                        ctx,
+                        global.name(),
+                        value,
+                        binding,
+                        member,
+                        false,
+                        enum_only,
+                    )? {
+                        merge_type(&mut found, value, binding)?;
+                    }
+                    break;
+                }
+            }
+            if let Some(&index) = program.declaration_names.get(binding) {
                 ctx.charge(1)?;
-                let (key, value) = storage.bindings.buffer.at(index)?;
-                let candidate = requires::binding_name(key)?;
+                let value = program.declarations.at(index)?;
+                let name = match &value.0 {
+                    Kind::Enum(enumeration) => Some(enumeration.definition.name.as_str()),
+                    Kind::Namespace(namespace) => Some(namespace.definition.name.as_str()),
+                    _ => None,
+                };
+                if let Some(name) = name {
+                    let scoped = if program.file {
+                        file_bindings::get(program, ctx, name)?
+                    } else {
+                        requires::get(ctx, storage, name)?
+                    };
+                    let cached = if scoped.is_none() {
+                        cached_declaration(program, storage, index)?
+                    } else {
+                        None
+                    };
+                    if found.is_none()
+                        && member.is_none()
+                        && let Some(value) = cached
+                        && matches!(value.0, Kind::Enum(_) | Kind::Namespace(_))
+                    {
+                        return Ok(value.clone());
+                    }
+                    let value = scoped.as_ref().or(cached).unwrap_or(value);
+                    if let Some(value) =
+                        type_candidate(ctx, name, value, binding, member, false, enum_only)?
+                    {
+                        if found.is_none() {
+                            declaration = Some(index);
+                        }
+                        merge_type(&mut found, value, binding)?;
+                    }
+                }
+            }
+        } else {
+            for (index, (global, original)) in program.globals.iter().enumerate() {
+                ctx.charge(1)?;
+                if !type_name_matches(ctx, global.name(), binding, fold)? {
+                    continue;
+                }
+                let scoped = if file_bindings::environment(program).is_some() {
+                    Some(global_value(program, ctx, storage, index)?)
+                } else {
+                    None
+                };
+                let value = match scoped.as_ref() {
+                    Some(value) => value,
+                    None => storage
+                        .globals
+                        .at(program.global_base + index)?
+                        .as_ref()
+                        .unwrap_or(original),
+                };
                 if let Some(value) =
-                    type_candidate(ctx, candidate, value, binding, member, fold, enum_only)?
+                    type_candidate(ctx, global.name(), value, binding, member, fold, enum_only)?
                 {
                     merge_type(&mut found, value, binding)?;
                 }
             }
-            if let Some(value) = found {
-                return Ok(value);
-            }
-        }
-        for (index, (global, original)) in program.globals.iter().enumerate() {
-            ctx.charge(1)?;
-            if !type_name_matches(ctx, global.name(), binding, fold)? {
-                continue;
-            }
-            let scoped = if file_bindings::environment(program).is_some() {
-                Some(global_value(program, ctx, storage, index)?)
-            } else {
-                None
-            };
-            let value = match scoped.as_ref() {
-                Some(value) => value,
-                None => storage
-                    .globals
-                    .at(program.global_base + index)?
-                    .as_ref()
-                    .unwrap_or(original),
-            };
-            if let Some(value) =
-                type_candidate(ctx, global.name(), value, binding, member, fold, enum_only)?
-            {
-                merge_type(&mut found, value, binding)?;
-            }
-        }
-        for (index, value) in program.declarations.iter().enumerate() {
-            ctx.charge(1)?;
-            let name = match &value.0 {
-                Kind::Enum(enumeration) => &enumeration.definition.name,
-                Kind::Namespace(namespace) => &namespace.definition.name,
-                _ => continue,
-            };
-            if !type_name_matches(ctx, name, binding, fold)? {
-                continue;
-            }
-            let scoped = if program.file {
-                file_bindings::get(program, ctx, name)?
-            } else {
-                requires::get(ctx, storage, name)?
-            };
-            let value = scoped.as_ref().unwrap_or_else(|| {
-                storage
-                    .declarations
-                    .data
-                    .iter()
-                    .find(|(slot, _)| *slot == (program.index, index))
-                    .map_or(value, |(_, value)| value)
-            });
-            if let Some(value) = type_candidate(ctx, name, value, binding, member, fold, enum_only)?
-            {
-                if found.is_none() {
-                    declaration = Some(index);
+            for (index, value) in program.declarations.iter().enumerate() {
+                ctx.charge(1)?;
+                let name = match &value.0 {
+                    Kind::Enum(enumeration) => &enumeration.definition.name,
+                    Kind::Namespace(namespace) => &namespace.definition.name,
+                    _ => continue,
+                };
+                if !type_name_matches(ctx, name, binding, fold)? {
+                    continue;
                 }
-                merge_type(&mut found, value, binding)?;
+                let scoped = if program.file {
+                    file_bindings::get(program, ctx, name)?
+                } else {
+                    requires::get(ctx, storage, name)?
+                };
+                let cached = if scoped.is_none() {
+                    cached_declaration(program, storage, index)?
+                } else {
+                    None
+                };
+                let value = scoped.as_ref().or(cached).unwrap_or(value);
+                if let Some(value) =
+                    type_candidate(ctx, name, value, binding, member, fold, enum_only)?
+                {
+                    if found.is_none() {
+                        declaration = Some(index);
+                    }
+                    merge_type(&mut found, value, binding)?;
+                }
             }
         }
         if let Some(value) = found {
@@ -4633,6 +4736,46 @@ fn global_index(program: &Program, name: &str) -> Option<usize> {
         .position(|(kind, _)| *kind == namespace)
 }
 
+fn cached_declaration<'a>(
+    program: &Program,
+    storage: &'a Storage,
+    index: usize,
+) -> Access<Option<&'a Value>> {
+    let Some(base) = storage.programs.at(program.index)?.declarations_base() else {
+        return Ok(None);
+    };
+    Ok(storage.declarations.at(base + index)?.as_ref())
+}
+
+fn cache_declaration(
+    program: &Program,
+    ctx: &mut CallContext,
+    storage: &mut Storage,
+    index: usize,
+    value: Value,
+) -> Result<()> {
+    let base = match storage.programs.at(program.index)?.declarations_base() {
+        Some(base) => base,
+        None => {
+            let base = storage.declarations.data.len();
+            storage
+                .declarations
+                .ensure(ctx, base + program.declarations.len())?;
+            storage
+                .declarations
+                .data
+                .resize(base + program.declarations.len(), None);
+            storage
+                .programs
+                .at_mut(program.index)?
+                .set_declarations_base(base)?;
+            base
+        }
+    };
+    *storage.declarations.at_mut(base + index)? = Some(value);
+    Ok(())
+}
+
 fn declaration_value(
     program: &Program,
     ctx: &mut CallContext,
@@ -4658,11 +4801,8 @@ fn declaration_value(
     {
         return Ok(value);
     }
-    for (cached, value) in &storage.declarations.data {
-        ctx.charge(1)?;
-        if *cached == (program.index, index) {
-            return Ok(value.clone());
-        }
+    if let Some(value) = cached_declaration(program, storage, index)? {
+        return Ok(value.clone());
     }
     let value = if let Kind::Namespace(namespace) = &program.declarations.at(index)?.0 {
         namespaces::value(program, ctx, storage, namespace.definition.index)?
@@ -4685,9 +4825,7 @@ fn declaration_value(
             &value,
         )?;
     }
-    storage
-        .declarations
-        .push(ctx, ((program.index, index), value.clone()))?;
+    cache_declaration(program, ctx, storage, index, value.clone())?;
     Ok(value)
 }
 

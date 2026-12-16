@@ -48,7 +48,7 @@ impl Description for Type {
             TypeKind::Union(options) => View::Union(options),
             TypeKind::Tuple(elements) => View::Tuple(elements),
             TypeKind::Literal(described) => View::Literal(described.as_deref()),
-            TypeKind::Named => View::Named,
+            TypeKind::Class(_) | TypeKind::Named => View::Named,
         }
     }
 }

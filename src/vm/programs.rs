@@ -65,6 +65,26 @@ pub(super) struct Entry {
     /// Where the program's shared literals start in [`Storage::shared`],
     /// once the call has imported one.
     pub shared: Option<usize>,
+    /// Where the program's cached declarations start in
+    /// [`Storage::declarations`], once the call has resolved one, stored as
+    /// `base + 1` so it fits in [`Entry`]'s existing padding.
+    declarations: Option<std::num::NonZeroU32>,
+}
+
+impl Entry {
+    pub(super) fn declarations_base(&self) -> Option<usize> {
+        self.declarations.map(|base| base.get() as usize - 1)
+    }
+
+    pub(super) fn set_declarations_base(&mut self, base: usize) -> Access<()> {
+        let encoded = base
+            .checked_add(1)
+            .and_then(|value| u32::try_from(value).ok())
+            .and_then(std::num::NonZeroU32::new)
+            .ok_or(violation("declaration cache base overflow"))?;
+        self.declarations = Some(encoded);
+        Ok(())
+    }
 }
 
 pub(super) struct Activation {
@@ -165,9 +185,15 @@ pub(super) fn load(
         let shared = previous
             .shared
             .map(|base| (base, previous.program.shared.len()));
+        let declarations = previous
+            .declarations_base()
+            .map(|base| (base, previous.program.declarations.len()));
         let (global_base, global_len) = (previous.program.global_base, previous.program.global_len);
         if let Some((base, len)) = shared {
             storage.shared.span_mut(base, base + len)?.fill(None);
+        }
+        if let Some((base, len)) = declarations {
+            storage.declarations.span_mut(base, base + len)?.fill(None);
         }
         ctx.regex_literals.clear_program(index);
         ctx.charge(global_len as u64)?;
@@ -202,6 +228,7 @@ pub(super) fn load(
         failed: false,
         release,
         shared: None,
+        declarations: None,
     };
     if let Some(index) = vacant {
         *storage.programs.at_mut(index)? = entry;
@@ -289,11 +316,11 @@ pub(super) fn release(ctx: &mut CallContext, storage: &mut Storage) -> Result<()
                     .transpose()?;
             }
         }
-        ctx.charge(storage.declarations.data.len() as u64)?;
-        storage
-            .declarations
-            .data
-            .retain(|((index, _), _)| *index != program.index);
+        let len = program.declarations.len();
+        if let Some(base) = entry.declarations_base() {
+            ctx.charge(len as u64)?;
+            storage.declarations.span_mut(base, base + len)?.fill(None);
+        }
         entry.release = false;
     }
     Ok(())

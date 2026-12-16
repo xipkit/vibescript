@@ -2349,3 +2349,45 @@ fn finding_a_required_file_counts_toward_the_compilations_budget() {
         roots.len()
     );
 }
+
+#[test]
+fn required_file_classes_stay_unproven_and_reject_wrong_class_values() {
+    let files = Files::new();
+    files.write(
+        "nodes.vibe",
+        "\
+class Node
+  @v: int
+  def initialize(@v: int)
+  end
+  def v -> int
+    @v
+  end
+end
+def make(v: int) -> Node
+  Node.new(v)
+end
+def take(n: Node) -> int
+  n.v
+end
+",
+    );
+    let engine = files.engine();
+    // Valid call with the required file's own `Node` succeeds.
+    let ok_script = engine
+        .compile("m = require(\"nodes\")\nm.take(m.make(11))\n")
+        .unwrap();
+    assert_eq!(
+        ok_script
+            .run(CallOptions::default())
+            .unwrap()
+            .value
+            .as_int(),
+        Some(11)
+    );
+    // Passing a same-named `Node` declared in the requiring script is refused.
+    let wrong_script = "class Node\n  @v: int\n  def initialize(@v: int)\n  end\nend\n\
+                        m = require(\"nodes\")\nm.take(Node.new(11))\n";
+    let error = engine.compile(wrong_script).err().unwrap();
+    assert_eq!(common::codes(&error), ["V0101"]);
+}
