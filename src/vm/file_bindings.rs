@@ -33,6 +33,66 @@ pub(super) fn set(
     crate::objects::set(ctx, environment, name, value)
 }
 
+/// Appends `b` onto a required-file binding in place when `a` still shares its
+/// storage, falling back to `+` and [`set`] otherwise.
+pub(super) fn add(
+    program: &Program,
+    ctx: &mut CallContext,
+    storage: &mut Storage,
+    name: &str,
+    a: Value,
+    b: Value,
+) -> Result<Value> {
+    let environment = environment(program)
+        .ok_or(violation("file must have an environment"))?
+        .clone();
+    let a = match crate::objects::add_named(ctx, &environment, name, a, &b)? {
+        Ok((field, updated)) => {
+            storage.addresses.refresh(
+                ctx,
+                address::Root::Environment(environment, field),
+                &updated,
+                &[],
+            )?;
+            return Ok(updated);
+        }
+        Err(rejected) => rejected,
+    };
+    let value = ops::binary(ctx, "+", a, b)?;
+    set(program, ctx, storage, name, &value)?;
+    Ok(value)
+}
+
+/// Concatenates string `args` onto a required-file binding in place when `a`
+/// still shares its storage, falling back otherwise.
+pub(super) fn concat(
+    program: &Program,
+    ctx: &mut CallContext,
+    storage: &mut Storage,
+    name: &str,
+    a: Value,
+    args: &[Value],
+) -> Result<Value> {
+    let environment = environment(program)
+        .ok_or(violation("file must have an environment"))?
+        .clone();
+    let mut a = match crate::objects::concat_named(ctx, &environment, name, a, args)? {
+        Ok((field, updated)) => {
+            storage.addresses.refresh(
+                ctx,
+                address::Root::Environment(environment, field),
+                &updated,
+                &[],
+            )?;
+            return Ok(updated);
+        }
+        Err(rejected) => rejected,
+    };
+    let value = crate::text::basic::concat_in_place(ctx, &mut a, args)?;
+    set(program, ctx, storage, name, &value)?;
+    Ok(value)
+}
+
 pub(super) fn address(program: &Program, ctx: &mut CallContext, name: &str) -> Result<Address> {
     crate::objects::address(
         ctx,

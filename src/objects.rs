@@ -831,6 +831,85 @@ pub(crate) fn set_slot(
     })
 }
 
+/// Appends to declared field `slot` in place when `a` still matches its stored
+/// value, mapping array operands across the heap boundary when needed.
+pub(crate) fn add_slot(
+    ctx: &mut CallContext,
+    instance: &Arc<Instance>,
+    slot: usize,
+    a: Value,
+    b: &Value,
+) -> Result<std::result::Result<Value, Value>> {
+    add_in_heap(ctx, instance, a, b, |ctx, fields, a, rhs| {
+        fields.add_slot(ctx, slot, a, rhs)
+    })
+}
+
+/// Appends to named field `name` in place when `a` still matches its stored
+/// value, returning `(field_slot, updated)` on success.
+pub(crate) fn add_named(
+    ctx: &mut CallContext,
+    instance: &Arc<Instance>,
+    name: &str,
+    a: Value,
+    b: &Value,
+) -> Result<std::result::Result<(usize, Value), Value>> {
+    let class = instance.class().clone();
+    add_in_heap(ctx, instance, a, b, |ctx, fields, a, rhs| {
+        fields.add_named(ctx, &class, name, a, rhs)
+    })
+}
+
+/// Concatenates string `args` onto existing named string field `name` in
+/// place when `a` still shares its storage.
+pub(crate) fn concat_named(
+    ctx: &mut CallContext,
+    instance: &Arc<Instance>,
+    name: &str,
+    a: Value,
+    args: &[Value],
+) -> Result<std::result::Result<(usize, Value), Value>> {
+    let heap = instance.writable_heap(ctx)?;
+    let class = instance.class().clone();
+    heap.with(|data| {
+        data.fields_mut(instance)?
+            .concat_named(ctx, &class, name, a, args)
+    })
+}
+
+fn add_in_heap<T>(
+    ctx: &mut CallContext,
+    instance: &Arc<Instance>,
+    a: Value,
+    b: &Value,
+    apply: impl FnOnce(
+        &mut CallContext,
+        &mut Fields,
+        Value,
+        &Value,
+    ) -> Result<std::result::Result<T, Value>>,
+) -> Result<std::result::Result<T, Value>> {
+    let heap = instance.writable_heap(ctx)?;
+    let imported_b = if matches!(a.0, Kind::Array(_)) && matches!(b.0, Kind::Array(_)) {
+        Some(ctx.import(b)?)
+    } else {
+        None
+    };
+    heap.with(|data| {
+        let rhs = if let Some(ref imported) = imported_b {
+            if data.map(ctx, &heap, imported, true)?.is_some() {
+                return Ok(Err(a));
+            }
+            data.reserve_scratch(ctx, a.depth().max(imported.depth()))?;
+            imported
+        } else {
+            b
+        };
+        let fields = data.fields_mut(instance)?;
+        apply(ctx, fields, a, rhs)
+    })
+}
+
 fn import_root(ctx: &mut CallContext, instance: &Arc<Instance>) -> Result<Arc<Instance>> {
     if ctx.snapshot_objects.is_some() {
         return snapshot_root(ctx, instance);

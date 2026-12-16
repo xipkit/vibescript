@@ -1,6 +1,6 @@
 use super::pools::Types;
 use super::{Call, Compiler, Compiling, Op, Program, narrow, syntax, typing::Typing};
-use crate::checked::violation;
+use crate::checked::{Checked, violation};
 use crate::{Result, Value, compilation::Name, namespace, syntax::modules::Module, value::Kind};
 
 struct Frame {
@@ -334,6 +334,18 @@ impl<'x> Compiling<'_, 'x> {
             "**=" => Some("**"),
             _ => None,
         };
+        if binary == Some("+")
+            && name.starts_with('@')
+            && self.c().local_type(name)?.copied().flatten().is_none()
+        {
+            self.expr(target).await?;
+            self.assignment_rhs(binding, &[rhs]).await?;
+            let mut c = self.c();
+            let member = c.call_site(name, false)?.name;
+            let add = c.emit(Op::NamespaceAdd(member));
+            *c.instructions.locations.at_mut(add)? = target.offset;
+            return Ok(());
+        }
         if binary.is_some() {
             self.expr(target).await?;
         }

@@ -184,6 +184,14 @@ The [differential tests](../../docs/checker-diff.md), extended to hosts, nested 
 
 ## Counter log
 
+- Reuse the left buffer in place for compound `+=` on index, member, instance,
+  namespace, global, and required-file targets, for `String#concat`, and for
+  leading self-interpolation (`s = "#{s}..."`). Paired against `dbd42de4`,
+  427 stable cases charge fewer steps (31 compatibility, 134 conformance, 220
+  language, 42 replay). Peak bytes drop in six cases and rise by 112 bytes in
+  replay case `call14476`, with retained bytes unchanged. Applied only those
+  427 measured deltas; `call14478` keeps its original record while tripping the
+  65,536-byte memory quota on the same source line (`5:12` instead of `5:22`).
 - Load named timezones once per process outside any call's quotas, as the
   local zone is, and share the parsed data. Compared with `09af899d`, 299
   language and 9 replay cases that name a zone charge about 620 fewer steps

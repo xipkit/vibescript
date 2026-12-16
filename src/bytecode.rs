@@ -49,12 +49,14 @@ pub(crate) enum Op {
     BindField(u32, u32),
     InstanceField(u32),
     InstanceStore(u32),
+    InstanceAdd(u32),
     InstanceAddress(u32),
     NamespaceSelf(u32),
     NamespaceConstant(u32, u32),
     NamespaceConstantAddress(u32, u32),
     NamespaceVariable(u32, bool),
     NamespaceStore(u32),
+    NamespaceAdd(u32),
     NamespaceAddress(u32, bool),
     AmbientValue(u32, u32),
     AmbientAddress(u32, u32),
@@ -74,6 +76,7 @@ pub(crate) enum Op {
     Global(u32),
     GlobalReceiver(u32, Receiving),
     StoreGlobal(u32),
+    GlobalAdd(u32),
     ResolveGlobalCall(u32),
     AddressGlobal(u32),
     Integer(u32, u32),
@@ -109,10 +112,13 @@ pub(crate) enum Op {
     /// The flag marks an append whose enclosing loop result is unused.
     Shovel(CallSite, bool),
     AddStore(u32, bool),
+    ConcatStore(u32, u32, bool),
     Array(u32),
     TextStart,
+    TextPrefix,
     TextPart,
     TextEnd(bool),
+    TextStore(u32),
     /// Builds a hash literal from `.0` key-value pairs on the stack; `.1` is
     /// set when all keys are statically distinct strings below the index
     /// threshold, letting the VM skip duplicate-key scans.
@@ -131,6 +137,7 @@ pub(crate) enum Op {
     AddressNamespaceField(CallSite),
     AddressMemberTarget(CallSite, bool),
     AddressStore,
+    AddressAdd,
     AddressDrop,
     Mutate(CallSite, u32),
     /// Selects a destructuring target's value by an index into
@@ -200,9 +207,13 @@ pub(crate) enum Extended {
     Shovel(CallSite, bool),
     AddressTarget(u32, bool),
     AddressStore,
+    AddressAdd,
+    ConcatStore(u32, u32, bool),
     TextStart,
+    TextPrefix,
     TextPart,
     TextEnd(bool),
+    TextStore(u32),
     Hash(u32, bool),
 }
 
@@ -215,9 +226,13 @@ impl Extended {
             Self::Shovel(site, last) => Op::Shovel(site, last),
             Self::AddressTarget(count, read) => Op::AddressTarget(count, read),
             Self::AddressStore => Op::AddressStore,
+            Self::AddressAdd => Op::AddressAdd,
+            Self::ConcatStore(slot, count, auto) => Op::ConcatStore(slot, count, auto),
             Self::TextStart => Op::TextStart,
+            Self::TextPrefix => Op::TextPrefix,
             Self::TextPart => Op::TextPart,
             Self::TextEnd(symbol) => Op::TextEnd(symbol),
+            Self::TextStore(slot) => Op::TextStore(slot),
             Self::Hash(count, distinct) => Op::Hash(count, distinct),
         }
     }
@@ -1229,6 +1244,7 @@ impl Program {
             for (ip, op) in function.instructions(self)?.iter().enumerate() {
                 work.charge(1)?;
                 let (Op::NamespaceStore(name)
+                | Op::NamespaceAdd(name)
                 | Op::NamespaceAddress(name, _)
                 | Op::BindIvar(name, _)) = *op
                 else {
@@ -1260,6 +1276,7 @@ impl Program {
                     Op::BindIvar(name, _) => self.members.at(name as usize)?,
                     Op::NamespaceVariable(name, _)
                     | Op::NamespaceStore(name)
+                    | Op::NamespaceAdd(name)
                     | Op::NamespaceAddress(name, _) => {
                         let raw = self.members.at(name as usize)?;
                         if !raw.starts_with('@') || raw.starts_with("@@") {
@@ -1284,6 +1301,7 @@ impl Program {
                     Op::BindIvar(_, local) => Op::BindField(slot, local),
                     Op::NamespaceVariable(..) => Op::InstanceField(slot),
                     Op::NamespaceStore(..) => Op::InstanceStore(slot),
+                    Op::NamespaceAdd(..) => Op::InstanceAdd(slot),
                     Op::NamespaceAddress(..) => Op::InstanceAddress(slot),
                     _ => {
                         return Err(crate::checked::internal(
@@ -1777,9 +1795,13 @@ impl Compiler<'_> {
             Op::Shovel(site, last) => Some(Extended::Shovel(site, last)),
             Op::AddressTarget(count, read) => Some(Extended::AddressTarget(count, read)),
             Op::AddressStore => Some(Extended::AddressStore),
+            Op::AddressAdd => Some(Extended::AddressAdd),
+            Op::ConcatStore(slot, count, auto) => Some(Extended::ConcatStore(slot, count, auto)),
             Op::TextStart => Some(Extended::TextStart),
+            Op::TextPrefix => Some(Extended::TextPrefix),
             Op::TextPart => Some(Extended::TextPart),
             Op::TextEnd(symbol) => Some(Extended::TextEnd(symbol)),
+            Op::TextStore(slot) => Some(Extended::TextStore(slot)),
             Op::Hash(count, distinct) => Some(Extended::Hash(count, distinct)),
             _ => None,
         };
@@ -2860,6 +2882,14 @@ impl<'a, 'x> Compiling<'a, 'x> {
                         c.patch(skip, end)?;
                         return Ok(());
                     }
+                    if binary == Some("+") {
+                        self.c().emit(Op::Global(narrow(global)?));
+                        self.assignment_rhs(binding_target, &[rhs]).await?;
+                        let mut c = self.c();
+                        let add = c.emit(Op::GlobalAdd(narrow(global)?));
+                        *c.instructions.locations.at_mut(add)? = target.offset;
+                        return Ok(());
+                    }
                     if binary.is_some() {
                         self.c().emit(Op::Global(narrow(global)?));
                     }
@@ -2894,9 +2924,10 @@ impl<'a, 'x> Compiling<'a, 'x> {
                     return Ok(());
                 }
                 // A proven annotation has no runtime check between addition
-                // and publication, so the local can reuse its own buffer.
+                // and publication, so the local (or required-file binding) can
+                // reuse its own buffer.
                 let check = self.c().local_type(name)?.copied().flatten();
-                let fused = !self.c().program.file && check.is_none();
+                let fused = check.is_none();
                 if binary.is_none()
                     && fused
                     && let Node::Binary("+", left, right) = &rhs.node
@@ -2920,6 +2951,56 @@ impl<'a, 'x> Compiling<'a, 'x> {
                     let mut c = self.c();
                     let instruction = c.number_store(slot, left, right)?;
                     *c.instructions.locations.at_mut(instruction)? = rhs.offset;
+                    return Ok(());
+                }
+                if binary.is_none()
+                    && fused
+                    && let Node::Method(recv, method_name, args, form) = &rhs.node
+                    && method_name == "concat"
+                    && matches!(&recv.node, Node::Var(var) if var == name)
+                    && !expanded(args, self.c().work)?
+                {
+                    let slots = self.begin_assignment_rhs(binding_target, &[rhs])?;
+                    self.expr(recv).await?;
+                    for arg in args {
+                        self.expr(&arg.value).await?;
+                    }
+                    let mut c = self.c();
+                    if slots != 0 {
+                        c.emit(Op::BypassEnd(narrow(slots)?));
+                    }
+                    let auto = *form == CallForm::Auto;
+                    c.call_site("concat", auto)?;
+                    let store = c.emit(Op::ConcatStore(narrow(slot)?, narrow(args.len())?, auto));
+                    *c.instructions.locations.at_mut(store)? = rhs.offset;
+                    return Ok(());
+                }
+                if binary.is_none()
+                    && fused
+                    && let Node::Template(parts, false) = &rhs.node
+                    && let Some((first, tail)) = parts.split_first()
+                    && matches!(&first.node, Node::Var(var) if var == name)
+                {
+                    let slots = self.begin_assignment_rhs(binding_target, &[rhs])?;
+                    self.expr(first).await?;
+                    {
+                        let mut c = self.c();
+                        let prefix = c.emit(Op::TextPrefix);
+                        *c.instructions.locations.at_mut(prefix)? = first.offset;
+                    }
+                    for part in tail {
+                        self.expr(part).await?;
+                        let mut c = self.c();
+                        let instruction = c.emit(Op::TextPart);
+                        *c.instructions.locations.at_mut(instruction)? = part.offset;
+                    }
+                    let mut c = self.c();
+                    c.emit(Op::TextEnd(false));
+                    if slots != 0 {
+                        c.emit(Op::BypassEnd(narrow(slots)?));
+                    }
+                    let store = c.emit(Op::TextStore(narrow(slot)?));
+                    *c.instructions.locations.at_mut(store)? = rhs.offset;
                     return Ok(());
                 }
                 if binary.is_some() {
@@ -2974,16 +3055,21 @@ impl<'a, 'x> Compiling<'a, 'x> {
                     } else {
                         self.assignment_rhs(binding_target, &[rhs]).await?;
                         let mut c = self.c();
-                        let operator = c.number_binary(
-                            binary.ok_or(violation(
-                                "compound assignment must have a binary operator",
-                            ))?,
-                            target,
-                            rhs,
-                        )?;
-                        let store = c.emit(Op::AddressStore);
-                        *c.instructions.locations.at_mut(operator)? = target.offset;
-                        *c.instructions.locations.at_mut(store)? = target.offset;
+                        if binary == Some("+") {
+                            let add = c.emit(Op::AddressAdd);
+                            *c.instructions.locations.at_mut(add)? = target.offset;
+                        } else {
+                            let operator = c.number_binary(
+                                binary.ok_or(violation(
+                                    "compound assignment must have a binary operator",
+                                ))?,
+                                target,
+                                rhs,
+                            )?;
+                            let store = c.emit(Op::AddressStore);
+                            *c.instructions.locations.at_mut(operator)? = target.offset;
+                            *c.instructions.locations.at_mut(store)? = target.offset;
+                        }
                     }
                 }
             }

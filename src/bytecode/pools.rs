@@ -29,6 +29,13 @@ impl MemberNames {
         self.get(slot)
             .ok_or(checked::violation("member name is out of range"))
     }
+
+    /// Finds the slot index of `name`, if interned.
+    pub fn position(&self, name: &str) -> Option<u32> {
+        (0..self.ends.len())
+            .find(|&slot| self.get(slot) == Some(name))
+            .and_then(|slot| narrow(slot).ok())
+    }
 }
 
 #[inline]

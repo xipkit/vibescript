@@ -393,7 +393,9 @@ pub(super) fn run(
                 step(ctx, frame)?;
             }
             Op::Extended(_) => {
-                if !addressed(ctx, program, function, outer, frame, storage, stack)? {
+                if !addressed(
+                    ctx, program, function, outer, frame, storage, stack, shadowed,
+                )? {
                     return Ok(());
                 }
             }
@@ -580,6 +582,7 @@ fn instruction(program: &Program, function: &Function, frame: &Frame) -> Access<
 // Keep the selector small so another outlined instruction cannot rearrange
 // the large update bodies or increase this dispatcher's stack reservation.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn addressed(
     ctx: &mut CallContext,
     program: &Program,
@@ -588,15 +591,24 @@ fn addressed(
     frame: &mut Frame,
     storage: &mut Storage,
     stack: &mut Buffer<Value>,
+    shadowed: bool,
 ) -> Result<bool> {
     match instruction(program, function, frame)? {
         Extended::Mutate(..) => mutate(ctx, program, function, outer, frame, storage, stack),
         Extended::Shovel(..) => shovel(ctx, program, function, outer, frame, storage, stack),
         Extended::AddressTarget(n, read) => address_target(ctx, frame, storage, stack, n, read),
         Extended::AddressStore => address_store(ctx, outer, frame, storage, stack),
+        Extended::AddressAdd => address_add(ctx, outer, frame, storage, stack),
+        Extended::ConcatStore(n, count, _) => concat_store(
+            ctx, outer, function, frame, storage, stack, n, count, shadowed,
+        ),
         Extended::TextStart => text_start(ctx, frame, storage),
+        Extended::TextPrefix => text_prefix(ctx, frame, storage, stack),
         Extended::TextPart => text_part(ctx, frame, storage, stack),
         Extended::TextEnd(symbol) => text_end(ctx, frame, storage, stack, symbol),
+        Extended::TextStore(n) => {
+            text_store(ctx, outer, function, frame, storage, stack, n, shadowed)
+        }
         Extended::Hash(n, distinct) => hash(ctx, frame, stack, n, distinct),
     }
 }
@@ -728,6 +740,129 @@ fn address_store(
     let value = stack.pop()?;
     let recover = handlers::recover_split(outer, frame, &storage.handlers.data);
     let value = assign(ctx, storage, recover, value)?;
+    push(ctx, stack, value)?;
+    Ok(true)
+}
+
+/// Executes an outlined compound `+=` assignment through an address when no
+/// setter, instance indexing, type guard or custom `+` is needed.
+#[inline(never)]
+fn address_add(
+    ctx: &mut CallContext,
+    outer: &[Frame],
+    frame: &mut Frame,
+    storage: &mut Storage,
+    stack: &mut Buffer<Value>,
+) -> Result<bool> {
+    let address = storage.addresses.top()?;
+    if (address.member_target && !matches!(&address.value.0, Kind::Hash(hash) if hash.object))
+        || (!address.member_target && matches!(address.value.0, Kind::Instance(_)))
+        || address.object_binding().is_some()
+        || !plain_operand(stack)
+    {
+        return Ok(false);
+    }
+    step(ctx, frame)?;
+    let right = stack.pop()?;
+    let left = stack.pop()?;
+    let recover = handlers::recover_split(outer, frame, &storage.handlers.data);
+    let value = storage.addresses.add_top(
+        ctx,
+        address::Bindings {
+            recover,
+            guard: None,
+            locals: &mut storage.locals.data,
+            globals: &mut storage.globals.data,
+            bindings: &mut storage.bindings.buffer.data,
+            namespaces: &mut storage.namespaces.data,
+        },
+        left,
+        right,
+    )?;
+    push(ctx, stack, value)?;
+    Ok(true)
+}
+
+/// Appends string arguments in place for `s = s.concat(...)` on an unshadowed
+/// local string.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn concat_store(
+    ctx: &mut CallContext,
+    outer: &[Frame],
+    function: &Function,
+    frame: &mut Frame,
+    storage: &mut Storage,
+    stack: &mut Buffer<Value>,
+    n: u32,
+    count: u32,
+    shadowed: bool,
+) -> Result<bool> {
+    let base = stack.data.len() - count as usize - 1;
+    if !matches!(stack.at(base)?.0, Kind::Bytes(_)) {
+        return Ok(false);
+    }
+    let Some(slot) = local(ctx, outer, function, frame, storage, n as usize, shadowed)? else {
+        return Ok(false);
+    };
+    let (head, tail) = stack
+        .data
+        .get_mut(base..)
+        .and_then(<[_]>::split_first_mut)
+        .ok_or(violation("concat operands must remain on the stack"))?;
+    let a = std::mem::take(head);
+    let updated = concat_local(ctx, storage, slot, a, tail)?;
+    stack.data.truncate(base);
+    push(ctx, stack, updated)?;
+    Ok(true)
+}
+
+/// Starts a template builder with an existing leading value, keeping string
+/// values out of the scratch buffer until final publication.
+#[inline(never)]
+fn text_prefix(
+    ctx: &mut CallContext,
+    frame: &mut Frame,
+    storage: &mut Storage,
+    stack: &mut Buffer<Value>,
+) -> Result<bool> {
+    if matches!(stack.top()?.0, Kind::Instance(_)) {
+        return Ok(false);
+    }
+    step(ctx, frame)?;
+    storage.texts.start(ctx)?;
+    if !matches!(stack.top()?.0, Kind::Bytes(_)) {
+        let value = std::mem::take(stack.top_mut()?);
+        crate::text::append(ctx, &value, storage.texts.top_mut()?)?;
+    }
+    Ok(true)
+}
+
+/// Stores a leading self-interpolation result `s = "#{s}..."` into `n`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn text_store(
+    ctx: &mut CallContext,
+    outer: &[Frame],
+    function: &Function,
+    frame: &mut Frame,
+    storage: &mut Storage,
+    stack: &mut Buffer<Value>,
+    n: u32,
+    shadowed: bool,
+) -> Result<bool> {
+    let Some(slot) = local(ctx, outer, function, frame, storage, n as usize, shadowed)? else {
+        return Ok(false);
+    };
+    let suffix = stack.pop()?;
+    let prefix = stack.pop()?;
+    let value = if matches!(prefix.0, Kind::Nil) {
+        storage.addresses.refresh(ctx, slot, &suffix, &[])?;
+        store(storage, slot, copy(&suffix))?;
+        suffix
+    } else {
+        add_local(ctx, storage, slot, prefix, suffix)?
+    };
     push(ctx, stack, value)?;
     Ok(true)
 }

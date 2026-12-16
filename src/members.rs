@@ -28,7 +28,7 @@ fn dispatch_keywords(
     ctx: &mut CallContext,
     site: CallSite,
     name: &str,
-    receiver: Value,
+    mut receiver: Value,
     args: &crate::arguments::Arguments,
 ) -> Result<(Value, Value)> {
     let (keywords, block) = (!args.keywords.buffer.data.is_empty(), args.block.is_some());
@@ -102,9 +102,14 @@ fn dispatch_keywords(
         )?;
         return Ok((receiver, result));
     }
-    if let Some(result) =
-        crate::text::basic::call(ctx, name, &receiver, &args.positional.data, keywords, block)?
-    {
+    if let Some(result) = crate::text::basic::call(
+        ctx,
+        name,
+        &mut receiver,
+        &args.positional.data,
+        keywords,
+        block,
+    )? {
         return Ok((receiver, result));
     }
     if let Some(result) =
@@ -220,7 +225,7 @@ fn dispatch(
     ctx: &mut CallContext,
     site: CallSite,
     name: &str,
-    receiver: Value,
+    mut receiver: Value,
     args: &[Value],
 ) -> Result<(Value, Value)> {
     // No probe below serves a string's or array's length, and each declines
@@ -236,7 +241,7 @@ fn dispatch(
     if let Some(value) = conversion::call(ctx, site, name, &receiver, args, (false, false))? {
         return Ok((receiver, value));
     }
-    if let Some(result) = crate::text::basic::call(ctx, name, &receiver, args, false, false)? {
+    if let Some(result) = crate::text::basic::call(ctx, name, &mut receiver, args, false, false)? {
         return Ok((receiver, result));
     }
     if let Some(value) = crate::shapes::member(ctx, name, &receiver, args, false, false)? {

@@ -61,6 +61,24 @@ pub(crate) fn can_decrement_depth_count(at_max: usize) -> bool {
     (2..u32::MAX as usize).contains(&at_max)
 }
 
+/// Updates `(depth, at_max)` after an existing child grows strictly deeper.
+pub(crate) fn grow_depth_count(
+    current_depth: usize,
+    current_at_max: usize,
+    old_child: usize,
+    new_child: usize,
+) -> (usize, usize) {
+    let old = old_child + 1;
+    let new = new_child + 1;
+    if new > current_depth {
+        (new, 1)
+    } else if new == current_depth && current_depth > 1 && old != current_depth {
+        (current_depth, current_at_max.saturating_add(1))
+    } else {
+        (current_depth, current_at_max)
+    }
+}
+
 impl<T: Element> Drop for Heap<T> {
     fn drop(&mut self) {
         if usize::from(self.depth) > destroy::SHALLOW && !self.buffer.data.is_empty() {
@@ -860,6 +878,46 @@ impl Value {
         *writable.buffer.at_mut(index)? = value;
         (writable.depth, writable.at_max) = pack_depth_count(depth, at_max);
         Ok(Self(Kind::Array(heap)))
+    }
+    /// Appends `right` onto `self[raw]` in place when this array is uniquely
+    /// owned and slot `index` still holds `left`, preserving depth invariants.
+    pub(crate) fn try_add_array_index(
+        &mut self,
+        ctx: &mut CallContext,
+        raw: i64,
+        left: Value,
+        right: &Value,
+    ) -> Result<std::result::Result<Value, Value>> {
+        let Kind::Array(heap) = &mut self.0 else {
+            return Ok(Err(left));
+        };
+        let Some(writable) = Arc::get_mut(heap) else {
+            return Ok(Err(left));
+        };
+        let len = writable.buffer.data.len();
+        let Some(index) = crate::ops::normalized(raw, len) else {
+            return Ok(Err(left));
+        };
+        if index >= len {
+            return Ok(Err(left));
+        }
+        let slot = writable.buffer.at_mut(index)?;
+        let (old_depth, new_depth) =
+            match crate::ops::add_slot(ctx, slot, left, right, Some(MAX_VALUE_DEPTH))? {
+                Ok(depths) => depths,
+                Err(left) => return Ok(Err(left)),
+            };
+        let updated = slot.clone();
+        if new_depth > old_depth {
+            let (depth, at_max) = grow_depth_count(
+                usize::from(writable.depth),
+                writable.at_max as usize,
+                old_depth,
+                new_depth,
+            );
+            (writable.depth, writable.at_max) = pack_depth_count(depth, at_max);
+        }
+        Ok(Ok(updated))
     }
     pub(crate) fn depth(&self) -> usize {
         match &self.0 {

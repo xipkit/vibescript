@@ -544,3 +544,173 @@ Holder.new
             .unwrap();
     }
 }
+
+#[test]
+fn add_top_reuses_unique_buffers_updates_depth_and_preserves_on_failure() {
+    let script = Engine::new().compile("nil").unwrap();
+    let mut execution =
+        Execution::new(&script, "__main__", &[], &[], CallOptions::default()).unwrap();
+    let ctx = &mut execution.context;
+    let storage = &mut execution.run.as_mut().unwrap().storage;
+
+    let mut sbuf = Buffer::with_capacity(ctx, 128).unwrap();
+    sbuf.extend(ctx, &[b'a'; 72]).unwrap();
+    let leaf = Value::from_bytes(ctx, sbuf).unwrap();
+    let leaf_ptr = leaf.as_bytes().unwrap().as_ptr();
+    let mut inner_hash = crate::hash::Hash::empty();
+    let buf_key = ctx.bytes(b"buf").unwrap();
+    inner_hash.insert(ctx, buf_key.clone(), leaf).unwrap();
+    let inner = Value::from_hash(ctx, inner_hash).unwrap();
+    let arr = ctx.array(&[inner]).unwrap();
+    let slot = storage.locals.data.len();
+    storage.locals.push(ctx, Some(arr.clone())).unwrap();
+    drop(arr);
+
+    let mut globals = [];
+    let mut bindings = [];
+    let mut namespaces = [];
+    let mut addresses = address::Addresses::empty();
+    let addr = Address::new(Some(slot), storage.locals.data[slot].clone().unwrap());
+    addresses.push(ctx, addr).unwrap();
+    addresses.index_top(ctx, &[Value::int(0)]).unwrap();
+    addresses.push_selector_top(ctx, buf_key).unwrap();
+    let left = addresses.read_target_top(ctx).unwrap();
+    let bang = ctx.bytes(b"!").unwrap();
+    let updated = addresses
+        .add_top(
+            ctx,
+            address::Bindings {
+                guard: None,
+                recover: address::Recover::None,
+                locals: &mut storage.locals.data,
+                globals: &mut globals,
+                bindings: &mut bindings,
+                namespaces: &mut namespaces,
+            },
+            left,
+            bang,
+        )
+        .unwrap();
+    assert_eq!(updated.as_bytes().unwrap().len(), 73);
+    assert_eq!(updated.as_bytes().unwrap().as_ptr(), leaf_ptr);
+
+    // Array depth growth inside a uniquely owned array updates depth and
+    // refuses MAX_VALUE_DEPTH overflow before mutating the slot.
+    let deep_slot = storage.locals.data.len();
+    let elem = ctx.array(&[Value::int(1)]).unwrap();
+    let outer = ctx.array(&[elem]).unwrap();
+    storage.locals.push(ctx, Some(outer)).unwrap();
+    let deep_addr = Address::new(
+        Some(deep_slot),
+        storage.locals.data[deep_slot].clone().unwrap(),
+    );
+    addresses.push(ctx, deep_addr).unwrap();
+    addresses.push_selector_top(ctx, Value::int(0)).unwrap();
+    let left_elem = addresses.read_target_top(ctx).unwrap();
+    let nested_inner = ctx.array(&[Value::int(2)]).unwrap();
+    let nested_rhs = ctx.array(&[nested_inner]).unwrap();
+    let grown = addresses
+        .add_top(
+            ctx,
+            address::Bindings {
+                guard: None,
+                recover: address::Recover::None,
+                locals: &mut storage.locals.data,
+                globals: &mut globals,
+                bindings: &mut bindings,
+                namespaces: &mut namespaces,
+            },
+            left_elem,
+            nested_rhs,
+        )
+        .unwrap();
+    assert_eq!(grown.depth(), 2);
+    assert_eq!(storage.locals.data[deep_slot].as_ref().unwrap().depth(), 3);
+
+    let mut at_limit = Value::int(1);
+    for _ in 0..crate::budget::MAX_VALUE_DEPTH - 1 {
+        at_limit = ctx.array(&[at_limit]).unwrap();
+    }
+    let at_limit_rhs = ctx.array(&[at_limit]).unwrap();
+    let over_addr = Address::new(
+        Some(deep_slot),
+        storage.locals.data[deep_slot].clone().unwrap(),
+    );
+    addresses.push(ctx, over_addr).unwrap();
+    addresses.push_selector_top(ctx, Value::int(0)).unwrap();
+    let left_elem = addresses.read_target_top(ctx).unwrap();
+    let err = addresses
+        .add_top(
+            ctx,
+            address::Bindings {
+                guard: None,
+                recover: address::Recover::Active {
+                    locals_before: deep_slot + 1,
+                },
+                locals: &mut storage.locals.data,
+                globals: &mut globals,
+                bindings: &mut bindings,
+                namespaces: &mut namespaces,
+            },
+            left_elem,
+            at_limit_rhs,
+        )
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Recursion);
+    assert_eq!(
+        storage.locals.data[deep_slot]
+            .as_ref()
+            .unwrap()
+            .as_array()
+            .unwrap()[0]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Step exhaustion mid-append under Recover::Active leaves root intact.
+    let err_slot = storage.locals.data.len();
+    let chunk_s = ctx.bytes(&[b'b'; 80]).unwrap();
+    let mut rec_hash = crate::hash::Hash::empty();
+    let s_key = ctx.bytes(b"s").unwrap();
+    rec_hash.insert(ctx, s_key.clone(), chunk_s).unwrap();
+    let rec = Value::from_hash(ctx, rec_hash).unwrap();
+    storage.locals.push(ctx, Some(rec)).unwrap();
+    let big_rhs = ctx.bytes(&[b'z'; 2 * crate::budget::CHUNK]).unwrap();
+    addresses
+        .push(
+            ctx,
+            Address::new(
+                Some(err_slot),
+                storage.locals.data[err_slot].clone().unwrap(),
+            ),
+        )
+        .unwrap();
+    addresses.push_selector_top(ctx, s_key).unwrap();
+    let left_s = addresses.read_target_top(ctx).unwrap();
+    ctx.options.limits.steps = Some(ctx.stats().steps + 6);
+    let err = addresses
+        .add_top(
+            ctx,
+            address::Bindings {
+                guard: None,
+                recover: address::Recover::Active {
+                    locals_before: err_slot + 1,
+                },
+                locals: &mut storage.locals.data,
+                globals: &mut globals,
+                bindings: &mut bindings,
+                namespaces: &mut namespaces,
+            },
+            left_s,
+            big_rhs,
+        )
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Steps);
+    let preserved = &storage.locals.data[err_slot].as_ref().unwrap();
+    assert_eq!(
+        preserved.as_hash().unwrap()[0].1.as_bytes().unwrap(),
+        &[b'b'; 80]
+    );
+}
