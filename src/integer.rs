@@ -38,26 +38,43 @@ pub(crate) struct Big {
     )]
     words: Arc<Vec<u32>>,
     zeros: usize,
-    _storage: Option<Charge>,
+    // Opposite signs in the same invocation share the charge for the words.
+    storage: Option<Arc<Charge>>,
     header: Option<Charge>,
 }
 
 impl Big {
     fn header_bytes() -> usize {
-        size_of::<Self>() + size_of::<Vec<u32>>() + 4 * size_of::<usize>()
+        size_of::<Self>() + 2 * size_of::<usize>()
     }
 
+    fn storage(ctx: &mut CallContext, mut words: Option<Charge>) -> Result<Option<Arc<Charge>>> {
+        let headers = size_of::<Vec<u32>>() + size_of::<Charge>() + 4 * size_of::<usize>();
+        Charge::merge(&mut words, ctx.reserve(headers)?);
+        Ok(words.map(Arc::new))
+    }
+
+    /// Shares immutable words across calls, accounting for them independently in each.
     pub fn import(ctx: &mut CallContext, value: &Arc<Self>) -> Result<Arc<Self>> {
-        if ctx.owns(&value.header) {
-            return Ok(value.clone());
-        }
-        let storage = ctx.reserve(value.words.capacity() * size_of::<u32>())?;
+        Self::with_sign(ctx, value, value.negative)
+    }
+
+    fn with_sign(ctx: &mut CallContext, value: &Arc<Self>, negative: bool) -> Result<Arc<Self>> {
+        let storage = if ctx.owns(&value.header) {
+            if negative == value.negative {
+                return Ok(value.clone());
+            }
+            value.storage.clone()
+        } else {
+            let words = ctx.reserve(value.words.capacity() * size_of::<u32>())?;
+            Self::storage(ctx, words)?
+        };
         let header = ctx.reserve(Self::header_bytes())?;
         Ok(Arc::new(Self {
-            negative: value.negative,
+            negative,
             words: value.words.clone(),
             zeros: value.zeros,
-            _storage: storage,
+            storage,
             header,
         }))
     }
@@ -239,11 +256,12 @@ fn finish(ctx: &mut CallContext, negative: bool, mut words: Buffer<u32>) -> Resu
     }
     let header = ctx.reserve(Big::header_bytes())?;
     let (data, storage) = words.into_parts();
+    let storage = Big::storage(ctx, storage)?;
     Ok(Value(Kind::Big(Arc::new(Big {
         negative,
         words: Arc::new(data),
         zeros: low_zero_bits,
-        _storage: storage,
+        storage,
         header,
     }))))
 }
@@ -638,7 +656,15 @@ fn long_divide(ctx: &mut CallContext, a: &[u32], b: &[u32]) -> Result<(Buffer<u3
     Ok((quotient, remainder))
 }
 
+/// Changes only the sign of a big integer unless the result fits in an i64.
 pub(crate) fn negate(ctx: &mut CallContext, value: &Value, absolute: bool) -> Result<Value> {
+    if let Kind::Big(big) = &value.0 {
+        let negative = !absolute && !big.negative;
+        if negative && big.words.as_slice() == [0, 1 << 31] {
+            return Ok(Value::int(i64::MIN));
+        }
+        return Ok(Value(Kind::Big(Big::with_sign(ctx, big, negative)?)));
+    }
     let (negative, magnitude) = parts(value)?;
     let words = copy(ctx, magnitude)?;
     finish(ctx, !absolute && !negative, words)
@@ -1130,6 +1156,48 @@ mod tests {
         assert_eq!(second.stats().retained_memory_bytes, retained);
         drop(imported);
         assert_eq!(second.stats().retained_memory_bytes, 0);
+    }
+
+    #[test]
+    fn sign_changes_share_words_and_keep_their_charge_until_the_last_owner_drops() {
+        let mut ctx = unlimited_context();
+        let positive = parse(&mut ctx, &vec![b'f'; 8192], 16).unwrap();
+        let retained = ctx.memory_used();
+        let steps = ctx.stats().steps;
+        ctx.options.limits.memory_bytes = Some(retained + Big::header_bytes());
+        let same = negate(&mut ctx, &positive, true).unwrap();
+        assert_eq!(ctx.memory_used(), retained);
+        let negative = negate(&mut ctx, &positive, false).unwrap();
+        let (Kind::Big(a), Kind::Big(b)) = (&positive.0, &negative.0) else {
+            panic!()
+        };
+        assert!(Arc::ptr_eq(&a.words, &b.words));
+        assert!(!a.negative && b.negative);
+        assert_eq!(ctx.memory_used(), retained + Big::header_bytes());
+        drop(positive);
+        drop(same);
+        assert_eq!(ctx.memory_used(), retained);
+        let absolute = negate(&mut ctx, &negative, true).unwrap();
+        assert!(matches!(&absolute.0, Kind::Big(n) if !n.negative));
+        assert_eq!(ctx.stats().steps, steps);
+        drop(negative);
+        drop(absolute);
+        assert_eq!(ctx.memory_used(), 0);
+    }
+
+    #[test]
+    fn negating_two_to_the_63rd_returns_a_compact_integer_without_allocating() {
+        let mut ctx = unlimited_context();
+        let positive = negate(&mut ctx, &Value::int(i64::MIN), true).unwrap();
+        ctx.options.limits.memory_bytes = Some(ctx.memory_used());
+        assert_eq!(
+            negate(&mut ctx, &positive, false).unwrap().as_int(),
+            Some(i64::MIN)
+        );
+        assert!(matches!(
+            negate(&mut ctx, &positive, true).unwrap().0,
+            Kind::Big(_)
+        ));
     }
 
     /// Deterministic xorshift words, so failures reproduce.
