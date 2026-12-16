@@ -108,7 +108,7 @@ impl Location {
 
 struct Matcher {
     method: &'static str,
-    pattern: Value,
+    literal: Option<ops::LiteralSearch>,
     regex: Option<Arc<Regex>>,
     search: Option<Search>,
     cursor: Cursor,
@@ -137,7 +137,7 @@ impl Matcher {
         }
         Ok(Self {
             method: spec.method(),
-            pattern: spec.pattern.clone(),
+            literal: (!spec.regex).then(|| ops::LiteralSearch::new(spec.pattern.clone())),
             regex,
             search,
             cursor: Cursor::default(),
@@ -175,15 +175,18 @@ impl Matcher {
         if self.done {
             return Ok(None);
         }
-        let pattern = self.pattern.require_bytes()?;
-        let Some(found) = ops::find(ctx, text.tail(self.position)?, pattern, false)? else {
+        let literal = self
+            .literal
+            .as_mut()
+            .ok_or(violation("literal matcher must have a pattern"))?;
+        let Some(found) = literal.next(ctx, text.tail(self.position)?)? else {
             self.done = true;
             return Ok(None);
         };
-        let start = self.position + found;
-        let end = start + pattern.len();
+        let start = self.position + found.start;
+        let end = self.position + found.end;
         self.position = end;
-        if pattern.is_empty() {
+        if start == end {
             if end == text.len() {
                 self.done = true;
             } else {
@@ -311,34 +314,6 @@ fn emit_group(
     Ok(())
 }
 
-fn pass(
-    ctx: &mut CallContext,
-    matcher: &mut Matcher,
-    spec: &Spec,
-    text: &[u8],
-    template: &[u8],
-    first: Location,
-    mut emit: impl FnMut(&mut CallContext, &[u8]) -> Result<()>,
-) -> Result<()> {
-    let mut location = first;
-    let mut appended = 0;
-    loop {
-        ctx.charge(1)?;
-        emit(ctx, text.span(appended, location.whole[0])?)?;
-        matcher.expand(ctx, template, text, location.indices(), &mut emit)?;
-        appended = location.whole[1];
-        drop(location);
-        if !spec.all {
-            break;
-        }
-        let Some(next) = matcher.next(ctx, text)? else {
-            break;
-        };
-        location = next;
-    }
-    emit(ctx, text.tail(appended)?)
-}
-
 pub(crate) fn member(
     ctx: &mut CallContext,
     name: &str,
@@ -366,55 +341,57 @@ pub(crate) fn member(
         }
         super::text_limit(ctx, template, spec.method(), "replacement")?;
     }
-    let mut length = 0;
-    let mut unchanged = true;
-    pass(
+    let literal_len = if spec.regex {
+        None
+    } else {
+        Some(spec.pattern.require_bytes()?.len())
+    };
+    let mut first = Some(first);
+    super::output::replace(
         ctx,
-        &mut matcher,
-        &spec,
-        text,
-        template,
-        first,
-        |ctx, bytes| {
-            if bytes.len() > super::MAX_TEXT - length {
-                return ctx.guard(
-                    ErrorKind::OutputLimit,
-                    &format!(
-                        "{} output exceeds limit {} bytes",
-                        spec.method(),
-                        super::MAX_TEXT
-                    ),
-                );
-            }
-            let end = length + bytes.len();
-            unchanged &= end <= text.len()
-                && bytes::bytes_equal(
+        receiver,
+        spec.method(),
+        ErrorKind::OutputLimit,
+        template.len(),
+        literal_len,
+        |ctx, out| {
+            let mut location = match first.take() {
+                Some(first) => first,
+                None => {
+                    matcher.reset();
+                    matcher.next(ctx, text)?.ok_or(violation(
+                        "repeated substitution must retain its first match",
+                    ))?
+                }
+            };
+            let mut appended = 0;
+            loop {
+                ctx.charge(1)?;
+                out.push(ctx, text.span(appended, location.whole[0])?)?;
+                matcher.expand(
                     ctx,
-                    text.span(length.min(text.len()), end.min(text.len()))?,
-                    bytes,
+                    template,
+                    text,
+                    location.indices(),
+                    &mut |ctx, bytes| out.push(ctx, bytes),
                 )?;
-            length = end;
-            ctx.work_bytes(bytes.len())
+                appended = location.whole[1];
+                if !spec.all {
+                    break;
+                }
+                if let (Some(search), Some(indices)) = (&mut matcher.search, location.captures) {
+                    search.recycle(ctx, indices)?;
+                }
+                let Some(next) = matcher.next(ctx, text)? else {
+                    break;
+                };
+                location = next;
+            }
+            out.push(ctx, text.tail(appended)?)?;
+            Ok(true)
         },
-    )?;
-    if unchanged && length == text.len() {
-        return Ok(Some(receiver.clone()));
-    }
-    let mut output = Buffer::with_capacity(ctx, length)?;
-    matcher.reset();
-    let first = matcher.next(ctx, text)?.ok_or(violation(
-        "repeated substitution pass must retain its first match",
-    ))?;
-    pass(
-        ctx,
-        &mut matcher,
-        &spec,
-        text,
-        template,
-        first,
-        |ctx, bytes| output.extend(ctx, bytes),
-    )?;
-    Value::from_bytes(ctx, output).map(Some)
+    )
+    .map(Some)
 }
 
 pub(crate) struct Driver {

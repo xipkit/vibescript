@@ -48,6 +48,31 @@ fn regex_helpers_preserve_match_order_captures_and_replacement_syntax() {
 }
 
 #[test]
+fn alternations_keep_priority_and_group_boundaries() {
+    let script = Engine::new()
+        .compile(
+            r#"
+[
+  Regex.match("(?:ab|a)|(?:a|abc)|ab", "abc"),
+  Regex.match("(?:|a)|b", "a"),
+  Regex.match("(?:a|b)(?:c|d)(?:e|f)+", "bdfe"),
+  Regex.match("z|(?:ab|cd)e|ab", "abe"),
+  Regex.match("(?i:k|s)|[a-c]|[^A-Z]", "AK"),
+  Regex.match("(?i:k|s)|[a-c]|[^A-Z]", "AZ"),
+  Regex.replace("abe", "(?:(a)|(a)|(b))+((?:d|e))", "$1/$2/$3/$4"),
+  Regex.replace("ab", "(?:ab|a)(b|)", "<$1>")
+]
+"#,
+        )
+        .unwrap();
+    let output = script.run(CallOptions::default()).unwrap();
+    assert_eq!(
+        json(&output.value),
+        serde_json::json!(["ab", "", "bdfe", "abe", "K", null, "a//b/e", "<>"])
+    );
+}
+
+#[test]
 fn unicode_flags_raw_bytes_and_offsets_use_re2_rules() {
     let script = Engine::new()
         .compile(
@@ -322,15 +347,15 @@ fn execution_limits_stop_state_work_and_compilation() {
             .kind,
         ErrorKind::Cancelled
     );
-    // No literal prefix, so the matcher does real work at every position
-    // instead of scanning ahead, and the deadline lands mid-match.
+    // Every byte can start a match, keeping the optional branches active
+    // long enough for the deadline to land during the search.
     let script = Engine::new()
         .compile("def run(text: string) -> string?\nRegex.match(\"(?:x?){200}y\",text)\nend")
         .unwrap();
     let error = script
         .call(
             "run",
-            &[Value::bytes(vec![b'b'; 1 << 20])],
+            &[Value::bytes(vec![b'x'; 1 << 20])],
             CallOptions {
                 deadline: Some(std::time::Instant::now() + std::time::Duration::from_millis(5)),
                 limits: Limits {

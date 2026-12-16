@@ -548,6 +548,55 @@ fn selected_regex_policies_preserve_anchors_and_match_data_identity() {
 }
 
 #[test]
+fn growing_and_exact_regex_outputs_agree_at_quota_boundaries() {
+    let script = Engine::new()
+        .compile(
+            r#"
+def run(text: string) -> any
+  [text.scan(/(a+)|(é)/), text.gsub(/(a+)|(é)/, "<\\1\\2>"),
+   Regex.replace_all(text, "(a+)|(é)", "<$1$2>"),
+   text.gsub("ab", "xyz"), text.gsub("é", ""), text.gsub("", "!")]
+end
+"#,
+        )
+        .unwrap();
+    let input = Value::bytes("aabé".repeat(100));
+    let run = |memory, steps| {
+        script.call_with_stats(
+            "run",
+            std::slice::from_ref(&input),
+            CallOptions {
+                limits: Limits {
+                    memory_bytes: Some(memory),
+                    steps,
+                    ..Limits::default()
+                },
+                ..CallOptions::default()
+            },
+        )
+    };
+    let (grown, fast) = run(16 << 20, None);
+    let (exact, tight) = run(128 << 10, None);
+    let grown = json(&grown.unwrap());
+    assert_eq!(grown, json(&exact.unwrap()));
+    assert_eq!(grown[1], "<aa>b<é>".repeat(100));
+    assert_eq!(grown[2], grown[1]);
+    assert_eq!(grown[3], "axyzé".repeat(100));
+    assert_eq!(grown[4], "aab".repeat(100));
+    assert_eq!(grown[5], format!("!{}", "a!a!b!é!".repeat(100)));
+    assert!(fast.steps < tight.steps);
+    for (memory, steps) in [(16 << 20, fast.steps), (128 << 10, tight.steps)] {
+        assert!(run(memory, Some(steps)).0.is_ok());
+        let (failed, stats) = run(memory, Some(steps - 1));
+        assert_eq!(failed.unwrap_err().kind, ErrorKind::Steps);
+        assert_eq!(stats.retained_memory_bytes, 0);
+    }
+    let (failed, stats) = run(8 << 10, None);
+    assert_eq!(failed.unwrap_err().kind, ErrorKind::Memory);
+    assert_eq!(stats.retained_memory_bytes, 0);
+}
+
+#[test]
 fn scans_enforce_fixed_output_caps_and_release_discarded_iteration_results() {
     let script = Engine::new()
         .compile("def run(text: string) -> int\ntext.scan(/^a+$/).length\nend")

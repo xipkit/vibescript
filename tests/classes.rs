@@ -80,6 +80,65 @@ end
     );
 }
 
+fn assert_linear_work(script: &vibescript::Script, count: i64) {
+    let steps = |n| {
+        let result = script
+            .call("run", &[Value::int(n)], CallOptions::default())
+            .unwrap();
+        assert_eq!(result.value.as_int(), Some(n));
+        assert_eq!(result.stats.retained_memory_bytes, 0);
+        result.stats.steps
+    };
+    let small = steps(count);
+    let large = steps(2 * count);
+    assert!(large < 3 * small, "{small} -> {large}");
+}
+
+#[test]
+fn growing_a_live_heap_takes_linear_work() {
+    let script = Engine::new()
+        .compile(
+            r#"
+class Node
+  @value: int
+  def initialize(@value: int)
+  end
+end
+def run(n: int) -> int
+  nodes: array<Node> = []
+  for i in 0...n
+    nodes << Node.new(i)
+  end
+  nodes.length
+end
+"#,
+        )
+        .unwrap();
+    assert_linear_work(&script, 4096);
+}
+
+#[test]
+fn round_tripping_instances_through_a_host_method_takes_linear_work() {
+    let mut engine = Engine::new();
+    engine.register("echo", |_, args| Ok(args[0].clone()));
+    let script = engine
+        .compile(
+            r#"
+class Item
+  @id: int
+  def initialize(@id: int)
+  end
+end
+def run(n: int) -> int
+  items = (0...n).map { |i| Item.new(i) }
+  echo(items).as(array<Item>).length
+end
+"#,
+        )
+        .unwrap();
+    assert_linear_work(&script, 500);
+}
+
 #[test]
 fn unreachable_cycles_are_reclaimed_during_execution() {
     let script = Engine::new()
@@ -188,14 +247,10 @@ end
 "#,
         )
         .unwrap();
-    // The typed property's writes are checked at runtime, which takes more
-    // than the default step quota.
-    let mut options = CallOptions::default();
-    options.limits.steps = Some(5_000_000);
-    let output = script.call("make", &[], options).unwrap();
-    let mut options = CallOptions::default();
-    options.limits.steps = Some(20_000_000);
-    let counted = script.call("count", &[output.value], options).unwrap();
+    let output = script.call("make", &[], CallOptions::default()).unwrap();
+    let counted = script
+        .call("count", &[output.value], CallOptions::default())
+        .unwrap();
     assert_eq!(json(&counted.value), serde_json::json!(4096));
     assert_eq!(counted.stats.retained_memory_bytes, 0);
 }

@@ -71,6 +71,32 @@ fn next(ctx: &mut CallContext, node: &Arc<Instance>) -> Arc<Instance> {
 }
 
 #[test]
+fn sweeping_imports_forgets_dead_copies_and_preserves_moved_ones() {
+    let mut source = CallContext::new(CallOptions::default());
+    let class = class("Item");
+    let originals: Vec<_> = (0..128)
+        .map(|_| new(&mut source, &class).unwrap())
+        .collect();
+    let mut target = CallContext::new(CallOptions::default());
+    let copies: Vec<_> = originals
+        .iter()
+        .map(|v| import(&mut target, v).unwrap())
+        .collect();
+    let ids: Vec<_> = copies.iter().map(|v| v.id()).collect();
+    let copies: Vec<_> = copies.into_iter().step_by(2).collect();
+    let heap = copies[0].heap().unwrap();
+    collect(&mut target, &heap, false).unwrap();
+    for (i, original) in originals.iter().enumerate() {
+        let copy = import(&mut target, original).unwrap();
+        assert_eq!(copy.id() == ids[i], i % 2 == 0);
+        assert!(import(&mut target, original).unwrap().same(&copy));
+    }
+    drop((copies, heap));
+    finish(&mut target).unwrap();
+    assert_eq!(target.stats().retained_memory_bytes, 0);
+}
+
+#[test]
 fn nested_container_imports_preserve_graphs_tags_and_release_source_storage() {
     let (source, original) = graph(40);
     let mut target = CallContext::new(CallOptions::default());
