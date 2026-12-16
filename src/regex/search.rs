@@ -376,7 +376,8 @@ impl Search {
         Ok(Buffer::empty())
     }
 
-    fn recycle(&mut self, ctx: &mut CallContext, captures: Captures) -> Result<()> {
+    /// Returns a consumed match to this search's capture pool.
+    pub(super) fn recycle(&mut self, ctx: &mut CallContext, captures: Captures) -> Result<()> {
         if let Captures::Groups(groups) = captures {
             // Idle storage can take this buffer back without allocating.
             if let Some(pool) = self

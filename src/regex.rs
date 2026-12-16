@@ -6,6 +6,7 @@ pub(crate) use search::Search;
 
 pub(crate) mod matches;
 pub(crate) mod operations;
+mod output;
 mod parse;
 mod plan;
 mod program;

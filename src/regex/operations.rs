@@ -180,6 +180,7 @@ impl Cursor {
             if accepted {
                 return Ok(Some(indices));
             }
+            indices.retain(ctx);
         }
         Ok(None)
     }
@@ -235,9 +236,11 @@ fn reference_element(indices: &[usize]) -> Access<usize> {
 fn materialize(ctx: &mut CallContext, regex: &Regex, subject: &Value) -> Result<Value> {
     let program = regex.view()?;
     let text = subject.require_bytes()?;
-    let runes = ops::runes(ctx, text)?.0;
-    let maximum = runes.checked_div(program.minimum).unwrap_or(runes + 1);
-    if maximum.saturating_mul(program.names.len() * 16 + 24) > 256 << 20 {
+    let exceeds_table_limit = |runes: usize| {
+        let maximum = runes.checked_div(program.minimum).unwrap_or(runes + 1);
+        maximum.saturating_mul(program.names.len() * 16 + 24) > 256 << 20
+    };
+    if exceeds_table_limit(text.len()) && exceeds_table_limit(ops::runes(ctx, text)?.0) {
         return ctx.guard(
             ErrorKind::Memory,
             "string.scan match table exceeds limit 268435456 bytes",
@@ -245,6 +248,8 @@ fn materialize(ctx: &mut CallContext, regex: &Regex, subject: &Value) -> Result<
     }
     let mut search = Search::new(ctx, program, true)?;
     let mut cursor = Cursor::default();
+    let grow = super::output::can_grow(ctx);
+    let mut output = Buffer::empty();
     let mut count = 0usize;
     let mut projected = Heap::<Value>::header_bytes();
     let mut guard = 64usize;
@@ -259,18 +264,28 @@ fn materialize(ctx: &mut CallContext, regex: &Regex, subject: &Value) -> Result<
                 "output limit exceeded: string.scan output exceeds limit 1048576 bytes",
             );
         }
-        projected = projected
-            .saturating_add(size_of::<Value>())
-            .saturating_add(element_bytes(text, &indices)?);
-        ctx.check_memory(projected)?;
+        if grow {
+            if output.data.len() == output.data.capacity() {
+                output.ensure(ctx, (2 * output.data.len()).max(1))?;
+            }
+            output.data.push(element(ctx, subject, &indices)?);
+        } else {
+            projected = projected
+                .saturating_add(size_of::<Value>())
+                .saturating_add(element_bytes(text, &indices)?);
+            ctx.check_memory(projected)?;
+        }
         indices.retain(ctx);
     }
-    let mut output = Buffer::with_capacity(ctx, count)?;
-    cursor = Cursor::default();
-    while let Some(indices) = cursor.next(ctx, &mut search, program, text)? {
-        output.data.push(element(ctx, subject, &indices)?);
-        indices.retain(ctx);
+    if !grow {
+        output.ensure(ctx, count)?;
+        cursor = Cursor::default();
+        while let Some(indices) = cursor.next(ctx, &mut search, program, text)? {
+            output.data.push(element(ctx, subject, &indices)?);
+            indices.retain(ctx);
+        }
     }
+    ctx.grown_arrays |= output.data.capacity() > output.data.len();
     Value::from_array(ctx, output)
 }
 

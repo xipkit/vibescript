@@ -1,16 +1,13 @@
 use super::{
-    MAX_PATTERN, MAX_TEXT, pattern_limit,
+    MAX_PATTERN,
+    operations::Cursor,
+    pattern_limit,
     program::{Program, View},
     search::{ABSENT, Search},
     text_limit, unicode, window,
 };
 use crate::checked::{Checked, violation};
-use crate::{
-    CallContext, Error, ErrorKind, Result, Value,
-    budget::Buffer,
-    scan,
-    value::{Bytes, Kind},
-};
+use crate::{CallContext, Error, ErrorKind, Result, Value, scan, value::Kind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Utility {
@@ -201,51 +198,6 @@ fn expand(
     Ok(())
 }
 
-fn replacements(
-    ctx: &mut CallContext,
-    program: View<'_>,
-    search: &mut Search,
-    text: &[u8],
-    replacement: &[u8],
-    all: bool,
-    mut emit: impl FnMut(&mut CallContext, &[u8]) -> Result<()>,
-) -> Result<bool> {
-    let mut position = 0;
-    let mut copied = 0;
-    let mut previous_end = None;
-    let mut matched = false;
-    while position <= text.len() {
-        ctx.charge(1)?;
-        let Some(indices) = search.find(ctx, program, text, position)? else {
-            break;
-        };
-        let start = *indices.at(0)?;
-        let end = *indices.at(1)?;
-        if start != end || previous_end != Some(end) {
-            emit(ctx, text.span(copied, start)?)?;
-            expand(ctx, program, replacement, text, &indices, &mut emit)?;
-            copied = end;
-            matched = true;
-            if !all {
-                break;
-            }
-        }
-        previous_end = Some(end);
-        position = if start == end {
-            if end == text.len() {
-                break;
-            }
-            end + scan::rune(text.tail(end)?).1
-        } else {
-            end
-        };
-    }
-    if matched {
-        emit(ctx, text.tail(copied)?)?;
-    }
-    Ok(matched)
-}
-
 fn replace(
     ctx: &mut CallContext,
     program: View<'_>,
@@ -260,40 +212,35 @@ fn replace(
     } else {
         Utility::Replace.name()
     };
-    let mut size = 0usize;
-    let matched = replacements(
+    super::output::replace(
         ctx,
-        program,
-        search,
-        bytes,
-        replacement,
-        all,
-        |ctx, piece| {
-            if piece.len() > MAX_TEXT - size {
-                return ctx.guard(
-                    ErrorKind::Memory,
-                    &format!("{method} output exceeds limit {MAX_TEXT} bytes"),
-                );
+        text,
+        method,
+        ErrorKind::Memory,
+        replacement.len(),
+        None,
+        |ctx, out| {
+            let mut cursor = Cursor::default();
+            let mut copied = 0;
+            let mut matched = false;
+            while let Some(indices) = cursor.next(ctx, search, program, bytes)? {
+                matched = true;
+                out.push(ctx, bytes.span(copied, *indices.at(0)?)?)?;
+                expand(ctx, program, replacement, bytes, &indices, |ctx, piece| {
+                    out.push(ctx, piece)
+                })?;
+                copied = *indices.at(1)?;
+                if !all {
+                    break;
+                }
+                search.recycle(ctx, indices)?;
             }
-            size += piece.len();
-            ctx.work_bytes(piece.len())?;
-            ctx.check_memory(Bytes::buffered_bytes(size))
+            if matched {
+                out.push(ctx, bytes.tail(copied)?)?;
+            }
+            Ok(matched)
         },
-    )?;
-    if !matched {
-        return Ok(text.clone());
-    }
-    let mut output = Buffer::with_capacity(ctx, size)?;
-    replacements(
-        ctx,
-        program,
-        search,
-        bytes,
-        replacement,
-        all,
-        |ctx, piece| output.extend(ctx, piece),
-    )?;
-    Value::from_bytes(ctx, output)
+    )
 }
 
 #[cfg(test)]
