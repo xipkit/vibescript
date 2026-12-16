@@ -9,7 +9,9 @@ python3 scripts/xipkit_bench.py > run.json
 
 The [array loop report](array-loops/README.md) shows why a discarded loop
 result triggered a full copy on every push and measures its impact across
-the 300 programs.
+the 300 programs. The [10× runtime audit](runtime-10x/README.md) catalogs
+the remaining 10×–3,000× runtime memory and speed scaling cliffs (`VIBE-284`–`VIBE-296`)
+with runnable reproducers in [runtime-10x/cases.json](runtime-10x/cases.json).
 
 The [runtime architecture report](runtime-architecture/README.md) follows
 the same problem through nested writes, measures the effect of retaining a

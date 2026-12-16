@@ -515,3 +515,59 @@ fn known_formatting_differences_keep_explicit_expected_results() {
         assert_eq!(json(&output.value), case["expected"], "{}", case["name"]);
     }
 }
+
+#[test]
+fn unclosed_indexed_placeholders_keep_linear_steps_for_format_and_percent() {
+    let script = Engine::new()
+        .compile(
+            r#"
+def run_format(pattern: string) -> string
+  format(pattern, 1)
+end
+def run_percent(pattern: string) -> string
+  pattern % 1
+end
+"#,
+        )
+        .unwrap();
+    for entry in ["run_format", "run_percent"] {
+        let p2000 = text(&"%1$[x".repeat(2000));
+        let p4000 = text(&"%1$[x".repeat(4000));
+        let out2000 = script
+            .call(entry, std::slice::from_ref(&p2000), CallOptions::default())
+            .unwrap();
+        let out4000 = script
+            .call(entry, &[p4000], CallOptions::default())
+            .unwrap();
+        assert_eq!(
+            out2000.value.as_bytes(),
+            Some("%!x(BADINDEX)".repeat(2000).as_bytes()),
+            "{entry}"
+        );
+        assert_eq!(
+            out4000.value.as_bytes(),
+            Some("%!x(BADINDEX)".repeat(4000).as_bytes()),
+            "{entry}"
+        );
+        assert!(
+            out4000.stats.steps <= 2 * out2000.stats.steps,
+            "{entry}: {} vs {}",
+            out2000.stats.steps,
+            out4000.stats.steps
+        );
+        let error = script
+            .call(
+                entry,
+                &[p2000],
+                CallOptions {
+                    limits: Limits {
+                        steps: Some(out2000.stats.steps - 1),
+                        ..Limits::default()
+                    },
+                    ..CallOptions::default()
+                },
+            )
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Steps, "{entry}");
+    }
+}
