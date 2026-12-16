@@ -161,7 +161,14 @@ pub(super) fn member(
     if matches!(receiver.0, Kind::Int(_) | Kind::Big(_))
         && matches!(name, "seconds" | "minutes" | "hours" | "days" | "weeks")
     {
-        let (_, value) = members::call(ctx, CallSite { auto: true, ..site }, name, receiver, &[])?;
+        let mut receiver = receiver;
+        let value = members::call(
+            ctx,
+            CallSite { auto: true, ..site },
+            name,
+            &mut receiver,
+            &[],
+        )?;
         return Ok(value_invocation(&value));
     }
     if matches!(
@@ -174,7 +181,14 @@ pub(super) fn member(
             }
             return Ok(Target::Member(receiver, site.name as usize));
         }
-        let (_, value) = members::call(ctx, CallSite { auto: true, ..site }, name, receiver, &[])?;
+        let mut receiver = receiver;
+        let value = members::call(
+            ctx,
+            CallSite { auto: true, ..site },
+            name,
+            &mut receiver,
+            &[],
+        )?;
         return Ok(value_invocation(&value));
     }
     if names::universal(name) {

@@ -86,7 +86,7 @@ pub(super) fn set_field(
         }
         return Ok(true);
     }
-    *receiver = ops::set_index(ctx, receiver.clone(), key, value)?;
+    ops::set_index(ctx, receiver, key, value)?;
     Ok(false)
 }
 

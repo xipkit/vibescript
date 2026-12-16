@@ -440,7 +440,8 @@ pub(crate) fn start_method(
         }
     }
     if method == Delete {
-        let (updated, removed) = mutate::call(ctx, Method::Delete, name, receiver.clone(), args)?;
+        let mut updated = receiver.clone();
+        let removed = mutate::call(ctx, Method::Delete, name, &mut updated, args)?;
         let changed = match (&receiver.0, &updated.0) {
             (Kind::Array(before), Kind::Array(after)) => {
                 before.buffer.data.len() != after.buffer.data.len()

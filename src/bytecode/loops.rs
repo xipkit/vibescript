@@ -259,18 +259,17 @@ mod tests {
     #[test]
     fn loop_growth_respects_iteration_and_memory_bounds() {
         let mut ctx = crate::CallContext::new(CallOptions::default());
-        let out = ctx
+        let mut out = ctx
             .array(&std::array::from_fn::<_, 8, _>(|_| Value::int(1)))
             .unwrap();
         let bytes = size_of::<Value>();
         let header = crate::value::Heap::<Value>::header_bytes();
-        let out = out.push_loop(&mut ctx, &[Value::int(2)], 2).unwrap();
+        out.push_loop(&mut ctx, &[Value::int(2)], 2).unwrap();
         assert_eq!(ctx.stats().retained_memory_bytes, header + 11 * bytes);
 
         let limit = header + (11 + 12) * bytes;
         ctx.options.limits.memory_bytes = Some(limit);
-        let out = out
-            .push_loop(&mut ctx, &[Value::int(3), Value::int(3), Value::int(3)], 40)
+        out.push_loop(&mut ctx, &[Value::int(3), Value::int(3), Value::int(3)], 40)
             .unwrap();
         assert_eq!(out.as_array().unwrap().len(), 12);
         assert_eq!(ctx.stats().peak_memory_bytes, limit);

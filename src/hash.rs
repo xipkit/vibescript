@@ -46,26 +46,23 @@ impl Index {
         ))?)
     }
 
-    /// Renumbers entries after a deletion from the ordered buffer. Only keys
-    /// whose probe sequence crosses the vacant bucket need to move.
-    fn remove(
-        &mut self,
+    /// Validates and charges an index update after removing `removed` from
+    /// `entries`, without mutating buckets until the whole deletion succeeds.
+    fn prepare_remove(
+        &self,
         ctx: &mut CallContext,
         removed: usize,
         entries: &[(Value, Value)],
     ) -> Result<()> {
-        let buckets = &mut self.buckets.data;
+        let buckets = &self.buckets.data;
         let mask = buckets.len() - 1;
         let mut hole = None;
         let width = CHUNK / size_of::<usize>();
-        for (block, chunk) in buckets.chunks_mut(width).enumerate() {
+        for (block, chunk) in buckets.chunks(width).enumerate() {
             ctx.work_bytes(std::mem::size_of_val(chunk))?;
-            for (i, entry) in chunk.iter_mut().enumerate() {
+            for (i, entry) in chunk.iter().enumerate() {
                 if *entry == removed {
-                    *entry = EMPTY;
                     hole = Some(block * width + i);
-                } else if *entry != EMPTY && *entry > removed {
-                    *entry -= 1;
                 }
             }
         }
@@ -73,12 +70,46 @@ impl Index {
         let mut next = (hole + 1) & mask;
         loop {
             ctx.charge(1)?;
+            let raw = *buckets.at(next)?;
+            if raw == EMPTY {
+                return Ok(());
+            }
+            let home = hash_key(ctx, entries.at(raw)?.0.require_bytes()?)? & mask;
+            // Compare distances modulo the capacity so clusters can wrap.
+            if (hole.wrapping_sub(home) & mask) < (next.wrapping_sub(home) & mask) {
+                hole = next;
+            }
+            next = (next + 1) & mask;
+        }
+    }
+
+    /// Commits a removal whose charges and keys were already verified by
+    /// [`Self::prepare_remove`]. `entries` is the buffer after popping `removed`.
+    fn commit_remove(&mut self, removed: usize, entries: &[(Value, Value)]) -> Result<()> {
+        let buckets = &mut self.buckets.data;
+        let mask = buckets.len() - 1;
+        let mut hole = None;
+        for (i, entry) in buckets.iter_mut().enumerate() {
+            if *entry == removed {
+                *entry = EMPTY;
+                hole = Some(i);
+            } else if *entry != EMPTY && *entry > removed {
+                *entry -= 1;
+            }
+        }
+        let mut hole = hole.ok_or(crate::checked::violation("deleted key must be indexed"))?;
+        let mut next = (hole + 1) & mask;
+        loop {
             let entry = *buckets.at(next)?;
             if entry == EMPTY {
                 return Ok(());
             }
-            let home = hash_key(ctx, entries.at(entry)?.0.require_bytes()?)? & mask;
-            // Compare distances modulo the capacity so clusters can wrap.
+            let key = entries
+                .at(entry)?
+                .0
+                .as_bytes()
+                .ok_or(crate::checked::violation("indexed hash key must be bytes"))?;
+            let home = hash_bytes_unchecked(key) & mask;
             if (hole.wrapping_sub(home) & mask) < (next.wrapping_sub(home) & mask) {
                 buckets.swap(hole, next);
                 hole = next;
@@ -210,7 +241,7 @@ impl Hash {
     pub fn from_entries(ctx: &mut CallContext, buffer: Buffer<(Value, Value)>) -> Result<Self> {
         let mut hash = Self::empty();
         hash.buffer = buffer.into_container();
-        let (depth, at_max) = values_depth(ctx, &hash.buffer.data, None)?;
+        let (depth, at_max) = values_depth(ctx, &hash.buffer.data, None, true)?;
         hash.set_depth_count(depth, at_max);
         Self::check_depth(ctx, depth)?;
         hash.ensure_index(ctx, hash.buffer.data.len())?;
@@ -378,8 +409,145 @@ impl Hash {
         value: Value,
         detached_depth: Option<usize>,
     ) -> Result<()> {
-        let _ =
-            self.insert_with_limit(ctx, Key::Value(key), value, MAX_VALUE_DEPTH, detached_depth)?;
+        let limit = ctx.depth_limit();
+        let _ = self.insert_with_limit(ctx, Key::Value(key), value, limit, detached_depth)?;
+        Ok(())
+    }
+
+    pub(crate) fn write_preserving(
+        ctx: &mut CallContext,
+        hash: &mut Arc<Self>,
+        key: Value,
+        value: Value,
+        detached_depth: Option<usize>,
+    ) -> Result<Option<Arc<Self>>> {
+        if hash.tag.protected() {
+            return Err(hash.tag.mutation_error("assignment"));
+        }
+        if Arc::get_mut(hash).is_none() || !ctx.preserve_on_depth_drop() {
+            Self::make_mut(ctx, hash)?.write(ctx, key, value, detached_depth)?;
+            return Ok(None);
+        }
+        let limit = ctx.depth_limit();
+        let (existing, hash_val, depth, at_max) =
+            hash.prepare_insert(ctx, &Key::Value(key.clone()), &value, limit, detached_depth)?;
+        if let Some(i) = existing
+            && depth < usize::from(hash.depth)
+        {
+            let mut buffer = Buffer::with_capacity(ctx, hash.buffer.data.len())?;
+            buffer.extend(ctx, &hash.buffer.data)?;
+            buffer.at_mut(i)?.1 = value;
+            let (packed_depth, packed_at_max) = pack_depth_count(depth, at_max);
+            let replacement = Self {
+                buffer: buffer.into_container(),
+                index: hash.index.clone(),
+                depth: packed_depth,
+                at_max: packed_at_max,
+                object: hash.object,
+                tag: hash.tag,
+                drop_parent: None,
+            }
+            .into_arc(ctx)?;
+            return Ok(Some(std::mem::replace(hash, replacement)));
+        }
+        let writable =
+            Arc::get_mut(hash).ok_or(crate::checked::violation("hash must be uniquely owned"))?;
+        writable.commit_insert(
+            ctx,
+            Key::Value(key),
+            value,
+            existing,
+            hash_val,
+            depth,
+            at_max,
+        )?;
+        Ok(None)
+    }
+
+    /// Charges the same key-lookup work as an existing-key update in
+    /// [`Self::write`], so a detached parent hop cannot exhaust steps after an
+    /// in-place child update.
+    pub(crate) fn charge_lookup_for_update(
+        &self,
+        ctx: &mut CallContext,
+        key: &Bytes,
+    ) -> Result<()> {
+        ctx.charge(1)?;
+        let hash = if self.index.is_some() || self.buffer.data.len() >= INDEX_THRESHOLD - 1 {
+            hash_key(ctx, key.data())?
+        } else {
+            0
+        };
+        if self.index.is_some() {
+            let _ = self.find_matching(ctx, hash, |ctx, value| {
+                value.require_byte_storage()?.equal_inline(ctx, key)
+            })?;
+        } else {
+            let _ = self.find_linear_bytes(ctx, key)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn may_need_depth_rescan(&self, child_depth: usize) -> bool {
+        let current = usize::from(self.depth);
+        child_depth + 1 == current && !can_decrement_depth_count(self.at_max as usize)
+    }
+
+    pub(crate) fn needs_depth_rescan(
+        &self,
+        old_child_depth: usize,
+        new_child_depth: usize,
+    ) -> bool {
+        let old = old_child_depth + 1;
+        let new = new_child_depth + 1;
+        let current = usize::from(self.depth);
+        old == current
+            && current > 1
+            && new < current
+            && !can_decrement_depth_count(self.at_max as usize)
+    }
+
+    pub(crate) fn rescan_depth_without(
+        &self,
+        ctx: &mut CallContext,
+        skip: usize,
+    ) -> Result<(usize, usize)> {
+        values_depth(ctx, &self.buffer.data, Some(skip), true)
+    }
+
+    pub(crate) fn write_detached(
+        &mut self,
+        slot: usize,
+        value: Value,
+        old_child_depth: usize,
+        rescanned: Option<(usize, usize)>,
+    ) -> crate::checked::Access<()> {
+        let (depth, at_max) = if let Some((walked, count)) = rescanned {
+            let new_depth = value.depth() + 1;
+            let depth = walked.max(new_depth);
+            let at_max = if depth == walked {
+                count + usize::from(new_depth == walked && walked > 1)
+            } else {
+                1
+            };
+            (depth, at_max)
+        } else {
+            let old = old_child_depth + 1;
+            let new = value.depth() + 1;
+            let current = usize::from(self.depth);
+            let depth = current.max(new);
+            let mut at_max = self.at_max as usize;
+            if new > current {
+                at_max = 1;
+            } else if old == current && current > 1 && new < current {
+                at_max -= 1;
+            } else if new == depth && depth > 1 && old != depth {
+                at_max += 1;
+            }
+            (depth, at_max)
+        };
+        self.buffer.at_mut(slot)?.1 = value;
+        self.set_depth_count(depth, at_max);
         Ok(())
     }
 
@@ -409,13 +577,26 @@ impl Hash {
         limit: usize,
         detached_depth: Option<usize>,
     ) -> Result<InsertOutcome> {
+        let (existing, hash, depth, at_max) =
+            self.prepare_insert(ctx, &key, &value, limit, detached_depth)?;
+        self.commit_insert(ctx, key, value, existing, hash, depth, at_max)
+    }
+
+    fn prepare_insert(
+        &self,
+        ctx: &mut CallContext,
+        key: &Key<'_>,
+        value: &Value,
+        limit: usize,
+        detached_depth: Option<usize>,
+    ) -> Result<(Option<usize>, usize, usize, usize)> {
         ctx.charge(1)?;
         let hash = if self.index.is_some() || self.buffer.data.len() >= INDEX_THRESHOLD - 1 {
             hash_key(ctx, key.bytes()?)?
         } else {
             0
         };
-        let existing = match &key {
+        let existing = match key {
             Key::Value(key) => {
                 let key = key.require_byte_storage()?;
                 if self.index.is_some() {
@@ -451,7 +632,7 @@ impl Hash {
             if can_decrement_depth_count(at_max) {
                 at_max -= 1;
             } else {
-                let (walked, count) = values_depth(ctx, &self.buffer.data, existing)?;
+                let (walked, count) = values_depth(ctx, &self.buffer.data, existing, true)?;
                 depth = walked.max(new_depth);
                 at_max = if depth == walked {
                     count + usize::from(new_depth == walked && walked > 1)
@@ -467,6 +648,20 @@ impl Hash {
         if depth > limit {
             return ctx.guard(ErrorKind::Recursion, "value nesting too deep");
         }
+        Ok((existing, hash, depth, at_max))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_insert(
+        &mut self,
+        ctx: &mut CallContext,
+        key: Key<'_>,
+        value: Value,
+        existing: Option<usize>,
+        hash: usize,
+        depth: usize,
+        at_max: usize,
+    ) -> Result<InsertOutcome> {
         let outcome = if let Some(i) = existing {
             let slot = &mut self.buffer.at_mut(i)?.1;
             let outcome = if matches!(
@@ -526,26 +721,55 @@ impl Hash {
     /// order the block's mutations leave them in. The position buffer is
     /// consumed, so its reservation is released with the bitmap before the
     /// replacement allocations begin.
+    pub(crate) fn remove_keys_preserving(
+        ctx: &mut CallContext,
+        hash: &mut Arc<Self>,
+        indices: Buffer<usize>,
+    ) -> Result<Option<Arc<Self>>> {
+        if Arc::get_mut(hash).is_none() || !ctx.preserve_on_depth_drop() {
+            Self::make_mut(ctx, hash)?.remove_keys(ctx, indices)?;
+            return Ok(None);
+        }
+        let mut plan = hash.prepare_remove_keys(ctx, indices, true)?;
+        if plan.deepest_removed && plan.depth < usize::from(hash.depth) {
+            let (packed_depth, packed_at_max) = pack_depth_count(plan.depth, plan.at_max);
+            let buffer = plan.shrink_buffer.take().unwrap_or_else(Buffer::empty);
+            let replacement = Self {
+                buffer: buffer.into_container(),
+                index: plan.new_index.take(),
+                depth: packed_depth,
+                at_max: packed_at_max,
+                object: hash.object,
+                tag: hash.tag,
+                drop_parent: None,
+            }
+            .into_arc(ctx)?;
+            return Ok(Some(std::mem::replace(hash, replacement)));
+        }
+        let writable =
+            Arc::get_mut(hash).ok_or(crate::checked::violation("hash must be uniquely owned"))?;
+        writable.commit_remove_keys(ctx, plan)?;
+        Ok(None)
+    }
+
     pub fn remove_keys(&mut self, ctx: &mut CallContext, indices: Buffer<usize>) -> Result<()> {
-        self.index = None;
+        let plan = self.prepare_remove_keys(ctx, indices, false)?;
+        self.commit_remove_keys(ctx, plan)
+    }
+
+    fn prepare_remove_keys(
+        &self,
+        ctx: &mut CallContext,
+        indices: Buffer<usize>,
+        preserve_on_drop: bool,
+    ) -> Result<RemoveKeysPlan> {
         let len = self.buffer.data.len();
-        // A byte mark flags each removed position without ordering them. The
-        // marks are allocated through the fallible `Buffer` path so allocator
-        // exhaustion surfaces as the invocation's memory error, their bytes
-        // are reserved against the quota, and their zeroing is charged per 64
-        // bytes, as the index fill charges per bucket word, so the allocation
-        // cannot bypass the step quota. (`Vec<bool>` would pack eight marks
-        // per byte, so a byte per mark keeps the reservation and the charge
-        // honest.)
         let mut marked = Buffer::with_capacity(ctx, len)?;
         while marked.data.len() < len {
             let end = len.min(marked.data.len() + CHUNK);
             ctx.work_bytes(end - marked.data.len())?;
             marked.data.resize(end, 0);
         }
-        // Mark in bounded groups, resting at a checkpoint between each, so a
-        // cancellation or deadline raised while a large batch is being marked
-        // stops it instead of waiting for the compaction below to notice.
         for slots in indices.data.chunks(CHUNK) {
             for slot in slots {
                 if *slot < len {
@@ -554,11 +778,8 @@ impl Hash {
             }
             ctx.checkpoint()?;
         }
-        // The positions are spent; release their reservation before the
-        // compaction so a deletion near the quota does not carry the dead
-        // buffer alongside the marks.
         drop(indices);
-        let mut write = 0;
+        let mut kept = 0;
         let mut depth = 1;
         let mut at_max = 0;
         let mut deepest_removed = false;
@@ -570,100 +791,243 @@ impl Hash {
                 }
                 continue;
             }
-            if write != read {
-                self.buffer.data.swap(write, read);
-            }
-            let child = self.buffer.at(write)?.1.depth() + 1;
+            let child = self.buffer.at(read)?.1.depth() + 1;
             if child > depth {
                 depth = child;
                 at_max = 1;
             } else if child == depth && depth > 1 {
                 at_max += 1;
             }
-            write += 1;
+            kept += 1;
         }
-        // Discard the removed entries in bounded groups with a checkpoint
-        // between each, so destroying them observes a cancellation raised
-        // after the compaction instead of dropping them all unwatched.
-        let mut removed = len - write;
+        let mut removed = len - kept;
         while removed > 0 {
             let step = removed.min(CHUNK);
             ctx.work_bytes(step)?;
             ctx.checkpoint()?;
-            for _ in 0..step {
-                self.buffer.data.pop();
-            }
             removed -= step;
+        }
+        let must_copy = (preserve_on_drop && deepest_removed && depth < usize::from(self.depth))
+            || kept < self.buffer.data.capacity() / 4;
+        let shrink_buffer = if kept > 0 && must_copy {
+            let buf =
+                copy_filtered_entries(ctx, &self.buffer.data, kept, |i| Ok(*marked.at(i)? == 0))?;
+            drop(marked);
+            marked = Buffer::empty();
+            Some(buf)
+        } else {
+            if kept == 0 {
+                drop(marked);
+                marked = Buffer::empty();
+            }
+            None
+        };
+        let new_index = if let Some(buf) = &shrink_buffer {
+            build_index_filtered(ctx, &buf.data, kept, |_| Ok(true))?
+        } else {
+            build_index_filtered(ctx, &self.buffer.data, kept, |i| Ok(*marked.at(i)? == 0))?
+        };
+        Ok(RemoveKeysPlan {
+            kept,
+            depth,
+            at_max,
+            deepest_removed,
+            marked,
+            shrink_buffer,
+            new_index,
+        })
+    }
+
+    fn commit_remove_keys(&mut self, ctx: &mut CallContext, plan: RemoveKeysPlan) -> Result<()> {
+        let RemoveKeysPlan {
+            kept,
+            depth,
+            at_max,
+            deepest_removed,
+            marked,
+            shrink_buffer,
+            new_index,
+        } = plan;
+        if kept == 0 {
+            self.buffer.replace_storage(ctx, Buffer::empty())?;
+        } else if let Some(buf) = shrink_buffer {
+            self.buffer.replace_storage(ctx, buf)?;
+        } else {
+            let len = self.buffer.data.len();
+            let mut write = 0;
+            for read in 0..len {
+                if *marked.at(read)? != 0 {
+                    continue;
+                }
+                if write != read {
+                    self.buffer.data.swap(write, read);
+                }
+                write += 1;
+            }
+            self.buffer.data.truncate(kept);
         }
         if deepest_removed {
             self.set_depth_count(depth, at_max);
         }
-        // The bitmap's work is done; release its reservation before the
-        // replacement allocations so a deletion near the quota does not need
-        // the headroom for both at once.
-        drop(marked);
-        if self.buffer.data.is_empty() {
-            self.buffer.replace_storage(ctx, Buffer::empty())?;
-        } else if self.buffer.data.len() < self.buffer.data.capacity() / 4 {
-            let mut buffer = Buffer::with_capacity(ctx, self.buffer.data.len())?;
-            buffer.extend(ctx, &self.buffer.data)?;
-            self.buffer.replace_storage(ctx, buffer)?;
-        }
-        self.ensure_index(ctx, self.buffer.data.len())?;
+        self.index = new_index;
         Ok(())
     }
 
+    pub(crate) fn remove_preserving(
+        ctx: &mut CallContext,
+        hash: &mut Arc<Self>,
+        index: usize,
+    ) -> Result<(Value, Option<Arc<Self>>)> {
+        if Arc::get_mut(hash).is_none() || !ctx.preserve_on_depth_drop() {
+            let removed = Self::make_mut(ctx, hash)?.remove(ctx, index)?;
+            return Ok((removed, None));
+        }
+        let mut plan = hash.prepare_remove(ctx, index, true)?;
+        if let Some((depth, at_max)) = plan.new_depth
+            && depth < usize::from(hash.depth)
+        {
+            let removed = hash.buffer.at(index)?.1.clone();
+            let (packed_depth, packed_at_max) = pack_depth_count(depth, at_max);
+            let buffer = plan.shrink_buffer.take().unwrap_or_else(Buffer::empty);
+            let replacement = Self {
+                buffer: buffer.into_container(),
+                index: plan.replacement_index.take(),
+                depth: packed_depth,
+                at_max: packed_at_max,
+                object: hash.object,
+                tag: hash.tag,
+                drop_parent: None,
+            }
+            .into_arc(ctx)?;
+            return Ok((removed, Some(std::mem::replace(hash, replacement))));
+        }
+        let writable =
+            Arc::get_mut(hash).ok_or(crate::checked::violation("hash must be uniquely owned"))?;
+        let removed = writable.commit_remove_plan(ctx, index, plan)?;
+        Ok((removed, None))
+    }
+
     pub fn remove(&mut self, ctx: &mut CallContext, index: usize) -> Result<Value> {
-        let len = self.buffer.data.len() - 1;
-        let mut reusable = self.index.take().filter(|table| {
-            len >= INDEX_THRESHOLD
-                && len >= self.buffer.data.capacity() / 4
-                && index_size(len) == Some(table.buckets.data.len())
-        });
-        // Move the removed element to the end in bounded chunks, preserving
-        // the order and the original step charge per shifted entry.
+        let plan = self.prepare_remove(ctx, index, false)?;
+        self.commit_remove_plan(ctx, index, plan)
+    }
+
+    fn prepare_remove(
+        &self,
+        ctx: &mut CallContext,
+        index: usize,
+        preserve_on_drop: bool,
+    ) -> Result<RemovePlan> {
+        let orig_len = self.buffer.data.len();
+        self.buffer.at(index)?;
+        let len = orig_len - 1;
         let mut start = index;
         while start < len {
             let count = (len - start).min(CHUNK / size_of::<(Value, Value)>());
             ctx.charge_each(count as u64)?;
-            self.buffer
-                .data
-                .span_mut(start, start + count + 1)?
-                .rotate_left(1);
             start += count;
         }
-        let (_, removed) = self
-            .buffer
-            .data
-            .pop()
-            .ok_or(crate::checked::violation("removed hash entry expected"))?;
-        if self.buffer.data.is_empty() {
-            self.buffer.replace_storage(ctx, Buffer::empty())?;
-        } else if self.buffer.data.len() < self.buffer.data.capacity() / 4 {
-            let mut buffer = Buffer::with_capacity(ctx, self.buffer.data.len())?;
-            buffer.extend(ctx, &self.buffer.data)?;
-            self.buffer.replace_storage(ctx, buffer)?;
-        }
-        if self.depth > 1 && removed.depth() + 1 == usize::from(self.depth) {
+        let removed_depth = self.buffer.at(index)?.1.depth();
+        let new_depth = if self.depth > 1 && removed_depth + 1 == usize::from(self.depth) {
             if can_decrement_depth_count(self.at_max as usize) {
-                self.at_max -= 1;
+                Some((usize::from(self.depth), self.at_max as usize - 1))
             } else {
-                let (depth, at_max) = values_depth(ctx, &self.buffer.data, None)?;
-                self.set_depth_count(depth, at_max);
+                Some(values_depth(ctx, &self.buffer.data, Some(index), false)?)
             }
-        }
-        if let Some(table) = reusable.as_mut().and_then(Arc::get_mut) {
-            table.remove(ctx, index, &self.buffer.data)?;
-            self.index = reusable;
         } else {
-            drop(reusable);
-            self.ensure_index(ctx, self.buffer.data.len())?;
+            None
+        };
+        let copy_for_preserve =
+            preserve_on_drop && new_depth.is_some_and(|(depth, _)| depth < usize::from(self.depth));
+        let shrink_buffer =
+            if len > 0 && (copy_for_preserve || len < self.buffer.data.capacity() / 4) {
+                Some(copy_filtered_entries(ctx, &self.buffer.data, len, |i| {
+                    Ok(i != index)
+                })?)
+            } else {
+                None
+            };
+        let can_reuse = !copy_for_preserve
+            && len >= INDEX_THRESHOLD
+            && len >= self.buffer.data.capacity() / 4
+            && self.index.as_ref().is_some_and(|table| {
+                index_size(len) == Some(table.buckets.data.len()) && Arc::strong_count(table) == 1
+            });
+        let replacement_index = if can_reuse {
+            let table = self
+                .index
+                .as_ref()
+                .ok_or(crate::checked::violation("reusable hash index expected"))?;
+            table.prepare_remove(ctx, index, &self.buffer.data)?;
+            None
+        } else if let Some(buf) = &shrink_buffer {
+            build_index_filtered(ctx, &buf.data, len, |_| Ok(true))?
+        } else {
+            build_index_filtered(ctx, &self.buffer.data, len, |i| Ok(i != index))?
+        };
+        Ok(RemovePlan {
+            len,
+            new_depth,
+            shrink_buffer,
+            can_reuse,
+            replacement_index,
+        })
+    }
+
+    fn commit_remove_plan(
+        &mut self,
+        ctx: &mut CallContext,
+        index: usize,
+        plan: RemovePlan,
+    ) -> Result<Value> {
+        let RemovePlan {
+            len,
+            new_depth,
+            shrink_buffer,
+            can_reuse,
+            replacement_index,
+        } = plan;
+        let removed = if len == 0 {
+            let (_, removed) = self
+                .buffer
+                .data
+                .pop()
+                .ok_or(crate::checked::violation("removed hash entry expected"))?;
+            self.buffer.replace_storage(ctx, Buffer::empty())?;
+            removed
+        } else if let Some(buffer) = shrink_buffer {
+            let removed = self.buffer.at(index)?.1.clone();
+            self.buffer.replace_storage(ctx, buffer)?;
+            removed
+        } else {
+            let orig_len = self.buffer.data.len();
+            self.buffer.data.span_mut(index, orig_len)?.rotate_left(1);
+            self.buffer
+                .data
+                .pop()
+                .ok_or(crate::checked::violation("removed hash entry expected"))?
+                .1
+        };
+        if let Some((depth, at_max)) = new_depth {
+            self.set_depth_count(depth, at_max);
+        }
+        if can_reuse {
+            let table =
+                self.index
+                    .as_mut()
+                    .and_then(Arc::get_mut)
+                    .ok_or(crate::checked::violation(
+                        "reusable hash index must be uniquely owned",
+                    ))?;
+            table.commit_remove(index, &self.buffer.data)?;
+        } else {
+            self.index = replacement_index;
         }
         Ok(removed)
     }
 
     fn check_depth(ctx: &mut CallContext, depth: usize) -> Result<()> {
-        if depth > MAX_VALUE_DEPTH {
+        if depth > ctx.depth_limit() {
             return ctx.guard(ErrorKind::Recursion, "value nesting too deep");
         }
         Ok(())
@@ -696,6 +1060,85 @@ impl Hash {
     }
 }
 
+struct RemoveKeysPlan {
+    kept: usize,
+    depth: usize,
+    at_max: usize,
+    deepest_removed: bool,
+    marked: Buffer<u8>,
+    shrink_buffer: Option<Buffer<(Value, Value)>>,
+    new_index: Option<Arc<Index>>,
+}
+
+struct RemovePlan {
+    len: usize,
+    new_depth: Option<(usize, usize)>,
+    shrink_buffer: Option<Buffer<(Value, Value)>>,
+    can_reuse: bool,
+    replacement_index: Option<Arc<Index>>,
+}
+
+fn copy_filtered_entries(
+    ctx: &mut CallContext,
+    entries: &[(Value, Value)],
+    kept: usize,
+    keep: impl Fn(usize) -> Result<bool>,
+) -> Result<Buffer<(Value, Value)>> {
+    let mut out = Buffer::with_capacity(ctx, kept)?;
+    let step = CHUNK / size_of::<(Value, Value)>().max(1);
+    let mut pending = 0usize;
+    for (i, pair) in entries.iter().enumerate() {
+        if !keep(i)? {
+            continue;
+        }
+        pending += 1;
+        if pending == step {
+            ctx.work_bytes(pending * size_of::<(Value, Value)>())?;
+            pending = 0;
+        }
+        out.data.push(pair.clone());
+    }
+    if pending > 0 {
+        ctx.work_bytes(pending * size_of::<(Value, Value)>())?;
+    }
+    Ok(out)
+}
+
+fn build_index_filtered(
+    ctx: &mut CallContext,
+    entries: &[(Value, Value)],
+    kept: usize,
+    keep: impl Fn(usize) -> Result<bool>,
+) -> Result<Option<Arc<Index>>> {
+    if kept < INDEX_THRESHOLD {
+        return Ok(None);
+    }
+    let Some(size) = index_size(kept) else {
+        return ctx.fail(ErrorKind::Memory, "hash index size overflow");
+    };
+    let mut index = Index::new(ctx, size)?;
+    let writable = Arc::get_mut(&mut index).ok_or(crate::checked::violation(
+        "new hash index must be uniquely owned",
+    ))?;
+    let mut pos = 0;
+    for (i, (key, _)) in entries.iter().enumerate() {
+        if !keep(i)? {
+            continue;
+        }
+        let hash = hash_key(ctx, key.require_bytes()?)?;
+        let slot = writable.vacant(ctx, hash)?;
+        *writable.buckets.at_mut(slot)? = pos;
+        pos += 1;
+    }
+    Ok(Some(index))
+}
+
+fn hash_bytes_unchecked(key: &[u8]) -> usize {
+    let mut hasher = DefaultHasher::new();
+    hasher.write(key);
+    crate::numeric::hash_word(hasher.finish())
+}
+
 fn index_size(len: usize) -> Option<usize> {
     len.checked_mul(2)
         .and_then(usize::checked_next_power_of_two)
@@ -713,19 +1156,23 @@ fn hash_key(ctx: &mut CallContext, key: &[u8]) -> Result<usize> {
 }
 
 /// Returns a hash's value nesting depth and how many values sit at that
-/// maximum, charging one step per entry, as the walks it replaces did.
-/// `except` excludes an entry being replaced, whose old value must not
-/// count toward the maximum.
+/// maximum, charging one step per entry (optionally including `except`), as
+/// the walks it replaces did. `except` excludes an entry being replaced or
+/// removed, whose old value must not count toward the maximum.
 fn values_depth(
     ctx: &mut CallContext,
     entries: &[(Value, Value)],
     except: Option<usize>,
+    charge_except: bool,
 ) -> Result<(usize, usize)> {
     let mut depth = 1;
     let mut at_max = 0;
     for (i, (_, value)) in entries.iter().enumerate() {
-        ctx.charge(1)?;
-        if Some(i) == except {
+        let skipped = Some(i) == except;
+        if !skipped || charge_except {
+            ctx.charge(1)?;
+        }
+        if skipped {
             continue;
         }
         let child = value.depth() + 1;

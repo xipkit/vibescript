@@ -416,10 +416,11 @@ Holder.new
                     namespaces,
                 },
                 |_ctx, val| {
+                    let expected_refs = if *name == "local0" { 1 } else { 2 };
                     assert_eq!(
-                        array_ref_count(&val),
-                        2,
-                        "{name} should retain root ref under Recover::Active"
+                        array_ref_count(val),
+                        expected_refs,
+                        "{name} refcount under Recover::Active"
                     );
                     Err(Error::new(ErrorKind::Argument, "simulated failure"))
                 },
@@ -443,12 +444,13 @@ Holder.new
                     namespaces,
                 },
                 |_ctx, leaf| {
+                    let expected_refs = if *name == "local0" { 1 } else { 2 };
                     assert_eq!(
-                        array_ref_count(&leaf),
-                        2,
-                        "{name} should skip hop.detach under Recover::Active"
+                        array_ref_count(leaf),
+                        expected_refs,
+                        "{name} nested refcount under Recover::Active"
                     );
-                    assert_eq!(array_ints(&leaf), *expected);
+                    assert_eq!(array_ints(leaf), *expected);
                     Err(Error::new(ErrorKind::Argument, "nested failure"))
                 },
             )
@@ -508,11 +510,11 @@ Holder.new
             },
             |_ctx, val| {
                 assert_eq!(
-                    array_ref_count(&val),
+                    array_ref_count(val),
                     1,
                     "Local(1) >= locals_before must move ownership under Recover::Active"
                 );
-                Ok((val.clone(), val))
+                Ok(val.clone())
             },
         )
         .unwrap();
@@ -534,13 +536,634 @@ Holder.new
                 },
                 |_ctx, val| {
                     assert_eq!(
-                        array_ref_count(&val),
+                        array_ref_count(val),
                         1,
                         "{name} should move ownership under Recover::None"
                     );
-                    Ok((val.clone(), val))
+                    Ok(val.clone())
                 },
             )
             .unwrap();
+    }
+}
+
+fn local_bindings<'a>(
+    recover: address::Recover,
+    locals: &'a mut [Option<Value>],
+    globals: &'a mut [Option<Value>],
+    bindings: &'a mut [(Value, Value)],
+    namespaces: &'a mut [crate::namespace::State],
+) -> address::Bindings<'a> {
+    address::Bindings {
+        guard: None,
+        recover,
+        locals,
+        globals,
+        bindings,
+        namespaces,
+    }
+}
+
+#[test]
+fn local_hop_detach_restores_parent_chain_on_detach_error() {
+    let mut ctx = CallContext::new(CallOptions::default());
+    let leaf = ctx
+        .array(&(0..16).map(Value::int).collect::<Vec<_>>())
+        .unwrap();
+    let mid = ctx.array(std::slice::from_ref(&leaf)).unwrap();
+    let root = ctx.array(&[mid]).unwrap();
+    let mut locals = vec![Some(root)];
+    let mut globals = Vec::new();
+    let mut bindings = Vec::new();
+    let mut namespaces = Vec::new();
+    let mut addresses = address::Addresses::empty();
+    let guarded = address::Recover::Active { locals_before: 1 };
+
+    // Allow hop 0 to detach (1 detach + 1 precharge = 2 steps), then fail hop 1 on step limit.
+    let used = ctx.stats().steps;
+    ctx.options.limits.steps = Some(used + 2);
+    addresses
+        .push(&mut ctx, Address::new(Some(0), locals[0].clone().unwrap()))
+        .unwrap();
+    addresses.index_top(&mut ctx, &[Value::int(0)]).unwrap();
+    addresses.index_top(&mut ctx, &[Value::int(0)]).unwrap();
+    // `index_top` charged steps; update limit to fail right after hop 0 detaches.
+    let before_apply = ctx.stats().steps;
+    ctx.options.limits.steps = Some(before_apply + 2);
+
+    let err = addresses
+        .apply_top(
+            &mut ctx,
+            local_bindings(
+                guarded,
+                &mut locals,
+                &mut globals,
+                &mut bindings,
+                &mut namespaces,
+            ),
+            |_ctx, _leaf| {
+                Err(Error::new(
+                    ErrorKind::Runtime,
+                    "action must not run after hop detach failure",
+                ))
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Steps);
+    let restored_root = locals[0].as_ref().unwrap().as_array().unwrap();
+    let restored_mid = restored_root[0].as_array().unwrap();
+    assert_eq!(array_ints(&restored_mid[0]), (0..16).collect::<Vec<_>>());
+}
+
+#[test]
+fn local_hop_detach_restores_when_inner_hop_is_shared_and_fails() {
+    let mut ctx = CallContext::new(CallOptions::default());
+    let leaf = ctx
+        .array(&(0..16).map(Value::int).collect::<Vec<_>>())
+        .unwrap();
+    let shared_mid = ctx.array(&[leaf]).unwrap();
+    let shared_alias = shared_mid.clone();
+    let root = ctx.array(&[shared_mid]).unwrap();
+    let mut locals = vec![Some(root)];
+    let mut globals = Vec::new();
+    let mut bindings = Vec::new();
+    let mut namespaces = Vec::new();
+    let mut addresses = address::Addresses::empty();
+    let guarded = address::Recover::Active { locals_before: 1 };
+
+    // Hop 0 detaches; hop 1 is shared (`strong_count == 2`) so it does not detach.
+    // Failing in `hop[1]`'s write-back must reattach `hop[1]` back into `hop[0]` and `locals[0]`.
+    addresses
+        .push(&mut ctx, Address::new(Some(0), locals[0].clone().unwrap()))
+        .unwrap();
+    addresses.index_top(&mut ctx, &[Value::int(0)]).unwrap();
+    addresses.index_top(&mut ctx, &[Value::int(0)]).unwrap();
+    let before_apply = ctx.stats().steps;
+    // Hop 0 detach (1) + precharge (1) = 2 steps; action = 0 steps; hop 1 write-back charge = 1 step -> fail at +2.
+    ctx.options.limits.steps = Some(before_apply + 2);
+    let err = addresses
+        .apply_top(
+            &mut ctx,
+            local_bindings(
+                guarded,
+                &mut locals,
+                &mut globals,
+                &mut bindings,
+                &mut namespaces,
+            ),
+            |_ctx, leaf| {
+                assert_eq!(array_ref_count(leaf), 2);
+                Ok(leaf.clone())
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Steps);
+    let restored_root = locals[0].as_ref().unwrap().as_array().unwrap();
+    let restored_mid = restored_root[0].as_array().unwrap();
+    assert_eq!(array_ints(&restored_mid[0]), (0..16).collect::<Vec<_>>());
+    drop(shared_alias);
+}
+
+#[test]
+fn local_hop_detach_restores_on_depth_drop_rescan_error() {
+    let mut ctx = CallContext::new(CallOptions::default());
+    let mut deep_items: Vec<Value> = vec![ctx.array(&[Value::int(99)]).unwrap()];
+    deep_items.extend((1..16).map(Value::int));
+    let deep_child = ctx.array(&deep_items).unwrap();
+    let mut root_items = vec![deep_child];
+    root_items.extend((1..16).map(Value::int));
+    let root = ctx.array(&root_items).unwrap();
+    let mut locals = vec![Some(root)];
+    let mut globals = Vec::new();
+    let mut bindings = Vec::new();
+    let mut namespaces = Vec::new();
+    let mut addresses = address::Addresses::empty();
+    let guarded = address::Recover::Active { locals_before: 1 };
+
+    // Measure full steps of a detached shift that drops `deep_child`'s depth from 2 to 1
+    // (triggering `rescan_depth_without` across `root`'s 16 slots).
+    addresses
+        .push(&mut ctx, Address::new(Some(0), locals[0].clone().unwrap()))
+        .unwrap();
+    addresses.index_top(&mut ctx, &[Value::int(0)]).unwrap();
+    let before = ctx.stats().steps;
+    addresses
+        .apply_top(
+            &mut ctx,
+            local_bindings(
+                guarded,
+                &mut locals,
+                &mut globals,
+                &mut bindings,
+                &mut namespaces,
+            ),
+            |ctx, leaf| {
+                leaf.keep_array_range(ctx, 1, 16)?;
+                Ok(leaf.clone())
+            },
+        )
+        .unwrap();
+    let total_steps = ctx.stats().steps - before;
+
+    // Now replay from scratch for every step budget `1..total_steps`: `locals[0][0]`
+    // must always remain intact with all 16 original elements (including `[99]`).
+    for budget in 1..total_steps {
+        let mut ctx = CallContext::new(CallOptions::default());
+        let mut deep_items: Vec<Value> = vec![ctx.array(&[Value::int(99)]).unwrap()];
+        deep_items.extend((1..16).map(Value::int));
+        let deep_child = ctx.array(&deep_items).unwrap();
+        let mut root_items = vec![deep_child];
+        root_items.extend((1..16).map(Value::int));
+        let root = ctx.array(&root_items).unwrap();
+        let mut locals = vec![Some(root)];
+        let mut globals = Vec::new();
+        let mut bindings = Vec::new();
+        let mut namespaces = Vec::new();
+        let mut addresses = address::Addresses::empty();
+        addresses
+            .push(&mut ctx, Address::new(Some(0), locals[0].clone().unwrap()))
+            .unwrap();
+        addresses.index_top(&mut ctx, &[Value::int(0)]).unwrap();
+        ctx.options.limits.steps = Some(ctx.stats().steps + budget);
+        let err = addresses
+            .apply_top(
+                &mut ctx,
+                local_bindings(
+                    guarded,
+                    &mut locals,
+                    &mut globals,
+                    &mut bindings,
+                    &mut namespaces,
+                ),
+                |ctx, leaf| {
+                    leaf.keep_array_range(ctx, 1, 16)?;
+                    Ok(leaf.clone())
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Steps, "budget={budget}");
+        let restored_root = locals[0].as_ref().unwrap().as_array().unwrap();
+        assert_eq!(restored_root.len(), 16);
+        let restored_child = restored_root[0].as_array().unwrap();
+        assert_eq!(restored_child.len(), 16, "budget={budget}");
+        assert_eq!(
+            restored_child[0].as_array().unwrap()[0].as_int(),
+            Some(99),
+            "budget={budget}"
+        );
+    }
+}
+
+#[test]
+fn local_hop_detach_rejects_excess_depth_before_mutating_leaf() {
+    let mut ctx = CallContext::new(CallOptions::default());
+    let mut deep = Value::int(1);
+    for _ in 0..(crate::budget::MAX_VALUE_DEPTH - 1) {
+        deep = Value::array(vec![deep]);
+    }
+    let deep = ctx.import(&deep).unwrap();
+    let leaf = ctx
+        .array(&(0..16).map(Value::int).collect::<Vec<_>>())
+        .unwrap();
+    let root = ctx.array(&[leaf]).unwrap();
+    let mut locals = vec![Some(root)];
+    let mut globals = Vec::new();
+    let mut bindings = Vec::new();
+    let mut namespaces = Vec::new();
+    let mut addresses = address::Addresses::empty();
+    let guarded = address::Recover::Active { locals_before: 1 };
+
+    addresses
+        .push(&mut ctx, Address::new(Some(0), locals[0].clone().unwrap()))
+        .unwrap();
+    addresses.index_top(&mut ctx, &[Value::int(0)]).unwrap();
+    let err = addresses
+        .apply_top(
+            &mut ctx,
+            local_bindings(
+                guarded,
+                &mut locals,
+                &mut globals,
+                &mut bindings,
+                &mut namespaces,
+            ),
+            |ctx, leaf| {
+                assert_eq!(array_ref_count(leaf), 1);
+                leaf.extend_array(ctx, std::slice::from_ref(&deep))?;
+                Ok(leaf.clone())
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Recursion);
+    let restored = locals[0].as_ref().unwrap().as_array().unwrap();
+    assert_eq!(array_ints(&restored[0]), (0..16).collect::<Vec<_>>());
+}
+
+#[test]
+fn local_pending_and_forward_errors_restore_binding() {
+    let mut ctx = CallContext::new(CallOptions::default());
+    let arr0 = ctx
+        .array(&(0..16).map(Value::int).collect::<Vec<_>>())
+        .unwrap();
+    let arr1 = ctx.array(&[Value::int(1)]).unwrap();
+    let mut locals = vec![Some(arr0), Some(arr1), None];
+    let mut globals = Vec::new();
+    let mut bindings = Vec::new();
+    let mut namespaces = Vec::new();
+    let mut addresses = address::Addresses::empty();
+    let guarded = address::Recover::Active { locals_before: 3 };
+
+    // 1. `!forward && !pending.is_empty()` failing on pending step charge restores `locals[0]`.
+    addresses
+        .push(&mut ctx, Address::new(Some(1), locals[1].clone().unwrap()))
+        .unwrap();
+    addresses
+        .push(&mut ctx, Address::new(Some(0), locals[0].clone().unwrap()))
+        .unwrap();
+    ctx.options.limits.steps = Some(ctx.stats().steps);
+    let err = addresses
+        .apply_top(
+            &mut ctx,
+            local_bindings(
+                guarded,
+                &mut locals,
+                &mut globals,
+                &mut bindings,
+                &mut namespaces,
+            ),
+            |_ctx, val| Ok(val.clone()),
+        )
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Steps);
+    assert_eq!(
+        array_ints(locals[0].as_ref().unwrap()),
+        (0..16).collect::<Vec<_>>()
+    );
+    addresses.discard().unwrap();
+
+    // 2. `forward && !pending.is_empty()` failing in `refresh_slice` restores `locals[0]`.
+    let mut ctx = CallContext::new(CallOptions::default());
+    addresses
+        .push(&mut ctx, Address::new(Some(0), locals[0].clone().unwrap()))
+        .unwrap();
+    addresses
+        .push(&mut ctx, Address::new(Some(0), locals[0].clone().unwrap()))
+        .unwrap();
+    ctx.options.limits.steps = Some(ctx.stats().steps + 1);
+    let err = addresses
+        .apply_top(
+            &mut ctx,
+            local_bindings(
+                guarded,
+                &mut locals,
+                &mut globals,
+                &mut bindings,
+                &mut namespaces,
+            ),
+            |ctx, val| {
+                val.extend_array(ctx, &[Value::int(99)])?;
+                Ok(val.clone())
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Steps);
+    assert_eq!(
+        array_ints(locals[0].as_ref().unwrap()),
+        (0..16).collect::<Vec<_>>()
+    );
+    addresses.discard().unwrap();
+
+    // 3. Unbound local (`None`) stays `None` on Err under `Recover::Active`.
+    let mut ctx = CallContext::new(CallOptions::default());
+    addresses
+        .push(&mut ctx, Address::new(Some(2), Value::nil()))
+        .unwrap();
+    let err = addresses
+        .apply_top(
+            &mut ctx,
+            local_bindings(
+                guarded,
+                &mut locals,
+                &mut globals,
+                &mut bindings,
+                &mut namespaces,
+            ),
+            |_ctx, _val| Err(Error::new(ErrorKind::Argument, "boom")),
+        )
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Argument);
+    assert!(locals[2].is_none());
+}
+
+#[test]
+fn local_hop_detach_restores_on_hash_depth_drop_rescan_error() {
+    let mut ctx = CallContext::new(CallOptions::default());
+    let deep_elem = ctx.array(&[Value::int(99)]).unwrap();
+    let mut child_pairs: Vec<(Value, Value)> = Vec::new();
+    for i in 0..20 {
+        let k = ctx.bytes(format!("c{i}").as_bytes()).unwrap();
+        let v = if i == 0 {
+            deep_elem.clone()
+        } else {
+            Value::int(i)
+        };
+        child_pairs.push((k, v));
+    }
+    let child_hash = Value::hash(
+        child_pairs
+            .iter()
+            .map(|(k, v)| (k.as_bytes().unwrap().to_vec(), v.clone()))
+            .collect(),
+    );
+    let child_hash = ctx.import(&child_hash).unwrap();
+    let mut root_pairs: Vec<(Vec<u8>, Value)> = vec![(b"target".to_vec(), child_hash)];
+    for i in 1..20 {
+        root_pairs.push((format!("r{i}").into_bytes(), Value::int(i)));
+    }
+    let root = ctx.import(&Value::hash(root_pairs)).unwrap();
+
+    // Measure full steps of a detached Hash::remove_preserving that drops child depth 2 -> 1
+    // (triggering `Hash::rescan_depth_without` across `root`'s 20 entries).
+    let guarded = address::Recover::Active { locals_before: 1 };
+    let total_steps = {
+        let mut ctx = CallContext::new(CallOptions::default());
+        let mut locals = vec![Some(ctx.import(&root).unwrap())];
+        let mut globals = Vec::new();
+        let mut bindings = Vec::new();
+        let mut namespaces = Vec::new();
+        let mut addresses = address::Addresses::empty();
+        let target_key = ctx.bytes(b"target").unwrap();
+        let c0_key = ctx.bytes(b"c0").unwrap();
+        addresses
+            .push(&mut ctx, Address::new(Some(0), locals[0].clone().unwrap()))
+            .unwrap();
+        addresses.index_top(&mut ctx, &[target_key]).unwrap();
+        let before = ctx.stats().steps;
+        addresses
+            .apply_top(
+                &mut ctx,
+                local_bindings(
+                    guarded,
+                    &mut locals,
+                    &mut globals,
+                    &mut bindings,
+                    &mut namespaces,
+                ),
+                |ctx, leaf| {
+                    leaf.delete_hash(ctx, &c0_key)?;
+                    Ok(leaf.clone())
+                },
+            )
+            .unwrap();
+        ctx.stats().steps - before
+    };
+
+    for budget in 1..total_steps {
+        let mut ctx = CallContext::new(CallOptions::default());
+        let root = ctx.import(&root).unwrap();
+        let target_key = ctx.bytes(b"target").unwrap();
+        let c0_key = ctx.bytes(b"c0").unwrap();
+        let mut locals = vec![Some(root)];
+        let mut globals = Vec::new();
+        let mut bindings = Vec::new();
+        let mut namespaces = Vec::new();
+        let mut addresses = address::Addresses::empty();
+        addresses
+            .push(&mut ctx, Address::new(Some(0), locals[0].clone().unwrap()))
+            .unwrap();
+        addresses.index_top(&mut ctx, &[target_key]).unwrap();
+        ctx.options.limits.steps = Some(ctx.stats().steps + budget);
+        let err = addresses
+            .apply_top(
+                &mut ctx,
+                local_bindings(
+                    guarded,
+                    &mut locals,
+                    &mut globals,
+                    &mut bindings,
+                    &mut namespaces,
+                ),
+                |ctx, leaf| {
+                    leaf.delete_hash(ctx, &c0_key)?;
+                    Ok(leaf.clone())
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Steps, "budget={budget}");
+        let restored_root = locals[0].as_ref().unwrap().as_hash().unwrap();
+        let restored_child = restored_root[0].1.as_hash().unwrap();
+        assert_eq!(restored_child.len(), 20, "budget={budget}");
+        assert_eq!(
+            restored_child[0].1.as_array().unwrap()[0].as_int(),
+            Some(99),
+            "budget={budget}"
+        );
+    }
+}
+
+#[test]
+fn local_quota_unwind_preserves_flat_and_nested_containers() {
+    // Run same-frame guarded mutations under every step budget `1..full_steps` and
+    // verify `storage.locals[0]` is always intact or completely updated, never `None`,
+    // `nil`, or partially mutated.
+    let cases: [(&str, serde_json::Value, serde_json::Value); 7] = [
+        (
+            "a = (0...32).to_a\nbegin\n  a.shift(4)\nrescue\n  nil\nend\na\n",
+            serde_json::json!((0..32).collect::<Vec<_>>()),
+            serde_json::json!((4..32).collect::<Vec<_>>()),
+        ),
+        (
+            "a = (0...32).to_a\nbegin\n  a.delete_if { |v| v % 2 == 0 }\nrescue\n  nil\nend\na\n",
+            serde_json::json!((0..32).collect::<Vec<_>>()),
+            serde_json::json!((1..32).step_by(2).collect::<Vec<_>>()),
+        ),
+        (
+            "h = (0...32).to_a.to_h { |i| [\"k\" + i.to_s, i] }\nbegin\n  h.delete(\"k0\")\nrescue\n  nil\nend\nh.keys\n",
+            serde_json::json!((0..32).map(|i| format!("k{i}")).collect::<Vec<_>>()),
+            serde_json::json!((1..32).map(|i| format!("k{i}")).collect::<Vec<_>>()),
+        ),
+        (
+            "h = (0...32).to_a.to_h { |i| [\"k\" + i.to_s, i] }\nbegin\n  h.delete_if { |_, v| v % 2 == 0 }\nrescue\n  nil\nend\nh.keys\n",
+            serde_json::json!((0..32).map(|i| format!("k{i}")).collect::<Vec<_>>()),
+            serde_json::json!(
+                (1..32)
+                    .step_by(2)
+                    .map(|i| format!("k{i}"))
+                    .collect::<Vec<_>>()
+            ),
+        ),
+        (
+            "nested = { a: (0...32).to_a }\nbegin\n  nested[\"a\"].shift(4)\nrescue\n  nil\nend\nnested.fetch(\"a\")\n",
+            serde_json::json!((0..32).collect::<Vec<_>>()),
+            serde_json::json!((4..32).collect::<Vec<_>>()),
+        ),
+        (
+            "nested = { inner: (0...32).to_a.to_h { |i| [\"k\" + i.to_s, i] } }\nbegin\n  nested[\"inner\"].delete(\"k0\")\nrescue\n  nil\nend\nnested.fetch(\"inner\").keys\n",
+            serde_json::json!((0..32).map(|i| format!("k{i}")).collect::<Vec<_>>()),
+            serde_json::json!((1..32).map(|i| format!("k{i}")).collect::<Vec<_>>()),
+        ),
+        (
+            "nested = { a: (0...32).to_a }\nbegin\n  nested[\"a\"] << 99\nrescue\n  nil\nend\nnested.fetch(\"a\")\n",
+            serde_json::json!((0..32).collect::<Vec<_>>()),
+            serde_json::json!((0..32).chain(std::iter::once(99)).collect::<Vec<_>>()),
+        ),
+    ];
+
+    for (source, initial_json, final_json) in &cases {
+        let script = Engine::new().compile(source).unwrap();
+        let mut full_exec =
+            Execution::new(&script, "__main__", &[], &[], CallOptions::default()).unwrap();
+        let full_val = full_exec
+            .run
+            .as_mut()
+            .unwrap()
+            .run(&mut full_exec.context)
+            .unwrap();
+        let full_steps = full_exec.context.stats().steps;
+        let full_peak = full_exec.context.stats().peak_memory_bytes;
+        let full_encoded = crate::stringify_json(&full_val, CallOptions::default()).unwrap();
+        let parsed_full: serde_json::Value =
+            serde_json::from_slice(full_encoded.value.as_bytes().unwrap()).unwrap();
+        assert_eq!(parsed_full, *final_json, "{source}");
+
+        let check_slot0 = |limit_label: &str, exec: &Execution, initialized: &mut bool| {
+            let run = exec.run.as_ref().unwrap();
+            if let Some(slot0) = run.storage.locals.data.first() {
+                let Some(value) = slot0.as_ref() else {
+                    assert!(
+                        !*initialized,
+                        "{limit_label} cleared initialized locals[0] to None for {source}"
+                    );
+                    return;
+                };
+                if matches!(value.0, Kind::Nil) {
+                    assert!(
+                        !*initialized,
+                        "{limit_label} reverted initialized locals[0] to nil for {source}"
+                    );
+                    return;
+                }
+                *initialized = true;
+                if source.contains("h = ") {
+                    let keys: Vec<String> = value
+                        .as_hash()
+                        .unwrap()
+                        .iter()
+                        .map(|(k, _)| String::from_utf8(k.as_bytes().unwrap().to_vec()).unwrap())
+                        .collect();
+                    let keys_json = serde_json::json!(keys);
+                    assert!(
+                        keys_json == *initial_json || keys_json == *final_json,
+                        "{limit_label} keys={keys_json} for {source}"
+                    );
+                } else if source.contains("nested = { a:") {
+                    let encoded = crate::stringify_json(value, CallOptions::default()).unwrap();
+                    let parsed: serde_json::Value =
+                        serde_json::from_slice(encoded.value.as_bytes().unwrap()).unwrap();
+                    let arr = parsed.as_object().unwrap().get("a").unwrap();
+                    assert!(
+                        *arr == *initial_json || *arr == *final_json,
+                        "{limit_label} saw {arr} for {source}"
+                    );
+                } else if source.contains("nested = { inner:") {
+                    let root_hash = value.as_hash().unwrap();
+                    let inner_hash = root_hash[0].1.as_hash().unwrap();
+                    let keys: Vec<String> = inner_hash
+                        .iter()
+                        .map(|(k, _)| String::from_utf8(k.as_bytes().unwrap().to_vec()).unwrap())
+                        .collect();
+                    let keys_json = serde_json::json!(keys);
+                    assert!(
+                        keys_json == *initial_json || keys_json == *final_json,
+                        "{limit_label} keys={keys_json} for {source}"
+                    );
+                } else {
+                    let encoded = crate::stringify_json(value, CallOptions::default()).unwrap();
+                    let parsed: serde_json::Value =
+                        serde_json::from_slice(encoded.value.as_bytes().unwrap()).unwrap();
+                    assert!(
+                        parsed == *initial_json || parsed == *final_json,
+                        "{limit_label} saw {parsed} for {source}"
+                    );
+                }
+            }
+        };
+
+        let mut initialized = false;
+        for limit in 1..=full_steps {
+            let options = CallOptions {
+                limits: Limits {
+                    steps: Some(limit),
+                    ..Limits::default()
+                },
+                ..CallOptions::default()
+            };
+            let mut exec = Execution::new(&script, "__main__", &[], &[], options).unwrap();
+            if let Err(err) = exec.run.as_mut().unwrap().run(&mut exec.context) {
+                assert_eq!(err.kind, ErrorKind::Steps, "steps={limit}: {err}");
+            }
+            check_slot0(&format!("steps={limit}"), &exec, &mut initialized);
+        }
+        assert!(initialized, "expected local initialization for {source}");
+
+        let mut mem_initialized = false;
+        for mem_limit in (512..=full_peak + 1024).step_by(32) {
+            let options = CallOptions {
+                limits: Limits {
+                    memory_bytes: Some(mem_limit),
+                    ..Limits::default()
+                },
+                ..CallOptions::default()
+            };
+            let mut exec = Execution::new(&script, "__main__", &[], &[], options).unwrap();
+            if let Err(err) = exec.run.as_mut().unwrap().run(&mut exec.context) {
+                assert_eq!(err.kind, ErrorKind::Memory, "memory={mem_limit}: {err}");
+            }
+            check_slot0(&format!("memory={mem_limit}"), &exec, &mut mem_initialized);
+        }
+        assert!(
+            mem_initialized,
+            "expected memory sweep initialization for {source}"
+        );
     }
 }

@@ -360,6 +360,14 @@ pub struct CallContext {
     pub(crate) regex_captures: Buffer<usize>,
     /// Imported regexes by the VM's program index and literal slot.
     pub(crate) regex_literals: crate::bytecode::RegexImports,
+    /// Active value depth cap for the current `apply_popped` action; lowered
+    /// below `MAX_VALUE_DEPTH` when detached hops sit above the receiver.
+    pub(crate) depth_limit: usize,
+    /// Set during `apply_popped` when a detached parent hop has a single
+    /// deepest child, so a depth-dropping update preserves the original child
+    /// until the parent's rescan succeeds.
+    pub(crate) preserve_on_depth_drop: bool,
+    pub(crate) depth_drop_backup: Option<Value>,
 }
 
 impl CallContext {
@@ -392,7 +400,34 @@ impl CallContext {
             regex_search: None,
             regex_captures: Buffer::empty(),
             regex_literals: crate::bytecode::RegexImports::empty(),
+            depth_limit: MAX_VALUE_DEPTH,
+            preserve_on_depth_drop: false,
+            depth_drop_backup: None,
         }
+    }
+
+    #[inline]
+    pub(crate) fn depth_limit(&self) -> usize {
+        self.depth_limit
+    }
+
+    #[inline]
+    pub(crate) fn preserve_on_depth_drop(&self) -> bool {
+        self.preserve_on_depth_drop
+    }
+
+    #[inline]
+    pub(crate) fn replace_value(&mut self, slot: &mut Value, updated: Value) {
+        if self.preserve_on_depth_drop && updated.depth() < slot.depth() {
+            self.depth_drop_backup = Some(std::mem::replace(slot, updated));
+        } else {
+            *slot = updated;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn take_depth_drop_backup(&mut self) -> Option<Value> {
+        self.depth_drop_backup.take()
     }
 
     /// Reports whether step and tracked-memory counters are enabled for this call.

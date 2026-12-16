@@ -3,6 +3,13 @@ use crate::{
     CallContext, Error, ErrorKind, Result, Value, budget::Buffer, numeric::to_i64, ops, value::Kind,
 };
 
+#[derive(Clone, Copy)]
+struct Detached {
+    slot: usize,
+    child_depth: usize,
+    rescanned: Option<(usize, usize)>,
+}
+
 struct Hop {
     container: Value,
     key: Value,
@@ -23,35 +30,118 @@ impl Hop {
     /// The next hop or the receiver already holds the selected value. Release
     /// the parent's reference only if the parent is private to this write.
     /// Its cached depth still describes the original child until write-back.
-    fn detach(&mut self, ctx: &mut CallContext) -> Result<bool> {
+    fn detach(
+        &mut self,
+        ctx: &mut CallContext,
+        precharge_writeback: bool,
+        child_depth: usize,
+    ) -> Result<Option<Detached>> {
         use std::sync::Arc;
-        let child = match &mut self.container.0 {
+        let slot = match &mut self.container.0 {
             Kind::Array(array) => {
                 let Some(array) = Arc::get_mut(array) else {
-                    return Ok(false);
+                    return Ok(None);
                 };
                 let Some(index) =
                     ops::normalized(ops::index_selector(&self.key)?, array.buffer.data.len())
                 else {
-                    return Ok(false);
+                    return Ok(None);
                 };
-                array.buffer.at_mut(index)?
+                array.buffer.at(index)?;
+                ctx.charge(1)?;
+                if precharge_writeback {
+                    ctx.charge(1)?;
+                }
+                *array.buffer.at_mut(index)? = Value::nil();
+                index
             }
             Kind::Hash(hash) if !hash.tag.protected() => {
                 let Some(hash) = Arc::get_mut(hash) else {
-                    return Ok(false);
+                    return Ok(None);
                 };
                 let key = self.key.hash_key_storage(None::<&str>)?;
                 let Some(index) = hash.find_key_bytes(ctx, key)? else {
-                    return Ok(false);
+                    return Ok(None);
                 };
-                &mut hash.buffer.at_mut(index)?.1
+                ctx.charge(1)?;
+                if precharge_writeback {
+                    ctx.charge(1)?;
+                    hash.charge_lookup_for_update(ctx, key)?;
+                }
+                hash.buffer.at_mut(index)?.1 = Value::nil();
+                index
             }
-            _ => return Ok(false),
+            _ => return Ok(None),
         };
-        ctx.charge(1)?;
-        *child = Value::nil();
-        Ok(true)
+        Ok(Some(Detached {
+            slot,
+            child_depth,
+            rescanned: None,
+        }))
+    }
+
+    fn restore_child(&mut self, slot: usize, child: Value) {
+        use std::sync::Arc;
+        match &mut self.container.0 {
+            Kind::Array(array) => {
+                if let Some(array) = Arc::get_mut(array)
+                    && let Ok(slot_ref) = array.buffer.at_mut(slot)
+                {
+                    *slot_ref = child;
+                }
+            }
+            Kind::Hash(hash) => {
+                if let Some(hash) = Arc::get_mut(hash)
+                    && let Ok(entry) = hash.buffer.at_mut(slot)
+                {
+                    entry.1 = child;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn may_need_depth_rescan(&self, child_depth: usize) -> bool {
+        match &self.container.0 {
+            Kind::Array(array) => array.may_need_depth_rescan(child_depth),
+            Kind::Hash(hash) => hash.may_need_depth_rescan(child_depth),
+            _ => false,
+        }
+    }
+
+    fn needs_depth_rescan(&self, old_child_depth: usize, new_child_depth: usize) -> bool {
+        match &self.container.0 {
+            Kind::Array(array) => array.needs_depth_rescan(old_child_depth, new_child_depth),
+            Kind::Hash(hash) => hash.needs_depth_rescan(old_child_depth, new_child_depth),
+            _ => false,
+        }
+    }
+
+    fn rescan_depth_without(&self, ctx: &mut CallContext, skip: usize) -> Result<(usize, usize)> {
+        match &self.container.0 {
+            Kind::Array(array) => array.rescan_depth_without(ctx, skip),
+            Kind::Hash(hash) => hash.rescan_depth_without(ctx, skip),
+            _ => Err(crate::checked::violation("detached hop must be a container").into()),
+        }
+    }
+
+    fn commit_detached(&mut self, det: Detached, child: Value) -> Access<()> {
+        use std::sync::Arc;
+        match &mut self.container.0 {
+            Kind::Array(array) => Arc::get_mut(array)
+                .ok_or(crate::checked::violation(
+                    "detached array must be uniquely owned",
+                ))?
+                .write_detached(det.slot, child, det.child_depth, det.rescanned),
+            Kind::Hash(hash) => Arc::get_mut(hash)
+                .ok_or(crate::checked::violation(
+                    "detached hash must be uniquely owned",
+                ))?
+                .write_detached(det.slot, child, det.child_depth, det.rescanned),
+            _ => Err(crate::checked::violation(
+                "detached hop must be a container",
+            )),
+        }
     }
 
     /// The error for a write through the element this hop found missing.
@@ -270,6 +360,68 @@ impl Drop for HopGuard<'_> {
     }
 }
 
+struct ApplyContextGuard<'a> {
+    ctx: &'a mut CallContext,
+    prev_limit: usize,
+    prev_preserve: bool,
+    prev_backup: Option<Value>,
+}
+
+impl<'a> ApplyContextGuard<'a> {
+    fn enter(ctx: &'a mut CallContext, depth_limit: usize, preserve_on_depth_drop: bool) -> Self {
+        let prev_limit = std::mem::replace(&mut ctx.depth_limit, depth_limit);
+        let prev_preserve =
+            std::mem::replace(&mut ctx.preserve_on_depth_drop, preserve_on_depth_drop);
+        let prev_backup = ctx.depth_drop_backup.take();
+        Self {
+            ctx,
+            prev_limit,
+            prev_preserve,
+            prev_backup,
+        }
+    }
+}
+
+impl Drop for ApplyContextGuard<'_> {
+    fn drop(&mut self) {
+        self.ctx.depth_limit = self.prev_limit;
+        self.ctx.preserve_on_depth_drop = self.prev_preserve;
+        self.ctx.depth_drop_backup = self.prev_backup.take();
+    }
+}
+
+fn take_hop_container(hops: &mut [Hop], index: usize) -> Value {
+    hops.get_mut(index)
+        .map(|hop| std::mem::take(&mut hop.container))
+        .unwrap_or_default()
+}
+
+fn restore_detached(
+    hops: &mut [Hop],
+    detached_hops: &[Detached],
+    path_base: usize,
+    mut child: Option<Value>,
+) {
+    let mut i = path_base + detached_hops.len();
+    while i > path_base {
+        i -= 1;
+        let next = child
+            .take()
+            .unwrap_or_else(|| take_hop_container(hops, i + 1));
+        if let (Some(hop), Some(det)) = (hops.get_mut(i), detached_hops.get(i - path_base)) {
+            hop.restore_child(det.slot, next);
+        }
+    }
+}
+
+fn restore_local(bindings: &mut Bindings<'_>, root: &Root, had: bool, value: Value) {
+    if let Root::Local(slot) = root
+        && let Ok(slot_ref) = bindings.locals.at_mut(*slot)
+    {
+        *slot_ref = had.then_some(value);
+    }
+}
+
 /// The VM's pending write addresses together with their shared hop and selector
 /// stacks. Each address owns `hops[path_base..path_base + path_len]`; the top
 /// address owns `selectors[selector_base..]`.
@@ -291,6 +443,13 @@ impl Addresses {
     #[inline]
     pub fn len(&self) -> usize {
         self.items.data.len()
+    }
+
+    pub fn has_local_root(&self, slot: usize) -> bool {
+        self.items
+            .data
+            .iter()
+            .any(|address| address.root.as_ref() == Some(&Root::Local(slot)))
     }
 
     #[cfg(test)]
@@ -570,7 +729,7 @@ impl Addresses {
                             receiver.type_name()
                         ),
                     ),
-                    _ => ops::cannot_index(&receiver),
+                    _ => ops::cannot_index(receiver),
                 });
             };
             if let Kind::Hash(hash) = &receiver.0
@@ -578,8 +737,8 @@ impl Addresses {
             {
                 return Err(hash.tag.mutation_error("index assignment"));
             }
-            let receiver = ops::set_index(ctx, receiver, key, value.clone())?;
-            Ok((receiver, value))
+            ops::set_index(ctx, receiver, key, value.clone())?;
+            Ok(value)
         })
     }
 
@@ -587,7 +746,7 @@ impl Addresses {
         &mut self,
         ctx: &mut CallContext,
         bindings: Bindings<'_>,
-        action: impl FnOnce(&mut CallContext, Value) -> Result<(Value, Value)>,
+        action: impl FnOnce(&mut CallContext, &mut Value) -> Result<Value>,
     ) -> Result<Value> {
         let address = self.items.pop()?;
         self.selectors.data.truncate(address.selector_base as usize);
@@ -599,7 +758,7 @@ impl Addresses {
         address: Address,
         ctx: &mut CallContext,
         mut bindings: Bindings<'_>,
-        action: impl FnOnce(&mut CallContext, Value) -> Result<(Value, Value)>,
+        action: impl FnOnce(&mut CallContext, &mut Value) -> Result<Value>,
     ) -> Result<Value> {
         let path_base = address.path_base as usize;
         let path_len = address.path_len as usize;
@@ -611,7 +770,7 @@ impl Addresses {
         address.check_writable()?;
         let Address {
             root,
-            value,
+            mut value,
             target: _,
             path_base: _,
             path_len: _,
@@ -622,62 +781,244 @@ impl Addresses {
             proven: _,
         } = address;
         let Some(root) = root else {
-            return action(ctx, value).map(|(_, result)| result);
+            return action(ctx, &mut value);
         };
-        // A handler or type guard can observe a rejected update. Keep the binding
-        // intact until publication; otherwise transfer ownership for in-place writes.
-        let can_move = bindings.guard.is_none() && !bindings.recover.guards(&root);
-        if can_move {
-            if let Root::Local(slot) = root
-                && path_len == 0
-                && self.items.data.is_empty()
-            {
-                let binding = bindings.locals.at_mut(slot)?;
-                *binding = None;
-                let (updated, result) = action(ctx, value)?;
-                *binding = Some(updated);
-                return Ok(result);
-            }
-            bindings.set(ctx, &root, None)?;
+        // A type guard or guarded non-local root keeps its binding intact until
+        // publication. Guarded locals move ownership and restore on error.
+        let can_move = bindings.guard.is_none()
+            && (!bindings.recover.guards(&root) || matches!(root, Root::Local(_)));
+        let rollback = can_move && bindings.recover.guards(&root);
+        if can_move
+            && let Root::Local(slot) = root
+            && path_len == 0
+            && self.items.data.is_empty()
+        {
+            let binding = bindings.locals.at_mut(slot)?;
+            let had = binding.take().is_some();
+            return match action(ctx, &mut value) {
+                Ok(result) => {
+                    *binding = Some(value);
+                    Ok(result)
+                }
+                Err(error) => {
+                    if rollback && had {
+                        *binding = Some(value);
+                    }
+                    Err(error)
+                }
+            };
         }
+        let had = if can_move {
+            let had = match &root {
+                Root::Local(slot) => bindings.locals.at(*slot)?.is_some(),
+                Root::Global(slot) => bindings.globals.at(*slot)?.is_some(),
+                _ => true,
+            };
+            bindings.set(ctx, &root, None)?;
+            had
+        } else {
+            true
+        };
         let pending = &mut self.items.data;
         let forward = pending.iter().any(|a| a.root.as_ref() == Some(&root));
         let mut changes = Buffer::empty();
-        if forward {
-            changes.ensure(ctx, path_len + 1)?;
+        if forward && let Err(error) = changes.ensure(ctx, path_len + 1) {
+            if rollback {
+                let root_val = if path_len == 0 {
+                    value
+                } else {
+                    take_hop_container(hops.hops, path_base)
+                };
+                restore_local(&mut bindings, &root, had, root_val);
+            }
+            return Err(error);
+        }
+        if !forward && !pending.is_empty() {
+            for _ in pending.iter() {
+                if let Err(error) = ctx.charge(1) {
+                    if rollback {
+                        let root_val = if path_len == 0 {
+                            value
+                        } else {
+                            take_hop_container(hops.hops, path_base)
+                        };
+                        restore_local(&mut bindings, &root, had, root_val);
+                    }
+                    return Err(error);
+                }
+            }
         }
         // Release parents from the root down. A shared ancestor keeps the
         // rest of the path live, even if only one binding points at the root.
         let mut detached_end = path_base;
+        let mut detached_hops: Buffer<Detached> = Buffer::empty();
         if path_len != 0 && can_move && !forward && large_receiver(&value) {
-            for hop in hops.hops.span_mut(path_base, path_base + path_len)? {
-                if !hop.detach(ctx)? {
-                    break;
+            if rollback && let Err(error) = detached_hops.ensure(ctx, path_len) {
+                let root_val = take_hop_container(hops.hops, path_base);
+                restore_local(&mut bindings, &root, had, root_val);
+                return Err(error);
+            }
+            let end = path_base + path_len;
+            for i in path_base..end {
+                let child_depth = if i + 1 < end {
+                    hops.hops.at(i + 1)?.container.depth()
+                } else {
+                    value.depth()
+                };
+                match hops.hops.at_mut(i)?.detach(ctx, rollback, child_depth) {
+                    Ok(Some(det)) => {
+                        if rollback {
+                            detached_hops.data.push(det);
+                        }
+                        detached_end += 1;
+                    }
+                    Ok(None) => break,
+                    Err(error) => {
+                        if rollback {
+                            restore_detached(hops.hops, &detached_hops.data, path_base, None);
+                            let root_val = take_hop_container(hops.hops, path_base);
+                            restore_local(&mut bindings, &root, had, root_val);
+                        }
+                        return Err(error);
+                    }
                 }
-                detached_end += 1;
             }
         }
+        let depth_limit = if rollback && detached_end > path_base {
+            ctx.depth_limit
+                .min(crate::budget::MAX_VALUE_DEPTH - path_len)
+        } else {
+            ctx.depth_limit
+        };
+        let preserve_on_depth_drop = rollback
+            && detached_end == path_base + path_len
+            && value.depth() >= 2
+            && hops
+                .hops
+                .at(detached_end - 1)?
+                .may_need_depth_rescan(value.depth());
         let mut child_depth = value.depth();
         let old = forward.then(|| value.clone());
-        let (mut updated, result) = action(ctx, value)?;
+        let ctx_guard = ApplyContextGuard::enter(ctx, depth_limit, preserve_on_depth_drop);
+        let result = match action(ctx_guard.ctx, &mut value) {
+            Ok(result) => result,
+            Err(error) => {
+                if rollback {
+                    let original_leaf = ctx_guard.ctx.take_depth_drop_backup().unwrap_or(value);
+                    let root_val = if path_len == 0 {
+                        original_leaf
+                    } else {
+                        let leaf = (detached_end == path_base + path_len).then_some(original_leaf);
+                        restore_detached(hops.hops, &detached_hops.data, path_base, leaf);
+                        take_hop_container(hops.hops, path_base)
+                    };
+                    restore_local(&mut bindings, &root, had, root_val);
+                }
+                return Err(error);
+            }
+        };
+        let mut updated = value;
         if let Some(old) = old {
             changes.data.push((old, updated.clone()));
         }
-        while hops.hops.len() > path_base {
-            let hop = hops
+        let mut fallback_child =
+            if rollback && detached_end > path_base && detached_end < path_base + path_len {
+                Some(hops.hops.at(detached_end)?.container.clone())
+            } else {
+                None
+            };
+        let write_floor = if rollback { detached_end } else { path_base };
+        while hops.hops.len() > write_floor {
+            let mut hop = hops
                 .hops
                 .pop()
                 .ok_or(crate::checked::violation("address hop must be present"))?;
-            ctx.charge(1)?;
-            let old = forward.then(|| hop.container.clone());
-            let parent_depth = hop.container.depth();
-            let detached = (hops.hops.len() < detached_end).then_some(child_depth);
-            updated = ops::write_index(ctx, hop.container, hop.key, updated, detached)?;
-            child_depth = parent_depth;
-            if let Some(old) = old {
-                changes.data.push((old, updated.clone()));
+            let step = (|| -> Result<()> {
+                ctx_guard.ctx.charge(1)?;
+                let old_hop = forward.then(|| hop.container.clone());
+                let parent_depth = hop.container.depth();
+                let detached = (hops.hops.len() < detached_end).then_some(child_depth);
+                ops::write_index(
+                    ctx_guard.ctx,
+                    &mut hop.container,
+                    hop.key,
+                    updated,
+                    detached,
+                )?;
+                child_depth = parent_depth;
+                if let Some(old_hop) = old_hop {
+                    changes.data.push((old_hop, hop.container.clone()));
+                }
+                Ok(())
+            })();
+            match step {
+                Ok(()) => updated = hop.container,
+                Err(error) => {
+                    if rollback {
+                        let root_val = if detached_end == path_base {
+                            if hops.hops.len() == path_base {
+                                hop.container
+                            } else {
+                                take_hop_container(hops.hops, path_base)
+                            }
+                        } else {
+                            let child = if hops.hops.len() == detached_end {
+                                Some(hop.container)
+                            } else {
+                                fallback_child.take()
+                            };
+                            restore_detached(hops.hops, &detached_hops.data, path_base, child);
+                            take_hop_container(hops.hops, path_base)
+                        };
+                        restore_local(&mut bindings, &root, had, root_val);
+                    }
+                    return Err(error);
+                }
             }
         }
+        if rollback && detached_end > path_base {
+            let mut cur_depth = updated.depth();
+            let mut i = detached_end;
+            while i > path_base {
+                i -= 1;
+                let hop = hops.hops.at(i)?;
+                let det = detached_hops.data.at_mut(i - path_base)?;
+                if hop.needs_depth_rescan(det.child_depth, cur_depth) {
+                    match hop.rescan_depth_without(ctx_guard.ctx, det.slot) {
+                        Ok((walked, count)) => {
+                            det.rescanned = Some((walked, count));
+                            cur_depth = walked.max(cur_depth + 1);
+                        }
+                        Err(error) => {
+                            let child = if detached_end < path_base + path_len {
+                                fallback_child.take()
+                            } else {
+                                Some(ctx_guard.ctx.take_depth_drop_backup().unwrap_or(updated))
+                            };
+                            restore_detached(hops.hops, &detached_hops.data, path_base, child);
+                            let root_val = take_hop_container(hops.hops, path_base);
+                            restore_local(&mut bindings, &root, had, root_val);
+                            return Err(error);
+                        }
+                    }
+                } else {
+                    cur_depth = hop.container.depth().max(cur_depth + 1);
+                }
+            }
+            while hops.hops.len() > path_base {
+                let mut hop = hops
+                    .hops
+                    .pop()
+                    .ok_or(crate::checked::violation("address hop must be present"))?;
+                let det = detached_hops
+                    .data
+                    .pop()
+                    .ok_or(crate::checked::violation("detached hop metadata expected"))?;
+                hop.commit_detached(det, updated)?;
+                updated = hop.container;
+            }
+        }
+        drop(ctx_guard);
         if let Some(guard) = &bindings.guard {
             let name = match &root {
                 Root::Object(instance, field) => {
@@ -693,15 +1034,26 @@ impl Addresses {
             };
             updated = guard.normalize_with(ctx, updated, context)?;
         }
-        if !pending.is_empty() {
-            refresh_slice(
+        if forward
+            && !pending.is_empty()
+            && let Err(error) = refresh_slice(
                 ctx,
                 root.clone(),
                 &updated,
                 pending,
                 hops.hops,
                 &changes.data,
-            )?;
+            )
+        {
+            if rollback {
+                let original = changes
+                    .data
+                    .last()
+                    .map(|(old, _)| old.clone())
+                    .unwrap_or(updated);
+                restore_local(&mut bindings, &root, had, original);
+            }
+            return Err(error);
         }
         bindings.set(ctx, &root, Some(updated))?;
         Ok(result)
