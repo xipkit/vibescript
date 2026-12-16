@@ -69,6 +69,10 @@ const NAMED_BYTES: usize = 4 << 20;
 /// The map's own storage for an entry, beyond its name and zone.
 const NAMED_ENTRY_BYTES: usize = 64;
 
+/// Searches the zone sources for a name, as [`Zone::search`] does, setting
+/// the flag when a source exists but yields no zone.
+type Search = fn(&mut CallContext, &[u8], &mut bool) -> Result<Option<Arc<Zone>>>;
+
 struct Named {
     zones: BTreeMap<Box<[u8]>, Option<Arc<Zone>>>,
     bytes: usize,
@@ -702,17 +706,23 @@ impl Zone {
     /// once per process outside any call's quotas and kept, and each
     /// resolution charges `ctx` for its own handle on the shared data, so
     /// it costs the same in every call. A name no source holds is kept as
-    /// absent; one whose source exists but yields no zone is tried again
-    /// next time. Once the cache is full, or a zone would not fit in what
-    /// it has left, the name loads in `ctx` under its quotas instead.
+    /// absent. When a source exists but yields no zone, the result, even one
+    /// a later source supplied, serves only this resolution, and the next
+    /// one searches again. Once the cache is full, or a zone would not fit
+    /// in what it has left, the name loads in `ctx` under its quotas instead.
     fn named(ctx: &mut CallContext, name: &[u8]) -> Result<Option<Arc<Self>>> {
-        Self::named_in(&NAMED, ctx, name)
+        Self::named_in(&NAMED, ctx, name, |ctx, name, unreadable| {
+            Self::search(ctx, name, true, unreadable)
+        })
     }
 
+    /// [`Self::named`] with its cache and its search over the zone sources
+    /// given, so tests can use their own.
     fn named_in(
         cache: &Actor<Named>,
         ctx: &mut CallContext,
         name: &[u8],
+        search: Search,
     ) -> Result<Option<Arc<Self>>> {
         ctx.checkpoint()?;
         let (kept, room) = cache.with(|named| (named.zones.get(name).cloned(), named.room(name)));
@@ -720,7 +730,7 @@ impl Zone {
             return kept.map(|zone| Self::share(ctx, &zone)).transpose();
         }
         let Some(room) = room else {
-            return Self::search(ctx, name, true, &mut false);
+            return search(ctx, name, &mut false);
         };
         let mut host = CallContext::new(CallOptions {
             limits: Limits {
@@ -733,11 +743,11 @@ impl Zone {
             ..CallOptions::default()
         });
         let mut unreadable = false;
-        let zone = match Self::search(&mut host, name, true, &mut unreadable) {
+        let zone = match search(&mut host, name, &mut unreadable) {
             Ok(zone) => zone,
             Err(error) if error.kind == ErrorKind::Memory => {
                 drop(host);
-                return Self::search(ctx, name, true, &mut false);
+                return search(ctx, name, &mut false);
             }
             Err(error) => {
                 // An unmetered load stops only for this call's cancellation or
@@ -746,7 +756,7 @@ impl Zone {
                 return ctx.fail(error.kind, error.message);
             }
         };
-        let zone = if zone.is_some() || !unreadable {
+        let zone = if !unreadable {
             let size = host.stats().retained_memory_bytes;
             cache.with(|named| named.insert(name, zone, size))
         } else {
@@ -1038,12 +1048,12 @@ mod tests {
         let cache = Actor::new(Named::new());
         let mut ctx = CallContext::new(CallOptions::default());
         assert!(
-            Zone::named_in(&cache, &mut ctx, b"Not/AZone")
+            Zone::named_in(&cache, &mut ctx, b"Not/AZone", search)
                 .unwrap()
                 .is_none()
         );
         assert!(
-            Zone::named_in(&cache, &mut ctx, b"Europe/Paris")
+            Zone::named_in(&cache, &mut ctx, b"Europe/Paris", search)
                 .unwrap()
                 .is_some()
         );
@@ -1055,7 +1065,7 @@ mod tests {
         // With too little room left for the zone, the call loads it under
         // its own quotas and the cache stays as it was.
         cache.with(|named| named.bytes = NAMED_BYTES - NAMED_ENTRY_BYTES - 111);
-        let zone = Zone::named_in(&cache, &mut ctx, b"Europe/Rome")
+        let zone = Zone::named_in(&cache, &mut ctx, b"Europe/Rome", search)
             .unwrap()
             .unwrap();
         assert!(ctx.stats().steps > 0);
@@ -1078,22 +1088,64 @@ mod tests {
             ..Limits::default()
         }));
         assert_eq!(
-            Zone::named_in(&cache, &mut tight, b"Europe/Rome")
+            Zone::named_in(&cache, &mut tight, b"Europe/Rome", search)
                 .unwrap_err()
                 .kind,
             ErrorKind::Steps
         );
         assert!(
-            Zone::named_in(&cache, &mut ctx, b"Europe/Rome")
+            Zone::named_in(&cache, &mut ctx, b"Europe/Rome", search)
                 .unwrap()
                 .is_some()
         );
         assert_eq!(cache.with(|named| named.zones.len()), NAMED_ENTRIES + 2);
         assert!(
-            Zone::named_in(&cache, &mut ctx, b"Europe/Paris")
+            Zone::named_in(&cache, &mut ctx, b"Europe/Paris", search)
                 .unwrap()
                 .is_some()
         );
+    }
+
+    fn search(
+        ctx: &mut CallContext,
+        name: &[u8],
+        unreadable: &mut bool,
+    ) -> Result<Option<Arc<Zone>>> {
+        Zone::search(ctx, name, true, unreadable)
+    }
+
+    #[test]
+    fn named_zones_found_past_an_unreadable_source_serve_one_resolution() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEARCHES: AtomicUsize = AtomicUsize::new(0);
+        fn unreadable_first(
+            ctx: &mut CallContext,
+            name: &[u8],
+            unreadable: &mut bool,
+        ) -> Result<Option<Arc<Zone>>> {
+            SEARCHES.fetch_add(1, Ordering::Relaxed);
+            *unreadable = true;
+            Zone::search(ctx, name, true, &mut false)
+        }
+        let cache = Actor::new(Named::new());
+        let mut ctx = CallContext::new(CallOptions::default());
+        for name in [b"Europe/Oslo".as_slice(), b"Not/AZone", b"Europe/Oslo"] {
+            Zone::named_in(&cache, &mut ctx, name, unreadable_first).unwrap();
+        }
+        assert_eq!(SEARCHES.load(Ordering::Relaxed), 3);
+        assert!(cache.with(|named| named.zones.is_empty()));
+        let oslo = Zone::named_in(&cache, &mut ctx, b"Europe/Oslo", unreadable_first)
+            .unwrap()
+            .unwrap();
+        let offset = oslo.lookup(&mut ctx, 1_719_792_000).unwrap();
+        assert_eq!((offset.name, offset.seconds), (b"CEST".as_slice(), 7200));
+        // Once the sources read cleanly, the zone is kept.
+        assert!(
+            Zone::named_in(&cache, &mut ctx, b"Europe/Oslo", search)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(cache.with(|named| named.zones.len()), 1);
     }
 
     #[test]

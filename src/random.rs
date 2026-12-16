@@ -1,11 +1,12 @@
 use crate::checked::Checked;
 use crate::{
     CallContext, Error, ErrorKind, Result, Value,
-    budget::Buffer,
+    budget::{Buffer, Charge},
     numeric::{to_i64, to_usize, wrapped},
     value::{Bytes, Kind},
 };
 use std::{
+    mem::size_of,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -96,8 +97,12 @@ fn read(ctx: &mut CallContext, mut output: &mut [u8]) -> Result<()> {
         let read = if let Some(reader) = &source {
             reader(ctx, output)
         } else {
+            let pool = match ctx.entropy.take() {
+                Some(pool) => pool,
+                None => Box::new(Pool::new(ctx.reserve(size_of::<Pool>())?)),
+            };
             ctx.entropy
-                .get_or_insert_with(Box::default)
+                .insert(pool)
                 .fill(output)
                 .map(|()| output.len())
                 .map_err(|error| {
@@ -127,18 +132,19 @@ const POOL_BYTES: usize = 256;
 pub(crate) struct Pool {
     bytes: [u8; POOL_BYTES],
     next: usize,
-}
-
-impl Default for Pool {
-    fn default() -> Self {
-        Self {
-            bytes: [0; POOL_BYTES],
-            next: POOL_BYTES,
-        }
-    }
+    /// The call's charge for the pool, held for as long as it lives.
+    _charge: Option<Charge>,
 }
 
 impl Pool {
+    fn new(charge: Option<Charge>) -> Self {
+        Self {
+            bytes: [0; POOL_BYTES],
+            next: POOL_BYTES,
+            _charge: charge,
+        }
+    }
+
     /// Fills `output` from the pool, refilling it from the system as it
     /// runs out. A failed refill leaves the pool empty.
     fn fill(&mut self, output: &mut [u8]) -> std::result::Result<(), getrandom::Error> {
@@ -427,7 +433,7 @@ mod tests {
 
     #[test]
     fn the_pool_hands_out_each_system_byte_once_in_order() {
-        let mut pool = Pool::default();
+        let mut pool = Pool::new(None);
         let pattern = || (1..=u8::MAX).cycle();
         for (byte, value) in pool.bytes.iter_mut().zip(pattern()) {
             *byte = value;
@@ -479,6 +485,33 @@ mod tests {
         assert!(seeded.entropy.is_none());
         let other = CallContext::new(CallOptions::default());
         assert!(other.entropy.is_none());
+    }
+
+    #[test]
+    fn the_entropy_pool_is_charged_to_the_call_for_its_lifetime() {
+        let pool = size_of::<Pool>();
+        let mut ctx = CallContext::new(CallOptions::default());
+        entropy(&mut ctx).unwrap();
+        assert_eq!(ctx.stats().retained_memory_bytes, pool);
+        entropy(&mut ctx).unwrap();
+        assert_eq!(ctx.stats().retained_memory_bytes, pool);
+        ctx.entropy = None;
+        assert_eq!(ctx.stats().retained_memory_bytes, 0);
+        let limited = |bytes| {
+            CallContext::new(CallOptions {
+                limits: crate::Limits {
+                    memory_bytes: Some(bytes),
+                    ..crate::Limits::default()
+                },
+                ..CallOptions::default()
+            })
+        };
+        let mut small = limited(pool - 1);
+        assert_eq!(entropy(&mut small).unwrap_err().kind, ErrorKind::Memory);
+        assert!(small.entropy.is_none());
+        assert_eq!(small.stats().retained_memory_bytes, 0);
+        let mut exact = limited(pool);
+        entropy(&mut exact).unwrap();
     }
 
     #[test]
