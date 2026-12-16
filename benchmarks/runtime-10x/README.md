@@ -239,3 +239,39 @@ target/release/examples/compare "$cases" 0 timing
 cargo build --locked --release --features allocation-stats --example compare
 target/release/examples/compare "$cases" 1 alloc
 ```
+
+## Reading one element of an instance array field (VIBE-304)
+
+An integer literal or an integer already bound in the current frame can
+feed directly into `@items[i]` or a built-in `@items.fetch(i)`. The VM
+promotes the selected value and its descendants while the heap is locked.
+An index expression that calls script code can replace the field before
+selection, so it still needs the original array and all its roots.
+
+The table compares `4746ff56` with `f55264f9` on Apple M4, Rust 1.98.1,
+release SIMD. Each call constructs N nodes and reads N elements. Times are
+medians of seven paired rounds alternating build order. Allocation counts
+come from separate `allocation-stats` builds. The full-array control saves
+the field in a local on each iteration. All three forms returned the same
+sum and retained zero bytes at every size.
+
+| N | Read | Steps before → after | Allocations before → after | ms before → after |
+| ---: | --- | ---: | ---: | ---: |
+| 64 | `fetch` | 12,842 → 3,690 | 4,592 → 368 | 0.156 → 0.042 |
+| 64 | `[]` | 13,866 → 4,714 | 4,848 → 624 | 0.171 → 0.058 |
+| 64 | Full array | 13,100 → 13,100 | 4,593 → 4,593 | 0.153 → 0.154 |
+| 256 | `fetch` | 162,082 → 14,882 | 67,382 → 1,334 | 2.014 → 0.150 |
+| 256 | `[]` | 166,178 → 18,978 | 68,406 → 2,358 | 2.100 → 0.218 |
+| 256 | Full array | 163,108 → 163,108 | 67,383 → 67,383 | 1.991 → 2.010 |
+| 1,024 | `fetch` | 2,417,898 → 59,626 | 1,055,804 → 5,180 | 36.241 → 0.601 |
+| 1,024 | `[]` | 2,434,282 → 76,010 | 1,059,900 → 9,276 | 34.541 → 0.880 |
+| 1,024 | Full array | 2,421,996 → 2,421,996 | 1,055,805 → 1,055,805 | 34.528 → 32.821 |
+| 2,048 | `fetch` | 9,554,414 → 119,278 | 4,208,703 → 10,303 | 131.812 → 1.171 |
+| 2,048 | `[]` | 9,587,182 → 152,046 | 4,216,895 → 18,495 | 131.466 → 1.794 |
+| 2,048 | Full array | 9,562,608 → 9,562,608 | 4,208,704 → 4,208,704 | 130.443 → 127.928 |
+
+To reproduce, start with `ivar-array-node-read-1024` in [cases.json](cases.json)
+and replace both range limits with N. For indexing, replace `@items.fetch(i)`
+with `@items[i].as(Node)`. For the control, insert `all = @items` inside the
+loop and use `all.fetch(i)`. Run the commands above with 32, 8, 2 and 2
+timing iterations respectively and a single iteration for allocations.
