@@ -1,6 +1,10 @@
 use super::*;
-use crate::{budget::Charge, code::Code};
-use std::{ops::Deref, sync::Arc};
+use crate::{budget::Charge, code::Code, memo::Memo};
+use std::{
+    num::{NonZeroU64, NonZeroUsize},
+    ops::Deref,
+    sync::Arc,
+};
 
 mod snapshots;
 
@@ -467,16 +471,46 @@ pub(super) fn imported(ctx: &mut CallContext, storage: &mut Storage, value: &Val
     admit(ctx, storage, values, pending)
 }
 
+/// Objects and containers reached while discovering executable sources.
+/// The input roots and their fields stay live throughout each walk.
+struct Visited {
+    instances: Memo<NonZeroU64, ()>,
+    containers: Memo<NonZeroUsize, ()>,
+}
+
+impl Visited {
+    fn new() -> Self {
+        Self {
+            instances: Memo::new(),
+            containers: Memo::new(),
+        }
+    }
+
+    fn first(&mut self, ctx: &mut CallContext, value: &Value) -> Result<bool> {
+        if let Kind::Instance(instance) = &value.0 {
+            return self.instances.insert(ctx, instance.id(), ());
+        }
+        // The worklist holds a clone in addition to the source reference.
+        if let Some(id) = value.shared_container(2) {
+            return self.containers.insert(ctx, id, ());
+        }
+        Ok(true)
+    }
+}
+
 fn admit(
     ctx: &mut CallContext,
     storage: &mut Storage,
     mut values: Buffer<Value>,
     mut pending: usize,
 ) -> Result<()> {
-    let mut instances: Buffer<Arc<crate::objects::Instance>> = Buffer::empty();
+    let mut visited = Visited::new();
     let mut needed = Buffer::empty();
     while let Some(value) = values.data.pop() {
         ctx.charge(1)?;
+        if !visited.first(ctx, &value)? {
+            continue;
+        }
         let source = match &value.0 {
             Kind::Function(function) => {
                 values.push(ctx, Value(Kind::Instance(function.environment.clone())))?;
@@ -492,18 +526,6 @@ fn admit(
                     .map(|owner| (owner, namespace.environment.as_ref()))
             }
             Kind::Instance(instance) => {
-                let mut seen = false;
-                for previous in &instances.data {
-                    ctx.charge(1)?;
-                    if previous.same(instance) {
-                        seen = true;
-                        break;
-                    }
-                }
-                if seen {
-                    continue;
-                }
-                instances.push(ctx, instance.clone())?;
                 crate::objects::children(ctx, instance, &mut values)?;
                 let namespace = instance.class();
                 namespace

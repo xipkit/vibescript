@@ -4,6 +4,39 @@ use crate::{
 };
 use std::{sync::Arc, time::Instant};
 
+#[test]
+fn host_round_trip_walks_shared_containers_once() {
+    let mut engine = Engine::new();
+    engine.register("echo", |_, args| Ok(args[0].clone()));
+    let script = engine
+        .compile(
+            r#"
+class Item
+end
+def run(n: int) -> int
+  x: any = [Item.new]
+  for i in 0...n
+    pair = {left: x, right: x}
+    x = [pair, pair]
+  end
+  echo(x).as(array<any>).length
+end
+"#,
+        )
+        .unwrap();
+    let steps = |n| {
+        let result = script
+            .call("run", &[Value::int(n)], CallOptions::default())
+            .unwrap();
+        assert_eq!(result.value.as_int(), Some(2));
+        assert_eq!(result.stats.retained_memory_bytes, 0);
+        result.stats.steps
+    };
+    let small = steps(16);
+    let large = steps(32);
+    assert!(large < 3 * small, "{small} -> {large}");
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Limit {
     Measure,

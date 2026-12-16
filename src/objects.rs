@@ -4,9 +4,11 @@ use crate::{
     budget::{Buffer, Charge, MAX_VALUE_DEPTH, Memory},
     checked::{Access, Checked, violation},
     hash::Hash,
+    memo::Memo,
     namespace::Namespace,
     value::Kind,
 };
+use std::num::NonZeroU64;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -16,6 +18,7 @@ mod fields;
 use fields::Fields;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+const MIN_GC_THRESHOLD: usize = 32;
 
 pub(crate) struct Heap {
     owner: Arc<Memory>,
@@ -41,12 +44,14 @@ impl Heap {
     }
 }
 
+pub(crate) type Snapshots = Memo<NonZeroU64, Arc<Instance>>;
+
 struct Data {
     entries: Buffer<Entry>,
     classes: Buffer<Arc<Namespace>>,
-    imports: Buffer<(u64, Arc<Identity>)>,
+    imports: Memo<NonZeroU64, Arc<Identity>>,
     next_sequence: u64,
-    allocations: usize,
+    next_gc: usize,
     pending: Buffer<usize>,
     /// Container frames for garbage-collection marking. Capacity is reserved
     /// when fields are written so marking never allocates, including during
@@ -143,11 +148,13 @@ impl<'a> MapFrame<'a> {
 
 struct Entry {
     internal: Arc<Instance>,
+    /// The ordinary import to forget when this entry is swept.
+    imported_from: Option<NonZeroU64>,
     fields: Fields,
 }
 
 struct Identity {
-    id: u64,
+    id: NonZeroU64,
     sequence: u64,
     nominal_scope: u64,
     roots: AtomicUsize,
@@ -250,6 +257,11 @@ impl std::fmt::Debug for Instance {
 }
 
 impl Instance {
+    /// Identifies the instance across internal and external handles and heap compaction.
+    pub(crate) fn id(&self) -> NonZeroU64 {
+        self.identity.id
+    }
+
     /// Allocation order within this heap, stable across collection and
     /// independent of the process-wide IDs used for imports.
     pub(crate) fn heap_sequence(&self) -> u64 {
@@ -328,9 +340,9 @@ fn local(ctx: &mut CallContext) -> Result<Arc<Heap>> {
         data: Actor::new(Data {
             entries: Buffer::empty(),
             classes: Buffer::empty(),
-            imports: Buffer::empty(),
+            imports: Memo::new(),
             next_sequence: 0,
-            allocations: 0,
+            next_gc: MIN_GC_THRESHOLD,
             pending: Buffer::empty(),
             scratch: Buffer::empty(),
         }),
@@ -374,7 +386,7 @@ fn new_scoped(
     nominal_scope: Option<u64>,
 ) -> Result<Arc<Instance>> {
     let heap = local(ctx)?;
-    if heap.read(|data| Ok(data.allocations >= 32))? {
+    if heap.read(|data| Ok(data.entries.data.len() >= data.next_gc))? {
         collect(ctx, &heap, false)?;
     }
     let imported = (class.environment.is_some() || ctx.snapshot_namespaces.is_some())
@@ -421,7 +433,7 @@ fn new_scoped(
                 .ensure(ctx, needed.max(8).next_power_of_two())?;
         }
         let identity = Arc::new(Identity {
-            id,
+            id: NonZeroU64::new(id).ok_or(violation("zero instance identity"))?,
             sequence: data.next_sequence,
             nominal_scope: nominal_scope.unwrap_or(id),
             roots: AtomicUsize::new(1),
@@ -441,10 +453,16 @@ fn new_scoped(
             _header: external_header,
         });
         let fields = Fields::new(internal.class());
-        data.entries.push(ctx, Entry { internal, fields })?;
+        data.entries.push(
+            ctx,
+            Entry {
+                internal,
+                imported_from: None,
+                fields,
+            },
+        )?;
         // The checked global ID counter advances at least once per allocation.
         data.next_sequence += 1;
-        data.allocations += 1;
         Ok(external)
     })
 }
@@ -844,55 +862,48 @@ fn import_root(ctx: &mut CallContext, instance: &Arc<Instance>) -> Result<Arc<In
         };
     }
     let target = local(ctx)?;
+    ctx.charge(1)?;
     let imported = target.read(|data| {
-        for (from, to) in &data.imports.data {
-            ctx.charge(1)?;
-            if *from == instance.identity.id && to.slot.load(Ordering::Relaxed) != usize::MAX {
-                return data.root(ctx, &target, to).map(Some);
-            }
-        }
-        Ok(None)
+        data.imports
+            .get(instance.id())
+            .map(|identity| data.root(ctx, &target, identity))
+            .transpose()
     })?;
     if let Some(imported) = imported {
         return Ok(imported);
     }
     let result = new_scoped(ctx, instance.class(), Some(instance.nominal_scope()))?;
     target.with(|data| {
+        let slot = result.identity.slot.load(Ordering::Relaxed);
+        let entry = data.entries.at_mut(slot)?;
         data.imports
-            .push(ctx, (instance.identity.id, result.identity.clone()))
+            .insert(ctx, instance.id(), result.identity.clone())?;
+        entry.imported_from = Some(instance.id());
+        Ok(())
     })?;
     queue_import(ctx, instance, result)
 }
 
 fn snapshot_root(ctx: &mut CallContext, instance: &Arc<Instance>) -> Result<Arc<Instance>> {
-    let mut index = 0;
-    while index
-        < ctx
-            .snapshot_objects
-            .as_ref()
-            .ok_or(violation("missing object snapshot memo"))?
-            .data
-            .len()
+    ctx.charge(1)?;
+    if let Some(target) = ctx
+        .snapshot_objects
+        .as_ref()
+        .ok_or(violation("missing object snapshot memo"))?
+        .get(instance.id())
     {
-        ctx.charge(1)?;
-        let (source, target) = ctx
-            .snapshot_objects
-            .as_ref()
-            .ok_or(violation("missing object snapshot memo"))?
-            .at(index)?;
-        // Importing already copied fields and class environments must reuse the
-        // new identities instead of making snapshots of the snapshot itself.
-        if *source == instance.identity.id || target.same(instance) {
-            return Ok(target.clone());
-        }
-        index += 1;
+        return Ok(target.clone());
     }
     let result = new_scoped(ctx, instance.class(), Some(instance.nominal_scope()))?;
     let mut copies = ctx
         .snapshot_objects
         .take()
         .ok_or(violation("missing object snapshot memo"))?;
-    let saved = copies.push(ctx, (instance.identity.id, result.clone()));
+    // Fields and class environments can already refer to the copy. Both
+    // handles must resolve to it before we queue its children.
+    let saved = copies
+        .insert(ctx, instance.id(), result.clone())
+        .and_then(|_| copies.insert(ctx, result.id(), result.clone()));
     ctx.snapshot_objects = Some(copies);
     saved?;
     queue_import(ctx, instance, result)
@@ -965,7 +976,7 @@ pub(crate) fn cleanup(ctx: &mut CallContext) {
         let limit = ctx.options.limits.memory_bytes;
         let reclaimed = heap.with(|data| {
             let depth = reclaim(data, &mut || Ok(())).ok();
-            data.imports = Buffer::empty();
+            data.imports = Memo::new();
             data.pending = Buffer::empty();
             if depth == Some(0) {
                 data.scratch = Buffer::empty();
@@ -1012,7 +1023,7 @@ fn collect(ctx: &mut CallContext, heap: &Arc<Heap>, shrink: bool) -> Result<()> 
             }
         }
         if shrink {
-            data.imports = Buffer::empty();
+            data.imports = Memo::new();
             data.classes.shrink(ctx)?;
             data.entries.shrink(ctx)?;
             data.pending.shrink(ctx)?;
@@ -1087,6 +1098,10 @@ fn reclaim(data: &mut Data, tick: &mut impl FnMut() -> Result<()>) -> Result<usi
         if entry.internal.identity.marked.load(Ordering::Relaxed) {
             slot += 1;
         } else {
+            if let Some(source) = entry.imported_from {
+                tick()?;
+                data.imports.remove(source)?;
+            }
             let removed = swap_out(&mut data.entries.data, slot)?;
             removed
                 .internal
@@ -1098,10 +1113,13 @@ fn reclaim(data: &mut Data, tick: &mut impl FnMut() -> Result<()>) -> Result<usi
             }
         }
     }
-    data.imports
+    // Amortize the next full scan over as many new entries as survived this one.
+    data.next_gc = data
+        .entries
         .data
-        .retain(|(_, to)| to.slot.load(Ordering::Relaxed) != usize::MAX);
-    data.allocations = 0;
+        .len()
+        .saturating_mul(2)
+        .max(MIN_GC_THRESHOLD);
     Ok(depth)
 }
 

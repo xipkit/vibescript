@@ -52,6 +52,7 @@ pub use loading::ModuleConfig;
 pub use loading::canonicalize;
 mod math;
 mod members;
+mod memo;
 mod money;
 mod mutate;
 mod namespace;
