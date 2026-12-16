@@ -162,14 +162,7 @@ fn affix(ctx: &mut CallContext, bytes: &[u8], part: &[u8], suffix: bool) -> Resu
 
 // Pad sizes are planned in 64 bits, so widths beyond a 32-bit address space are
 // charged and rejected as they are on 64-bit targets.
-#[derive(Clone, Copy)]
-struct Pad {
-    repeats: u64,
-    prefix: usize,
-    bytes: u64,
-}
-
-fn plan_pad(ctx: &mut CallContext, pad: &[u8], runes: usize, count: u64) -> Result<Pad> {
+fn pad_bytes(ctx: &mut CallContext, pad: &[u8], runes: usize, count: u64) -> Result<u64> {
     let repeats = count / runes as u64;
     let prefix = sequence::rune_offset(ctx, pad, convert::<usize, _>(count % runes as u64)?)?;
     let Some(bytes) = repeats
@@ -178,18 +171,7 @@ fn plan_pad(ctx: &mut CallContext, pad: &[u8], runes: usize, count: u64) -> Resu
     else {
         return ctx.fail(ErrorKind::Memory, "padding output size overflow");
     };
-    Ok(Pad {
-        repeats,
-        prefix,
-        bytes,
-    })
-}
-
-fn write_pad(ctx: &mut CallContext, output: &mut Buffer<u8>, pad: &[u8], plan: Pad) -> Result<()> {
-    for _ in 0..plan.repeats {
-        output.extend(ctx, pad)?;
-    }
-    output.extend(ctx, pad.span(0, plan.prefix)?)
+    Ok(bytes)
 }
 
 fn padding(ctx: &mut CallContext, name: &str, receiver: &Value, args: &[Value]) -> Result<Value> {
@@ -227,11 +209,10 @@ fn padding(ctx: &mut CallContext, name: &str, receiver: &Value, args: &[Value]) 
         _ => 0,
     };
     let runes = ops::runes(ctx, pad)?.0;
-    let right = plan_pad(ctx, pad, runes, count - left)?;
-    let left = plan_pad(ctx, pad, runes, left)?;
+    let right = pad_bytes(ctx, pad, runes, count - left)?;
+    let left = pad_bytes(ctx, pad, runes, left)?;
     let Some(size) = left
-        .bytes
-        .checked_add(right.bytes)
+        .checked_add(right)
         .and_then(|n| n.checked_add(bytes.len() as u64))
     else {
         return ctx.fail(ErrorKind::Memory, "padding output size overflow");
@@ -242,9 +223,9 @@ fn padding(ctx: &mut CallContext, name: &str, receiver: &Value, args: &[Value]) 
         return ctx.fail(ErrorKind::Memory, "padding output size overflow");
     };
     let mut output = Buffer::with_capacity(ctx, size)?;
-    write_pad(ctx, &mut output, pad, left)?;
+    bytes::repeat_into(ctx, &mut output, pad, convert(left)?)?;
     output.extend(ctx, bytes)?;
-    write_pad(ctx, &mut output, pad, right)?;
+    bytes::repeat_into(ctx, &mut output, pad, convert(right)?)?;
     Value::from_bytes(ctx, output)
 }
 
@@ -463,6 +444,25 @@ mod tests {
                 );
                 drop(result);
                 assert_eq!(ctx.stats().retained_memory_bytes, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn padding_doubles_each_side_and_stops_on_rune_boundaries() {
+        for (method, left, right) in [
+            ("ljust", 0, 200_001),
+            ("rjust", 200_001, 0),
+            ("center", 100_000, 100_001),
+        ] {
+            for pad in [" ", "é🙂a"] {
+                let mut ctx = CallContext::new(CallOptions::default());
+                let args = [Value::int(200_002), Value::bytes(pad)];
+                let result = padding(&mut ctx, method, &Value::bytes("界"), &args).unwrap();
+                let side = |n| pad.chars().cycle().take(n).collect::<String>();
+                let expected = format!("{}界{}", side(left), side(right));
+                assert_eq!(result.as_bytes(), Some(expected.as_bytes()), "{method}");
+                assert!(ctx.stats().steps < expected.len() as u64 / 16, "{method}");
             }
         }
     }
