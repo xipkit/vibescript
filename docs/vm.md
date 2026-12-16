@@ -127,6 +127,20 @@ is a subtraction and addition. Other inputs use the existing rune counter
 for each offset from the shared boundary. Captures and the whole-match
 string keep their existing copy rules.
 
+## Deleting an ordered hash entry
+
+The ordered buffer keeps its public order. Each bounded rotation shifts a
+run of entries left and moves the deleted entry toward the end. The VM
+still charges a step for each entry moved.
+
+When the existing index is private and already the right size, a single
+pass renumbers the surviving positions and finds the empty bucket. Only
+the following collision cluster needs key hashes. An entry moves into
+the gap when that bucket lies on the path from its home to its current
+slot, including when the path wraps around the end of the table. The first
+empty bucket ends the repair. A shared or resized table takes the normal
+rebuild path. The ordered entries and buckets still require linear work.
+
 ## Nested writes
 
 A pending write keeps each parent and its selected key until the arguments

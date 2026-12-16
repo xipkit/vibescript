@@ -46,6 +46,47 @@ impl Index {
         ))?)
     }
 
+    /// Renumbers entries after a deletion from the ordered buffer. Only keys
+    /// whose probe sequence crosses the vacant bucket need to move.
+    fn remove(
+        &mut self,
+        ctx: &mut CallContext,
+        removed: usize,
+        entries: &[(Value, Value)],
+    ) -> Result<()> {
+        let buckets = &mut self.buckets.data;
+        let mask = buckets.len() - 1;
+        let mut hole = None;
+        let width = CHUNK / size_of::<usize>();
+        for (block, chunk) in buckets.chunks_mut(width).enumerate() {
+            ctx.work_bytes(std::mem::size_of_val(chunk))?;
+            for (i, entry) in chunk.iter_mut().enumerate() {
+                if *entry == removed {
+                    *entry = EMPTY;
+                    hole = Some(block * width + i);
+                } else if *entry != EMPTY && *entry > removed {
+                    *entry -= 1;
+                }
+            }
+        }
+        let mut hole = hole.ok_or(crate::checked::violation("deleted key must be indexed"))?;
+        let mut next = (hole + 1) & mask;
+        loop {
+            ctx.charge(1)?;
+            let entry = *buckets.at(next)?;
+            if entry == EMPTY {
+                return Ok(());
+            }
+            let home = hash_key(ctx, entries.at(entry)?.0.require_bytes()?)? & mask;
+            // Compare distances modulo the capacity so clusters can wrap.
+            if (hole.wrapping_sub(home) & mask) < (next.wrapping_sub(home) & mask) {
+                buckets.swap(hole, next);
+                hole = next;
+            }
+            next = (next + 1) & mask;
+        }
+    }
+
     fn vacant(&self, ctx: &mut CallContext, hash: usize) -> Result<usize> {
         let mask = self.buckets.data.len() - 1;
         let mut slot = hash & mask;
@@ -536,10 +577,23 @@ impl Hash {
     }
 
     pub fn remove(&mut self, ctx: &mut CallContext, index: usize) -> Result<Value> {
-        self.index = None;
-        for i in index..self.buffer.data.len() - 1 {
-            ctx.charge(1)?;
-            self.buffer.data.swap(i, i + 1);
+        let len = self.buffer.data.len() - 1;
+        let mut reusable = self.index.take().filter(|table| {
+            len >= INDEX_THRESHOLD
+                && len >= self.buffer.data.capacity() / 2
+                && index_size(len) == Some(table.buckets.data.len())
+        });
+        // Move the removed element to the end in bounded chunks, preserving
+        // the order and the original step charge per shifted entry.
+        let mut start = index;
+        while start < len {
+            let count = (len - start).min(CHUNK / size_of::<(Value, Value)>());
+            ctx.charge_each(count as u64)?;
+            self.buffer
+                .data
+                .span_mut(start, start + count + 1)?
+                .rotate_left(1);
+            start += count;
         }
         let (_, removed) = self
             .buffer
@@ -553,11 +607,21 @@ impl Hash {
             buffer.extend(ctx, &self.buffer.data)?;
             self.buffer.replace_storage(ctx, buffer)?;
         }
-        if removed.depth() + 1 == usize::from(self.depth) {
-            let (depth, at_max) = values_depth(ctx, &self.buffer.data, None)?;
-            self.set_depth_count(depth, at_max);
+        if self.depth > 1 && removed.depth() + 1 == usize::from(self.depth) {
+            if can_decrement_depth_count(self.at_max as usize) {
+                self.at_max -= 1;
+            } else {
+                let (depth, at_max) = values_depth(ctx, &self.buffer.data, None)?;
+                self.set_depth_count(depth, at_max);
+            }
         }
-        self.ensure_index(ctx, self.buffer.data.len())?;
+        if let Some(table) = reusable.as_mut().and_then(Arc::get_mut) {
+            table.remove(ctx, index, &self.buffer.data)?;
+            self.index = reusable;
+        } else {
+            drop(reusable);
+            self.ensure_index(ctx, self.buffer.data.len())?;
+        }
         Ok(removed)
     }
 
@@ -578,10 +642,7 @@ impl Hash {
             Index::make_mut(ctx, index)?;
             return Ok(());
         }
-        let Some(size) = len
-            .checked_mul(2)
-            .and_then(usize::checked_next_power_of_two)
-        else {
+        let Some(size) = index_size(len) else {
             return ctx.fail(ErrorKind::Memory, "hash index size overflow");
         };
         let mut index = Index::new(ctx, size)?;
@@ -596,6 +657,11 @@ impl Hash {
         self.index = Some(index);
         Ok(())
     }
+}
+
+fn index_size(len: usize) -> Option<usize> {
+    len.checked_mul(2)
+        .and_then(usize::checked_next_power_of_two)
 }
 
 fn hash_key(ctx: &mut CallContext, key: &[u8]) -> Result<usize> {
@@ -691,6 +757,59 @@ mod tests {
     }
 
     #[test]
+    fn deletion_repairs_wrapped_clusters_and_preserves_order() {
+        let mut ctx = CallContext::new(CallOptions::default());
+        let mut hash = Hash::empty();
+        // Mixed home buckets in one cluster across the end of the table.
+        let mut keys = std::collections::VecDeque::new();
+        let mut candidates = (0..).map(|i| format!("key-{i}"));
+        for home in [62, 63, 62, 0, 63, 1].into_iter().cycle().take(30) {
+            let key = candidates
+                .find(|key| hash_key(&mut ctx, key.as_bytes()).unwrap() & 63 == home)
+                .unwrap();
+            let name = ctx.bytes(key.as_bytes()).unwrap();
+            hash.insert(&mut ctx, name, Value::int(to_i64(keys.len())))
+                .unwrap();
+            keys.push_back(key);
+        }
+        let table = Arc::as_ptr(hash.index.as_ref().unwrap());
+        for i in [0, 3, 6, 2, 4, 5, 0, 1, 9, 5, 0, 4] {
+            let removed = keys.remove(i).unwrap();
+            hash.remove(&mut ctx, i).unwrap();
+            assert_eq!(Arc::as_ptr(hash.index.as_ref().unwrap()), table);
+            assert_eq!(hash.find(&mut ctx, removed.as_bytes()).unwrap(), None);
+            for (index, key) in keys.iter().enumerate() {
+                assert_eq!(hash.find(&mut ctx, key.as_bytes()).unwrap(), Some(index));
+            }
+        }
+        for i in 0..50 {
+            let key = format!("new-{i}");
+            let name = ctx.bytes(key.as_bytes()).unwrap();
+            hash.insert(&mut ctx, name, Value::int(i)).unwrap();
+            keys.push_back(key);
+        }
+        for (index, key) in keys.iter().enumerate() {
+            assert_eq!(hash.find(&mut ctx, key.as_bytes()).unwrap(), Some(index));
+        }
+    }
+
+    #[test]
+    fn deletion_rescans_depth_only_when_the_last_deepest_value_leaves() {
+        let mut ctx = CallContext::new(CallOptions::default());
+        let mut hash = Hash::empty();
+        let nested = ctx.array(&[Value::int(3)]).unwrap();
+        for (key, value) in [("a", nested.clone()), ("b", Value::int(1)), ("c", nested)] {
+            let name = ctx.bytes(key.as_bytes()).unwrap();
+            hash.insert(&mut ctx, name, value).unwrap();
+        }
+        assert_eq!((hash.depth, hash.at_max), (2, 2));
+        hash.remove(&mut ctx, 0).unwrap();
+        assert_eq!((hash.depth, hash.at_max), (2, 1));
+        hash.remove(&mut ctx, 1).unwrap();
+        assert_eq!((hash.depth, hash.at_max), (1, 0));
+    }
+
+    #[test]
     fn batched_removal_compacts_once_and_rebuilds_the_index_once() {
         let batched = |keys: &[&str]| -> (u64, Hash) {
             let mut ctx = CallContext::new(CallOptions::default());
@@ -730,7 +849,7 @@ mod tests {
         let (batched_steps, batched_hash) = batched(&keys);
         let (single_steps, single_hash) = singles(&keys);
         // The batch must charge strictly less than one-at-a-time removal,
-        // which shifts the buffer and rebuilds the whole index per key.
+        // which shifts the buffer and updates the index per key.
         assert!(
             batched_steps < single_steps,
             "{batched_steps} !< {single_steps}"

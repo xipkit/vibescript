@@ -184,6 +184,10 @@ The [differential tests](../../docs/checker-diff.md), extended to hosts, nested 
 
 ## Counter log
 
+- Repair the index after a single hash deletion and skip redundant scans
+  for the deepest remaining value. Four language and 27 replay cases use
+  fewer steps than `1dfca42f`. The paired comparison found no changes to
+  stable results, memory counters or quota outcomes.
 - Share the scan of the match prefix and compute offsets directly within
   an ASCII span. Compared with `1dfca42f`, replay case `call1227` uses
   1,024 fewer steps. Its result, peak and retained bytes are unchanged.
