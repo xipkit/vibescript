@@ -215,3 +215,92 @@ fn host_json_helpers_use_their_independent_execution_budgets() {
         ErrorKind::Memory
     );
 }
+
+#[test]
+fn typed_json_duplicate_keys_scale_linearly_and_enforce_step_budgets() {
+    let fields: Vec<_> = (0..64)
+        .map(|i| format!("field_long_name_{i:03}?: int"))
+        .collect();
+    let schema = format!("array<{{ {}, box?: any }}>", fields.join(", "));
+    let script = Engine::new()
+        .compile(&format!(
+            "def parse(raw: string) -> any\nJSON.parse_as(raw, {schema})\nend"
+        ))
+        .unwrap();
+    let seed_row = format!(
+        "{{{}}}",
+        (0..64)
+            .map(|i| format!("\"field_long_name_{i:03}\":1"))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let make_doc = |dups: usize, entry: &str| {
+        let mut raw = format!("[{seed_row},{{{}}}]", vec![entry; dups].join(","));
+        if raw.len() < 4096 {
+            raw.push_str(&" ".repeat(4096 - raw.len()));
+        }
+        Value::bytes(raw)
+    };
+
+    let scalar2000 = make_doc(2000, r#""field_long_name_000":1"#);
+    let scalar4000 = make_doc(4000, r#""field_long_name_000":1"#);
+    let r2000 = script
+        .call("parse", std::slice::from_ref(&scalar2000), options())
+        .unwrap();
+    let r4000 = script.call("parse", &[scalar4000], options()).unwrap();
+    assert!(
+        r4000.stats.steps <= 2 * r2000.stats.steps,
+        "scalar steps {} vs {}",
+        r2000.stats.steps,
+        r4000.stats.steps
+    );
+    assert_eq!(
+        script
+            .call(
+                "parse",
+                &[scalar2000],
+                CallOptions {
+                    limits: Limits {
+                        steps: Some(r2000.stats.steps - 1),
+                        memory_bytes: Some(64 << 20),
+                        ..Limits::default()
+                    },
+                    ..CallOptions::default()
+                },
+            )
+            .unwrap_err()
+            .kind,
+        ErrorKind::Steps
+    );
+
+    let container20 = make_doc(20, r#""box":{"x":1}"#);
+    let container40 = make_doc(40, r#""box":{"x":1}"#);
+    let c20 = script
+        .call("parse", std::slice::from_ref(&container20), options())
+        .unwrap();
+    let c40 = script.call("parse", &[container40], options()).unwrap();
+    assert!(
+        c40.stats.steps <= 2 * c20.stats.steps,
+        "container steps {} vs {}",
+        c20.stats.steps,
+        c40.stats.steps
+    );
+    assert_eq!(
+        script
+            .call(
+                "parse",
+                &[container20],
+                CallOptions {
+                    limits: Limits {
+                        steps: Some(c20.stats.steps - 1),
+                        memory_bytes: Some(64 << 20),
+                        ..Limits::default()
+                    },
+                    ..CallOptions::default()
+                },
+            )
+            .unwrap_err()
+            .kind,
+        ErrorKind::Steps
+    );
+}

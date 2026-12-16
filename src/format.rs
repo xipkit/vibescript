@@ -82,6 +82,17 @@ pub(crate) fn format(ctx: &mut CallContext, pattern: &[u8], values: &[Value]) ->
     render::render(ctx, &prepared)
 }
 
+#[cfg(test)]
+fn format_scanned(
+    ctx: &mut CallContext,
+    pattern: &[u8],
+    values: &[Value],
+) -> Result<(Value, usize)> {
+    ctx.work_bytes(pattern.len())?;
+    let prepared = prepare::prepare(ctx, pattern, values)?;
+    render::render_scanned(ctx, &prepared)
+}
+
 fn error(ctx: &mut CallContext, args: std::fmt::Arguments<'_>) -> Result<Error> {
     let (message, _charge) = crate::source::formatted(ctx, args)?;
     Ok(Error::new(ErrorKind::Argument, message))

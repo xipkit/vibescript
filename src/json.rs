@@ -115,6 +115,30 @@ fn parse_records<C: accounting::Context>(
     typed_document(&mut p, input, name, ty)
 }
 
+#[cfg(test)]
+pub(super) fn parse_typed_counts(
+    ctx: &mut CallContext,
+    input: &[u8],
+    name: &str,
+    ty: &crate::types::Type,
+) -> Result<(Value, usize, usize)> {
+    ctx.checkpoint()?;
+    let indexed = parser::indexed(input);
+    let mut records = records::Records::default();
+    let result = if parser::batched(input, indexed) {
+        let mut p =
+            parser::Parser::with_index(accounting::Steps::new(ctx, input.len()), input, indexed);
+        p.records = Some(&mut records);
+        typed_document(&mut p, input, name, Some(ty))
+    } else {
+        let mut p = parser::Parser::with_index(ctx, input, indexed);
+        p.records = Some(&mut records);
+        typed_document(&mut p, input, name, Some(ty))
+    };
+    let (value, _) = result?;
+    Ok((value, records.discard_calls, records.discard_iterations))
+}
+
 fn typed_document<'a, C: accounting::Context>(
     p: &mut parser::Parser<'a, '_, C>,
     input: &'a [u8],
