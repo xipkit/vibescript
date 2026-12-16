@@ -853,3 +853,73 @@ fn distinct_hash_literals_emit_fast_op_and_preserve_semantics() {
         general_out.stats.retained_memory_bytes
     );
 }
+
+#[test]
+fn discarded_assignment_keeps_both_interruption_boundaries() {
+    let script = Engine::new()
+        .compile("def run -> int\n x = 42\n x\nend")
+        .unwrap();
+    for cancel in [false, true] {
+        for allowed in 0..=1 {
+            let mut execution =
+                Execution::new(&script, "run", &[], &[], Default::default()).unwrap();
+            let ctx = &mut execution.context;
+            let run = execution.run.as_mut().unwrap();
+            let program = &*run.active;
+            let function = &program.functions[run.entry];
+            let (ip, slot) = function
+                .instructions(program)
+                .unwrap()
+                .windows(2)
+                .enumerate()
+                .find_map(|(ip, pair)| match pair {
+                    [Op::Store(slot), Op::Pop] => Some((ip, *slot as usize)),
+                    _ => None,
+                })
+                .unwrap();
+            enter(
+                program,
+                ctx,
+                &mut run.frames,
+                &mut run.storage,
+                run.entry,
+                &[],
+                0,
+            )
+            .unwrap();
+            let frame = run.frames.data.last_mut().unwrap();
+            frame.ip = ip;
+            let slot = frame.local_base() + slot;
+            run.storage.locals.data[slot] = Some(Value::int(1));
+            run.stack.push(ctx, Value::int(42)).unwrap();
+            // Cancellation is polled every 16 steps. Put the next poll at
+            // exactly the same instruction as the corresponding quota failure.
+            let expected = if cancel {
+                ctx.charge(31 - allowed - ctx.stats().steps % 16).unwrap();
+                ctx.cancellation().cancel();
+                ErrorKind::Cancelled
+            } else {
+                ctx.options.limits.steps = Some(ctx.stats().steps + allowed);
+                ErrorKind::Steps
+            };
+            let before = ctx.stats().steps;
+            let error = simple::run(
+                ctx,
+                program,
+                function,
+                &[],
+                frame,
+                &mut run.storage,
+                &mut run.stack,
+            )
+            .unwrap_err();
+            assert_eq!(error.kind, expected);
+            assert_eq!(ctx.stats().steps, before + allowed + 1);
+            assert_eq!(frame.ip, ip + usize::try_from(allowed).unwrap() + 1);
+            assert_eq!(
+                run.storage.locals.data[slot].as_ref().unwrap().as_int(),
+                Some(if allowed == 0 { 1 } else { 42 })
+            );
+        }
+    }
+}
