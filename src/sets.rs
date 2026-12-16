@@ -164,8 +164,26 @@ fn hash_value(
                 hasher.write_u64(sum);
             }
         }
-        // Identity-compared kinds share a bucket per kind rather than hash
-        // addresses, which would make probe counts vary between runs.
+        Kind::Instance(instance) => {
+            hasher.write_u8(16);
+            hasher.write_u64(instance.heap_sequence());
+        }
+        Kind::Function(function) => {
+            hasher.write_u8(17);
+            hasher.write_usize(function.index);
+            hasher.write_u64(function.environment.heap_sequence());
+        }
+        Kind::Namespace(namespace) => {
+            hasher.write_u8(18);
+            hasher.write_usize(namespace.definition.index);
+            hash_bytes(ctx, hasher, namespace.definition.name.as_bytes())?;
+            namespace
+                .environment
+                .as_ref()
+                .map(|env| env.heap_sequence())
+                .hash(hasher);
+        }
+        // Addresses would make probe counts vary between runs.
         _ => discriminant(&value.0).hash(hasher),
     }
     Ok(())
@@ -884,6 +902,62 @@ mod tests {
         }
     }
 
+    fn assert_unique_scales_linearly(values: &[Value]) {
+        let steps = |count: usize| {
+            let mut ctx = CallContext::new(CallOptions::default());
+            let result = unique(&mut ctx, &values[..count]).unwrap();
+            assert_eq!(result.as_array().unwrap().len(), count);
+            ctx.stats().steps
+        };
+        let (small, large) = (steps(values.len() / 2), steps(values.len()));
+        assert!(large < small * 9 / 4, "{small} then {large}");
+    }
+
+    #[test]
+    fn identity_hashes_are_reproducible_and_distinguish_bindings() {
+        use crate::{exports::Function, namespace::Namespace, objects};
+
+        let code = crate::code::Code::compile("class Box; end; nil", &Default::default()).unwrap();
+        let namespace = Namespace::declared(code.program.namespaces[0].clone(), &code);
+        let run = || {
+            let mut ctx = CallContext::new(CallOptions::default());
+            let mut instances = Vec::new();
+            let mut functions = Vec::new();
+            let mut namespaces = Vec::new();
+            for _ in 0..1024 {
+                let env = objects::environment(&mut ctx).unwrap();
+                let function = Function::new(&mut ctx, code.clone(), env.clone(), 0).unwrap();
+                let bound = Namespace::with_environment(&mut ctx, &namespace, env.clone()).unwrap();
+                instances.push(Value(Kind::Instance(env)));
+                functions.push(Value(Kind::Function(function)));
+                namespaces.push(Value(Kind::Namespace(bound)));
+            }
+            [instances, functions, namespaces].map(|keys| {
+                assert_unique_scales_linearly(&keys);
+                keys.iter()
+                    .map(|key| key_hash(&mut ctx, key).unwrap())
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(run(), run());
+    }
+
+    #[test]
+    fn instance_hash_survives_collection_and_handle_changes() {
+        let mut ctx = CallContext::new(CallOptions::default());
+        // Leave a hole before the live instance for collection to fill.
+        drop(crate::objects::environment(&mut ctx).unwrap());
+        let instance = crate::objects::environment(&mut ctx).unwrap();
+        let external = Value(Kind::Instance(instance.clone()));
+        let before = key_hash(&mut ctx, &external).unwrap();
+        for _ in 0..64 {
+            drop(crate::objects::environment(&mut ctx).unwrap());
+        }
+        let internal = Value(Kind::Instance(crate::objects::unroot(&instance).unwrap()));
+        assert!(same_key(&mut ctx, &external, &internal).unwrap());
+        assert_eq!(before, key_hash(&mut ctx, &internal).unwrap());
+    }
+
     #[test]
     fn index_storage_is_reserved_and_released() {
         let values = (0..4096).map(Value::int).collect::<Vec<_>>();
@@ -896,14 +970,7 @@ mod tests {
         drop(result);
         assert_eq!(ctx.stats().retained_memory_bytes, 0);
 
-        let mut ctx = CallContext::new(CallOptions::default());
-        let steps = |ctx: &mut CallContext, count: usize| {
-            let before = ctx.stats().steps;
-            unique(ctx, &values[..count]).unwrap();
-            ctx.stats().steps - before
-        };
-        let (small, large) = (steps(&mut ctx, 2048), steps(&mut ctx, 4096));
-        assert!(large < small * 9 / 4, "{small} then {large}");
+        assert_unique_scales_linearly(&values);
     }
 
     #[test]
