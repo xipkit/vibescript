@@ -184,6 +184,11 @@ The [differential tests](../../docs/checker-diff.md), extended to hosts, nested 
 
 ## Counter log
 
+- Load named timezones once per process outside any call's quotas, as the
+  local zone is, and share the parsed data. Compared with `7b492b4f`, 299
+  language and 9 replay cases that name a zone charge about 620 fewer steps
+  (one zone load) and peak 32 bytes lower. Applied those deltas only.
+  Results, quota outcomes and retained bytes are unchanged.
 - Repair the index after a single hash deletion and skip redundant scans
   for the deepest remaining value. Four language and 27 replay cases use
   fewer steps than `1dfca42f`. The paired comparison found no changes to
