@@ -36,7 +36,7 @@ libc = "0.2"
 # Windows reports file IDs only through a handle.
 [target.'cfg(windows)'.dependencies]
 cap-fs-ext = "4.0.3"
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.101", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 serde_json = "1"
