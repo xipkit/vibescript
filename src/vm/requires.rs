@@ -70,6 +70,68 @@ pub(super) fn set(
         .insert_named_field(ctx, name.as_bytes(), value.clone())
 }
 
+/// Appends `b` onto a host root binding in place when `a` still shares its
+/// storage, falling back to `+` and [`set`] otherwise.
+pub(super) fn add(
+    ctx: &mut CallContext,
+    storage: &mut Storage,
+    name: &str,
+    a: Value,
+    b: Value,
+) -> Result<Value> {
+    let a = if storage.bindings.buffer.data.is_empty() {
+        a
+    } else {
+        match storage
+            .bindings
+            .try_add_named_field(ctx, name.as_bytes(), a, &b)?
+        {
+            Ok((field, updated)) => {
+                storage
+                    .addresses
+                    .refresh(ctx, address::Root::Binding(field), &updated, &[])?;
+                return Ok(updated);
+            }
+            Err(rejected) => rejected,
+        }
+    };
+    let value = ops::binary(ctx, "+", a, b)?;
+    set(ctx, storage, name, &value)?;
+    Ok(value)
+}
+
+/// Concatenates string `args` onto a host root binding in place when `a`
+/// still shares its storage, falling back otherwise.
+pub(super) fn concat(
+    ctx: &mut CallContext,
+    storage: &mut Storage,
+    name: &str,
+    a: Value,
+    args: &[Value],
+) -> Result<Value> {
+    let mut a = if let Some(field) = (!storage.bindings.buffer.data.is_empty())
+        .then(|| storage.bindings.find(ctx, name.as_bytes()))
+        .transpose()?
+        .flatten()
+    {
+        let slot = &mut storage.bindings.buffer.at_mut(field)?.1;
+        match crate::text::basic::concat_slot(ctx, slot, a, args)? {
+            Ok(updated) => {
+                storage
+                    .addresses
+                    .refresh(ctx, address::Root::Binding(field), &updated, &[])?;
+                return Ok(updated);
+            }
+            Err(rejected) => rejected,
+        }
+    } else {
+        a
+    };
+    let value = crate::text::basic::concat_in_place(ctx, &mut a, args)?;
+    set(ctx, storage, name, &value)?;
+    Ok(value)
+}
+
 pub(super) fn binding_address(
     ctx: &mut CallContext,
     storage: &mut Storage,

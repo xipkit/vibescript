@@ -258,6 +258,40 @@ pub(crate) fn add(ctx: &mut CallContext, a: &mut Value, b: &Value) -> Result<()>
     Ok(())
 }
 
+/// Updates a uniquely owned container or binding `slot` in place when `left`
+/// still shares the underlying storage, returning `(old_depth, new_depth)` on
+/// success or `Err(left)` when the caller should evaluate `+` and write back.
+/// Preserves `*slot` if the addition itself fails.
+pub(crate) fn add_slot(
+    ctx: &mut CallContext,
+    slot: &mut Value,
+    left: Value,
+    right: &Value,
+    depth_limit: Option<usize>,
+) -> Result<std::result::Result<(usize, usize), Value>> {
+    if !crate::address::same_storage(slot, &left) {
+        return Ok(Err(left));
+    }
+    if let Some(sum) = immediate(ctx, Operator::Add, &left, right)? {
+        *slot = sum;
+        return Ok(Ok((0, 0)));
+    }
+    if !matches!(left.0, Kind::Bytes(_) | Kind::Array(_)) {
+        return Ok(Err(left));
+    }
+    let old_depth = slot.depth();
+    if let Some(limit) = depth_limit
+        && matches!((&left.0, &right.0), (Kind::Array(_), Kind::Array(_)))
+        && old_depth.max(right.depth()) + 1 > limit
+    {
+        return ctx.guard(ErrorKind::Recursion, "value nesting too deep");
+    }
+    drop(left);
+    add(ctx, slot, right)?;
+    let new_depth = slot.depth();
+    Ok(Ok((old_depth, new_depth)))
+}
+
 fn string_operand(ctx: &mut CallContext, value: &Value) -> Result<Value> {
     if matches!(
         value.0,

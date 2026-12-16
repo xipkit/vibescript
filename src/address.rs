@@ -19,6 +19,7 @@ struct Hop {
 /// small buffers can leave more capacity than the update itself needs.
 fn large_receiver(value: &Value) -> bool {
     let bytes = match &value.0 {
+        Kind::Bytes(bytes) => bytes.data().len(),
         Kind::Array(array) => std::mem::size_of_val(array.buffer.data.as_slice()),
         Kind::Hash(hash) => std::mem::size_of_val(hash.buffer.data.as_slice()),
         _ => return false,
@@ -784,6 +785,68 @@ impl Addresses {
         value: Value,
     ) -> Result<Value> {
         let address = self.items.pop()?;
+        let single_key = self.pop_single_key(&address);
+        let detach = large_receiver(&address.value);
+        self.apply_popped_with(
+            address,
+            ctx,
+            bindings,
+            detach,
+            value,
+            |ctx, receiver, assigned| write_single_index(ctx, receiver, single_key, assigned),
+        )
+    }
+
+    /// Evaluates compound `target += right` in place when the addressed parent
+    /// container and leaf buffer are uniquely owned, falling back to `+` and
+    /// copy-on-write index assignment otherwise.
+    pub fn add_top(
+        &mut self,
+        ctx: &mut CallContext,
+        bindings: Bindings<'_>,
+        left: Value,
+        right: Value,
+    ) -> Result<Value> {
+        let address = self.items.pop()?;
+        let detach = large_receiver(&address.value) || large_receiver(&left);
+        let single_key = self.pop_single_key(&address);
+        self.apply_popped_with(
+            address,
+            ctx,
+            bindings,
+            detach,
+            [left, right],
+            |ctx, receiver, [mut left, right]| {
+                if let Some(ref key) = single_key {
+                    match &mut receiver.0 {
+                        Kind::Hash(hash) if !hash.tag.protected() => {
+                            if let Some(writable) = std::sync::Arc::get_mut(hash) {
+                                match writable.try_add_value(ctx, key, left, &right)? {
+                                    Ok(updated) => return Ok(updated),
+                                    Err(rejected) => left = rejected,
+                                }
+                            }
+                        }
+                        Kind::Array(_) => {
+                            if !matches!(key.0, Kind::Range(_))
+                                && let Ok(raw) = ops::index_selector(key)
+                            {
+                                match receiver.try_add_array_index(ctx, raw, left, &right)? {
+                                    Ok(updated) => return Ok(updated),
+                                    Err(rejected) => left = rejected,
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let value = ops::binary(ctx, "+", left, right)?;
+                write_single_index(ctx, receiver, single_key, value)
+            },
+        )
+    }
+
+    fn pop_single_key(&mut self, address: &Address) -> Option<Value> {
         let selector_base = address.selector_base as usize;
         let single_key = if self.selectors.data.len() == selector_base + 1 {
             self.selectors.data.pop()
@@ -791,38 +854,7 @@ impl Addresses {
             None
         };
         self.selectors.data.truncate(selector_base);
-        let input = value.clone();
-        self.apply_popped(
-            address,
-            ctx,
-            bindings,
-            std::slice::from_ref(&input),
-            |ctx, receiver| {
-                let Some(key) = single_key else {
-                    return Err(match &receiver.0 {
-                        Kind::Array(_) => Error::new(
-                            ErrorKind::Argument,
-                            "array index assignment expects a single index",
-                        ),
-                        Kind::Hash(_) => Error::new(
-                            ErrorKind::Argument,
-                            format!(
-                                "{} index assignment expects a single key",
-                                receiver.type_name()
-                            ),
-                        ),
-                        _ => ops::cannot_index(receiver),
-                    });
-                };
-                if let Kind::Hash(hash) = &receiver.0
-                    && hash.tag.protected()
-                {
-                    return Err(hash.tag.mutation_error("index assignment"));
-                }
-                ops::set_index(ctx, receiver, key, value.clone())?;
-                Ok(value)
-            },
-        )
+        single_key
     }
 
     pub fn apply_top(
@@ -843,16 +875,25 @@ impl Addresses {
     ) -> Result<Value> {
         let address = self.items.pop()?;
         self.selectors.data.truncate(address.selector_base as usize);
-        self.apply_popped(address, ctx, bindings, inputs, action)
+        let detach = large_receiver(&address.value);
+        self.apply_popped_with(
+            address,
+            ctx,
+            bindings,
+            detach,
+            inputs,
+            |ctx, receiver, _| action(ctx, receiver),
+        )
     }
 
-    fn apply_popped(
+    fn apply_popped_with<S: ApplyInputs>(
         &mut self,
         address: Address,
         ctx: &mut CallContext,
         mut bindings: Bindings<'_>,
-        inputs: &[Value],
-        action: impl FnOnce(&mut CallContext, &mut Value) -> Result<Value>,
+        detach: bool,
+        inputs: S,
+        action: impl FnOnce(&mut CallContext, &mut Value, S) -> Result<Value>,
     ) -> Result<Value> {
         let path_base = address.path_base as usize;
         let path_len = address.path_len as usize;
@@ -875,7 +916,7 @@ impl Addresses {
             proven: _,
         } = address;
         let Some(root) = root else {
-            return action(ctx, &mut value);
+            return action(ctx, &mut value, inputs);
         };
         // A type guard keeps its binding intact until publication so a failed
         // guard normalization never observes an in-place mutated container.
@@ -893,10 +934,10 @@ impl Addresses {
                 &root,
                 &value,
                 path_len,
-                inputs,
+                inputs.as_inputs(),
                 rollback,
             )?;
-            return match action(ctx, &mut value) {
+            return match action(ctx, &mut value, inputs) {
                 Ok(result) => {
                     bindings.set(ctx, &root, Some(value))?;
                     Ok(result)
@@ -921,7 +962,7 @@ impl Addresses {
                 &root,
                 root_value,
                 path_len,
-                inputs,
+                inputs.as_inputs(),
                 rollback,
             )? {
                 Some(taken) => Some(taken),
@@ -967,7 +1008,7 @@ impl Addresses {
         // rest of the path live, even if only one binding points at the root.
         let mut detached_end = path_base;
         let mut detached_hops: Buffer<Detached> = Buffer::empty();
-        if path_len != 0 && can_move && !forward && large_receiver(&value) {
+        if path_len != 0 && can_move && !forward && detach {
             if rollback && let Err(error) = detached_hops.ensure(ctx, path_len) {
                 let root_val = take_hop_container(hops.hops, path_base);
                 restore_root(&mut bindings, &root, taken.take(), root_val);
@@ -1016,7 +1057,7 @@ impl Addresses {
         let mut child_depth = value.depth();
         let old = forward.then(|| value.clone());
         let ctx_guard = ApplyContextGuard::enter(ctx, depth_limit, preserve_on_depth_drop);
-        let result = match action(ctx_guard.ctx, &mut value) {
+        let result = match action(ctx_guard.ctx, &mut value, inputs) {
             Ok(result) => result,
             Err(error) => {
                 if rollback {
@@ -1294,6 +1335,37 @@ pub(crate) fn same_storage(a: &Value, b: &Value) -> bool {
     }
 }
 
+fn write_single_index(
+    ctx: &mut CallContext,
+    receiver: &mut Value,
+    single_key: Option<Value>,
+    value: Value,
+) -> Result<Value> {
+    let Some(key) = single_key else {
+        return Err(match &receiver.0 {
+            Kind::Array(_) => Error::new(
+                ErrorKind::Argument,
+                "array index assignment expects a single index",
+            ),
+            Kind::Hash(_) => Error::new(
+                ErrorKind::Argument,
+                format!(
+                    "{} index assignment expects a single key",
+                    receiver.type_name()
+                ),
+            ),
+            _ => ops::cannot_index(receiver),
+        });
+    };
+    if let Kind::Hash(hash) = &receiver.0
+        && hash.tag.protected()
+    {
+        return Err(hash.tag.mutation_error("index assignment"));
+    }
+    ops::set_index(ctx, receiver, key, value.clone())?;
+    Ok(value)
+}
+
 #[inline(never)]
 fn refresh_slice(
     ctx: &mut CallContext,
@@ -1349,4 +1421,26 @@ fn refresh_slice(
         }
     }
     Ok(())
+}
+
+trait ApplyInputs {
+    fn as_inputs(&self) -> &[Value];
+}
+
+impl ApplyInputs for &[Value] {
+    fn as_inputs(&self) -> &[Value] {
+        self
+    }
+}
+
+impl ApplyInputs for Value {
+    fn as_inputs(&self) -> &[Value] {
+        std::slice::from_ref(self)
+    }
+}
+
+impl ApplyInputs for [Value; 2] {
+    fn as_inputs(&self) -> &[Value] {
+        self.as_slice()
+    }
 }

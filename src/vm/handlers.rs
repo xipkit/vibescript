@@ -1078,9 +1078,91 @@ pub(super) fn apply_control(
                     *storage.locals.at_mut(slot)? = Some(value.clone());
                     stack.push(ctx, value)?;
                 }
+                ReturnTo::FileBinding(name) => {
+                    let program = frames.top()?.program.clone();
+                    file_bindings::set(
+                        &program,
+                        ctx,
+                        storage,
+                        requires::binding_name(&name)?,
+                        &value,
+                    )?;
+                    stack.push(ctx, value)?;
+                }
                 ReturnTo::RootBinding(name) => {
                     requires::set(ctx, storage, requires::binding_name(&name)?, &value)?;
                     stack.push(ctx, value)?;
+                }
+                ReturnTo::Global(index) => {
+                    let program = frames.top()?.program.clone();
+                    super::store_global(&program, ctx, storage, index, &value)?;
+                    stack.push(ctx, value)?;
+                }
+                ReturnTo::InstanceSlot(instance, slot, proven) => {
+                    let value = if proven {
+                        value
+                    } else {
+                        let name = instance
+                            .class()
+                            .field_layout()
+                            .ok_or(violation("field assignment must have a declared layout"))?
+                            .at(slot as usize)?;
+                        super::normalize_ivar(ctx, frames, storage, &instance, name, value)?
+                    };
+                    storage.addresses.refresh(
+                        ctx,
+                        address::Root::Object(instance.clone(), slot as usize),
+                        &value,
+                        &[],
+                    )?;
+                    crate::objects::set_slot(ctx, &instance, slot as usize, value.clone())?;
+                    stack.push(ctx, value)?;
+                }
+                ReturnTo::NamespaceField(name_idx) => {
+                    let frame = frames.top()?;
+                    let program = frame.program.clone();
+                    let function = program.functions.at(frame.required_function()?)?;
+                    let namespace = function.namespace();
+                    let raw = program.members.at(name_idx as usize)?;
+                    if raw.starts_with('@') && !raw.starts_with("@@") {
+                        let Some(Value(Kind::Instance(instance))) = frame.receiver.clone() else {
+                            return Err(Error::new(
+                                ErrorKind::Name,
+                                "no instance context for ivar",
+                            ));
+                        };
+                        let field = raw
+                            .strip_prefix('@')
+                            .ok_or(violation("instance variable must start with @"))?;
+                        let value = if function.proven_ivar(&program, frame.ip - 1) {
+                            value
+                        } else {
+                            super::normalize_ivar(ctx, frames, storage, &instance, field, value)?
+                        };
+                        super::set_ivar(ctx, storage, &instance, field, &value)?;
+                        stack.push(ctx, value)?;
+                    } else {
+                        let (module, var_name) = namespaces::variable_name(namespace, raw, true)?;
+                        namespaces::set(&program, ctx, storage, module, var_name, value.clone())?;
+                        stack.push(ctx, value)?;
+                    }
+                }
+                ReturnTo::AddressStore => {
+                    let frame = frames.top()?;
+                    let program = frame.program.clone();
+                    let function = program.functions.at(frame.required_function()?)?;
+                    let namespace = function.namespace();
+                    let caller_instance = matches!(frame.receiver, Some(Value(Kind::Instance(_))));
+                    super::address_store_value(
+                        &program,
+                        ctx,
+                        frames,
+                        stack,
+                        storage,
+                        namespace,
+                        caller_instance,
+                        value,
+                    )?;
                 }
                 ReturnTo::Text(original) => {
                     let rendered = if matches!(value.0, Kind::Bytes(_)) {

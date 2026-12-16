@@ -420,6 +420,492 @@ m.state
 }
 
 #[test]
+fn compound_plus_equals_failure_leaves_old_value_readable() {
+    let mut files = std::collections::BTreeMap::new();
+    files.insert(
+        "file_targets.vibe".to_owned(),
+        r##"
+file_str = "file-init-" + ("a" * 30)
+file_concat = "file-cat-" + ("b" * 30)
+file_interp = "file-int-" + ("c" * 30)
+file_bal = money("1.00 USD")
+def boom -> string
+  raise "boom"
+end
+class Boxed
+  @@cvar: string = "cvar-init-" + ("d" * 30)
+  @@cbal: money = money("2.00 USD")
+  def self.fail_cvar -> any
+    @@cbal += money("0.50 EUR")
+  end
+  def self.cvar_cents -> int
+    @@cbal.cents
+  end
+  def self.grow_cvar -> int
+    @@cvar += "!"
+    @@cvar.length
+  end
+end
+def fail_file_plus -> any
+  file_bal += money("0.50 EUR")
+end
+def fail_file_cvar -> any
+  Boxed.fail_cvar
+end
+def fail_file_concat -> any
+  file_concat = file_concat.concat(boom)
+end
+def fail_file_interp -> any
+  file_interp = "#{file_interp}#{boom}"
+end
+def grow_file -> array<int>
+  file_str += "!"
+  file_concat = file_concat.concat("!")
+  file_interp = "#{file_interp}!"
+  [file_str.length, file_concat.length, file_interp.length, Boxed.grow_cvar]
+end
+def state -> array<int>
+  [file_str.length, file_concat.length, file_interp.length, file_bal.cents, Boxed.cvar_cents]
+end
+"##
+        .to_owned(),
+    );
+
+    let mut engine = Engine::new();
+    engine.set_module_sources(files).unwrap();
+    engine.declare_global("host_bal", "money").unwrap();
+    engine.declare_global("host_buf", "string").unwrap();
+    engine.declare_global("rec", "{ buf: money }").unwrap();
+
+    let source = r##"
+def interp_boom -> string
+  raise "interp-boom"
+end
+
+class Holder
+  getter bal: money
+  getter proven: string
+  def initialize
+    @bal = money("3.00 USD")
+    @proven = "ivar-p-" + ("p" * 30)
+  end
+  def fail_ivar -> any
+    @bal += money("0.50 EUR")
+  end
+  def grow_ivar -> int
+    @proven += "!"
+    @proven.length
+  end
+end
+
+class Cell
+  getter v: money
+  def initialize
+    @v = money("8.50 USD")
+  end
+  def v=(val: money) -> money
+    @v = val
+  end
+end
+
+m = require("file_targets")
+h = { bal: money("4.00 USD") }
+hbuf = { buf: "hash-init-" + ("h" * 30) }
+a: [money] = [money("5.00 USD")]
+nested: { row: [money] } = { row: [money("6.00 USD")] }
+cell = Cell.new
+s_cat = "cat-init-" + ("c" * 30)
+s_int = "int-init-" + ("i" * 30)
+holder = Holder.new
+
+saved_hash = h
+saved_hash_fail = begin
+  h["bal"] += money("0.50 EUR")
+  0
+rescue RuntimeError
+  h["bal"].cents
+end
+
+ensured_arr = 0
+begin
+  a[0] += money("0.50 EUR")
+rescue RuntimeError
+  nil
+ensure
+  ensured_arr = a[0].cents
+end
+begin
+  nested["row"][0] += money("0.50 EUR")
+rescue RuntimeError
+  nil
+end
+begin
+  rec["buf"] += money("0.50 EUR")
+rescue RuntimeError
+  nil
+end
+begin
+  cell.v += money("0.50 EUR")
+rescue RuntimeError
+  nil
+end
+begin
+  host_bal += money("0.50 EUR")
+rescue RuntimeError
+  nil
+end
+begin
+  host_buf += interp_boom
+rescue RuntimeError
+  nil
+end
+begin
+  host_buf += "!"
+rescue RuntimeError
+  nil
+end
+begin
+  holder.fail_ivar
+rescue RuntimeError
+  nil
+end
+begin
+  m.fail_file_plus
+rescue RuntimeError
+  nil
+end
+begin
+  m.fail_file_cvar
+rescue RuntimeError
+  nil
+end
+begin
+  m.fail_file_concat
+rescue RuntimeError
+  nil
+end
+begin
+  m.fail_file_interp
+rescue RuntimeError
+  nil
+end
+begin
+  s_cat = s_cat.concat(interp_boom)
+rescue RuntimeError
+  nil
+end
+begin
+  s_int = "#{s_int}#{interp_boom}"
+rescue RuntimeError
+  nil
+end
+hbuf["buf"] += "!"
+
+[
+  saved_hash_fail,
+  saved_hash["bal"].cents,
+  h["bal"].cents,
+  hbuf["buf"].length,
+  ensured_arr,
+  a[0].cents,
+  nested["row"][0].cents,
+  rec["buf"].cents,
+  cell.v.cents,
+  host_bal.cents,
+  host_buf.length,
+  m.state,
+  holder.bal.cents,
+  holder.grow_ivar,
+  s_cat.length,
+  s_int.length,
+  m.grow_file
+]
+"##;
+
+    let options = CallOptions {
+        globals: [
+            ("host_bal".into(), Value::money(700, "USD").unwrap()),
+            (
+                "host_buf".into(),
+                Value::bytes(
+                    b"host-init-"
+                        .iter()
+                        .copied()
+                        .chain([b'r'; 30])
+                        .collect::<Vec<_>>(),
+                ),
+            ),
+            (
+                "rec".into(),
+                Value::object(vec![(b"buf".to_vec(), Value::money(800, "USD").unwrap())]),
+            ),
+        ]
+        .into(),
+        ..CallOptions::default()
+    };
+    let output = engine.compile(source).unwrap().run(options).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(
+        stringify_json(&output.value, CallOptions::default())
+            .unwrap()
+            .value
+            .as_bytes()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!([
+            400,
+            400,
+            400,
+            41,
+            500,
+            500,
+            600,
+            800,
+            850,
+            700,
+            41,
+            [40, 39, 39, 100, 200],
+            300,
+            38,
+            39,
+            39,
+            [41, 40, 40, 41]
+        ])
+    );
+
+    // Script LimitError (value nesting overflow) leaves every compound array target intact and readable
+    // across rescue and ensure handlers.
+    let depth_src = r##"
+def make_deep -> array<any>
+  x: array<any> = [1]
+  i = 0
+  while i < 9998
+    x = [x]
+    i += 1
+  end
+  x
+end
+class DeepHolder
+  getter box: { arr: array<any> }
+  @@cbox: { arr: array<any> } = { arr: [10, 20] }
+  def initialize
+    @box = { arr: [10, 20] }
+  end
+  def fail_ivar(deep: array<any>) -> int
+    begin
+      @box["arr"] += [deep]
+      0
+    rescue LimitError
+      @box["arr"].length
+    end
+  end
+  def self.fail_cvar(deep: array<any>) -> int
+    begin
+      @@cbox["arr"] += [deep]
+      0
+    rescue LimitError
+      @@cbox["arr"].length
+    end
+  end
+end
+def run -> array<int>
+  deep = make_deep
+  h: { arr: array<any> } = { arr: [1, 2] }
+  a: [array<any>] = [[1, 2]]
+  nested: [{ arr: array<any> }] = [{ arr: [1, 2] }]
+  dh = DeepHolder.new
+  s1 = begin
+    h["arr"] += [deep]
+    0
+  rescue LimitError
+    h["arr"].length
+  end
+  s2 = 0
+  begin
+    a[0] += [deep]
+  rescue LimitError
+    nil
+  ensure
+    s2 = a[0].length
+  end
+  s3 = begin
+    nested[0]["arr"] += [deep]
+    0
+  rescue LimitError
+    nested[0]["arr"].length
+  end
+  [s1, s2, s3, dh.fail_ivar(deep), DeepHolder.fail_cvar(deep)]
+end
+"##;
+    let depth_out = Engine::new()
+        .compile(depth_src)
+        .unwrap()
+        .call("run", &[], CallOptions::default())
+        .unwrap();
+    assert_eq!(
+        depth_out
+            .value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_int().unwrap())
+            .collect::<Vec<_>>(),
+        vec![2, 2, 2, 2, 2]
+    );
+}
+
+#[test]
+fn file_binding_chained_addition_defers_publication_until_rhs_succeeds() {
+    let mut files = std::collections::BTreeMap::new();
+    files.insert(
+        "chained_mod.vibe".to_owned(),
+        r##"
+s = "old"
+t = "old"
+u = "fresh"
+def read_s -> string
+  s
+end
+def read_t -> string
+  t
+end
+def boom_tail -> string
+  raise "tail-boom"
+end
+t = t + "x" + read_t
+def top_t -> string
+  t
+end
+def concat_read -> string
+  s = s + "x" + read_s
+end
+def fail_tail -> string
+  u = u + "x" + boom_tail
+end
+def u_val -> string
+  u
+end
+"##
+        .to_owned(),
+    );
+
+    let mut engine = Engine::new();
+    engine.set_module_sources(files).unwrap();
+    let script = engine
+        .compile(
+            r##"
+m = require("chained_mod")
+first = m.concat_read
+after_fail = begin
+  m.fail_tail
+rescue RuntimeError
+  m.u_val
+end
+[m.top_t, first, after_fail, m.u_val]
+"##,
+        )
+        .unwrap();
+    let out = script.run(CallOptions::default()).unwrap();
+    let values = out
+        .value
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| std::str::from_utf8(v.as_bytes().unwrap()).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(values, vec!["oldxold", "oldxold", "fresh", "fresh"]);
+}
+
+#[test]
+fn concat_assignment_handles_unproven_union_and_preserves_target_on_failure() {
+    let source = r##"
+class Box
+  getter text: string
+  def initialize(text: string)
+    @text = text
+  end
+  def concat(s: string) -> Box
+    if s == "boom"
+      raise "box-boom"
+    end
+    Box.new(@text + s)
+  end
+end
+def boom_arg -> string
+  raise "arg-boom"
+end
+def run(use_box: bool) -> array<any>
+  x = if use_box
+    Box.new("hi")
+  else
+    "hi"
+  end
+  x = x.concat("!")
+  err = begin
+    x = x.concat(boom_arg)
+    "none"
+  rescue RuntimeError
+    if x.is_type?(:string)
+      x
+    else
+      x.as(Box).text
+    end
+  end
+  [err, if x.is_type?(:string); x; else; x.as(Box).text; end]
+end
+"##;
+    let script = Engine::new().compile(source).unwrap();
+    for use_box in [false, true] {
+        let out = script
+            .call("run", &[Value::boolean(use_box)], CallOptions::default())
+            .unwrap();
+        let encoded = stringify_json(&out.value, CallOptions::default()).unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_slice(encoded.value.as_bytes().unwrap()).unwrap();
+        assert_eq!(parsed, serde_json::json!(["hi!", "hi!"]));
+    }
+}
+
+#[test]
+fn nested_compound_add_respects_detached_depth_limit_and_restores_under_rescue() {
+    let mut deep = Value::int(1);
+    for _ in 0..9998 {
+        deep = Value::array(vec![deep]);
+    }
+    let mut engine = Engine::new();
+    engine.register("make_deep", move |ctx, _| ctx.import(&deep));
+    let output = engine
+        .compile(
+            r#"
+def run -> array<any>
+  a: [[array<any>]] = [[[1, 2, 3, 4, 5]]]
+  d = make_deep()
+  msg = begin
+    a[0][0] += [d]
+    "ok"
+  rescue LimitError => e
+    e.message
+  end
+  [msg, a[0][0]]
+end
+run
+"#,
+        )
+        .unwrap()
+        .run(CallOptions::default())
+        .unwrap();
+    let encoded = stringify_json(&output.value, CallOptions::default()).unwrap();
+    let parsed: serde_json::Value =
+        serde_json::from_slice(encoded.value.as_bytes().unwrap()).unwrap();
+    assert_eq!(
+        parsed,
+        serde_json::json!(["value nesting too deep", [1, 2, 3, 4, 5]])
+    );
+}
+
+#[test]
 fn same_frame_rescue_and_ensure_preserve_flat_and_nested_locals_on_errors() {
     // Same-frame locals with >= 32 elements (triggering in-place CoW and Hop::detach
     // on nested paths) preserve exact container state across rescue and ensure on

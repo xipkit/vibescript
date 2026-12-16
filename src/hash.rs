@@ -3,7 +3,7 @@ use crate::{
     CallContext, ErrorKind, Result, Value,
     budget::{Buffer, CHUNK, Charge, ContainerBuffer, MAX_VALUE_DEPTH},
     bytes::bytes_equal,
-    value::{Bytes, can_decrement_depth_count, pack_depth_count},
+    value::{Bytes, can_decrement_depth_count, grow_depth_count, pack_depth_count},
 };
 use std::{collections::hash_map::DefaultHasher, hash::Hasher, mem::size_of, sync::Arc};
 
@@ -591,6 +591,71 @@ impl Hash {
     ) -> Result<()> {
         let _ = self.insert_with_limit(ctx, Key::Name(name), value, MAX_VALUE_DEPTH + 1, None)?;
         Ok(())
+    }
+
+    /// Updates an existing `Value`-keyed entry in place when `left` still
+    /// matches the stored slot, checking container depth against `ctx.depth_limit()`.
+    pub(crate) fn try_add_value(
+        &mut self,
+        ctx: &mut CallContext,
+        key: &Value,
+        left: Value,
+        right: &Value,
+    ) -> Result<std::result::Result<Value, Value>> {
+        let Ok(key_bytes) = key.hash_key_storage(None::<&str>) else {
+            return Ok(Err(left));
+        };
+        let Some(existing) = self.find_key_bytes(ctx, key_bytes)? else {
+            return Ok(Err(left));
+        };
+        let limit = ctx.depth_limit();
+        self.try_add_slot(ctx, existing, left, right, limit)
+    }
+
+    /// Updates an existing named field entry in place when `left` still
+    /// matches the stored slot, returning its slot index alongside the result.
+    pub(crate) fn try_add_named_field(
+        &mut self,
+        ctx: &mut CallContext,
+        name: &[u8],
+        left: Value,
+        right: &Value,
+    ) -> Result<std::result::Result<(usize, Value), Value>> {
+        let Some(existing) = self.find(ctx, name)? else {
+            return Ok(Err(left));
+        };
+        let limit = ctx.depth_limit().saturating_add(1);
+        self.try_add_slot(ctx, existing, left, right, limit)
+            .map(|res| res.map(|updated| (existing, updated)))
+    }
+
+    /// Updates `self.buffer[index].1` in place when `left` still matches the
+    /// stored slot, keeping container depth within `limit`.
+    pub(crate) fn try_add_slot(
+        &mut self,
+        ctx: &mut CallContext,
+        index: usize,
+        left: Value,
+        right: &Value,
+        limit: usize,
+    ) -> Result<std::result::Result<Value, Value>> {
+        let slot = &mut self.buffer.at_mut(index)?.1;
+        let (old_depth, new_depth) =
+            match crate::ops::add_slot(ctx, slot, left, right, Some(limit))? {
+                Ok(depths) => depths,
+                Err(left) => return Ok(Err(left)),
+            };
+        let updated = slot.clone();
+        if new_depth > old_depth {
+            let (depth, at_max) = grow_depth_count(
+                usize::from(self.depth),
+                self.at_max as usize,
+                old_depth,
+                new_depth,
+            );
+            self.set_depth_count(depth, at_max);
+        }
+        Ok(Ok(updated))
     }
 
     fn insert_with_limit(

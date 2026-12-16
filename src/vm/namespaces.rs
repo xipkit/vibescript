@@ -527,6 +527,55 @@ pub(super) fn set(
         .insert_named_field(ctx, name.as_bytes(), value)
 }
 
+/// Appends `b` onto an existing namespace field (`@@cvar` or backed file
+/// binding) in place when `a` still shares its storage, preserving the field
+/// on failure.
+pub(super) fn add(
+    program: &Program,
+    ctx: &mut CallContext,
+    storage: &mut Storage,
+    module: usize,
+    name: &str,
+    a: Value,
+    b: Value,
+) -> Result<Value> {
+    let index = state(program, ctx, storage, module)?;
+    if let Some(backing) = storage.namespaces.at(index)?.backing.clone() {
+        let a = match crate::objects::add_named(ctx, &backing, name, a, &b)? {
+            Ok((field, updated)) => {
+                storage.addresses.refresh(
+                    ctx,
+                    address::Root::Environment(backing, field),
+                    &updated,
+                    &[],
+                )?;
+                return Ok(updated);
+            }
+            Err(rejected) => rejected,
+        };
+        let value = ops::binary(ctx, "+", a, b)?;
+        set(program, ctx, storage, module, name, value.clone())?;
+        return Ok(value);
+    }
+    let a = match storage
+        .namespaces
+        .at_mut(index)?
+        .fields
+        .try_add_named_field(ctx, name.as_bytes(), a, &b)?
+    {
+        Ok((field, updated)) => {
+            storage
+                .addresses
+                .refresh(ctx, address::Root::Field(index, field), &updated, &[])?;
+            return Ok(updated);
+        }
+        Err(rejected) => rejected,
+    };
+    let value = ops::binary(ctx, "+", a, b)?;
+    set(program, ctx, storage, module, name, value.clone())?;
+    Ok(value)
+}
+
 pub(super) fn address(
     program: &Program,
     ctx: &mut CallContext,

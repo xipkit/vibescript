@@ -106,6 +106,93 @@ impl Fields {
         }
     }
 
+    /// Updates existing field slot `slot` in place when `left` still matches
+    /// the stored value, preserving it if the addition fails.
+    pub fn add_slot(
+        &mut self,
+        ctx: &mut CallContext,
+        slot: usize,
+        left: Value,
+        right: &Value,
+    ) -> Result<std::result::Result<Value, Value>> {
+        match self {
+            Self::Named(named) => {
+                if slot >= named.buffer.data.len() {
+                    return Ok(Err(left));
+                }
+                named.try_add_slot(ctx, slot, left, right, MAX_VALUE_DEPTH + 1)
+            }
+            Self::Slots { values, .. } => {
+                let Some(entry) = values.data.get_mut(slot).filter(|v| v.next != ABSENT) else {
+                    return Ok(Err(left));
+                };
+                ctx.charge(1)?;
+                match crate::ops::add_slot(ctx, &mut entry.value, left, right, None)? {
+                    Ok(_) => Ok(Ok(entry.value.clone())),
+                    Err(left) => Ok(Err(left)),
+                }
+            }
+        }
+    }
+
+    /// Updates existing field `name` in place when `left` still matches the
+    /// stored value, returning `(slot, updated)`.
+    pub fn add_named(
+        &mut self,
+        ctx: &mut CallContext,
+        class: &Namespace,
+        name: &str,
+        left: Value,
+        right: &Value,
+    ) -> Result<std::result::Result<(usize, Value), Value>> {
+        match self {
+            Self::Named(named) => named.try_add_named_field(ctx, name.as_bytes(), left, right),
+            Self::Slots { .. } => {
+                let Some(slot) = self.find(ctx, class, name)? else {
+                    return Ok(Err(left));
+                };
+                self.add_slot(ctx, slot, left, right)
+                    .map(|res| res.map(|updated| (slot, updated)))
+            }
+        }
+    }
+
+    /// Concatenates string `args` onto existing named string field `name` in
+    /// place when `left` still shares its storage.
+    pub fn concat_named(
+        &mut self,
+        ctx: &mut CallContext,
+        class: &Namespace,
+        name: &str,
+        left: Value,
+        args: &[Value],
+    ) -> Result<std::result::Result<(usize, Value), Value>> {
+        match self {
+            Self::Named(named) => {
+                let Some(slot) = named.find(ctx, name.as_bytes())? else {
+                    return Ok(Err(left));
+                };
+                let slot_val = &mut named.buffer.at_mut(slot)?.1;
+                crate::text::basic::concat_slot(ctx, slot_val, left, args)
+                    .map(|res| res.map(|updated| (slot, updated)))
+            }
+            Self::Slots { .. } => {
+                let Some(slot) = self.find(ctx, class, name)? else {
+                    return Ok(Err(left));
+                };
+                let Self::Slots { values, .. } = self else {
+                    return Err(violation("slot storage expected").into());
+                };
+                let Some(entry) = values.data.get_mut(slot).filter(|v| v.next != ABSENT) else {
+                    return Ok(Err(left));
+                };
+                ctx.charge(1)?;
+                crate::text::basic::concat_slot(ctx, &mut entry.value, left, args)
+                    .map(|res| res.map(|updated| (slot, updated)))
+            }
+        }
+    }
+
     pub fn set(
         &mut self,
         ctx: &mut CallContext,

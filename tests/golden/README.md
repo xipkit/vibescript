@@ -184,6 +184,14 @@ The [differential tests](../../docs/checker-diff.md), extended to hosts, nested 
 
 ## Counter log
 
+- Reuse the left buffer in place for compound `+=` on index, member, instance,
+  namespace, global, and required-file targets, for `String#concat`, and for
+  leading self-interpolation (`s = "#{s}..."`). Paired against `dbd42de4`,
+  427 stable cases charge fewer steps (31 compatibility, 134 conformance, 220
+  language, 42 replay). Peak bytes drop in six cases and rise by 112 bytes in
+  replay case `call14476`, with retained bytes unchanged. Applied only those
+  427 measured deltas; `call14478` keeps its original record while tripping the
+  65,536-byte memory quota on the same source line (`5:12` instead of `5:22`).
 - Reuse compiled search plans, skip impossible ASCII starts and build scan
   and substitution results in one pass when quotas allow. Against `45e15a89`,
   17,104 cases take fewer steps and 3,928 take more. Peak bytes fall in

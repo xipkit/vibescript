@@ -436,6 +436,17 @@ impl Bytes {
         ctx: &mut CallContext,
         suffix: &[u8],
     ) -> Result<bool> {
+        self.try_append_all_in_place(ctx, &[suffix])
+    }
+
+    /// Appends every suffix in `suffixes` onto this owned full buffer when
+    /// uniquely held by `ctx`, avoiding reallocation and rolling back the
+    /// length if step/cancellation checks fail mid-copy.
+    pub(crate) fn try_append_all_in_place(
+        &mut self,
+        ctx: &mut CallContext,
+        suffixes: &[&[u8]],
+    ) -> Result<bool> {
         let repr = std::mem::replace(
             &mut self.0,
             Repr::Short {
@@ -450,7 +461,7 @@ impl Bytes {
         let mut arc = packed.into_arc();
         let result = match Arc::get_mut(&mut arc) {
             Some(owned) if owned.data.shared.get().is_none() && ctx.owns(&owned.charge) => {
-                Self::append(owned, ctx, suffix).map(|()| true)
+                Self::append_slices(owned, ctx, suffixes).map(|()| true)
             }
             _ => Ok(false),
         };
@@ -458,12 +469,16 @@ impl Bytes {
         result
     }
 
-    fn append(owned: &mut Owned, ctx: &mut CallContext, suffix: &[u8]) -> Result<()> {
+    fn append_slices(owned: &mut Owned, ctx: &mut CallContext, suffixes: &[&[u8]]) -> Result<()> {
         let old_len = owned.data.original.len();
-        let Some(new_len) = old_len.checked_add(suffix.len()) else {
-            return ctx.fail(ErrorKind::Memory, "concatenation size overflow");
-        };
-        if suffix.is_empty() {
+        let mut new_len = old_len;
+        for suffix in suffixes {
+            let Some(sum) = new_len.checked_add(suffix.len()) else {
+                return ctx.fail(ErrorKind::Memory, "concatenation size overflow");
+            };
+            new_len = sum;
+        }
+        if new_len == old_len {
             return ctx.checkpoint();
         }
         let mut old_cap = owned.data.original.capacity();
@@ -500,12 +515,14 @@ impl Bytes {
             }
             Charge::merge(&mut owned.charge, storage);
         }
-        for chunk in suffix.chunks(CHUNK) {
-            if let Err(error) = ctx.work_bytes(chunk.len()) {
-                owned.data.original.truncate(old_len);
-                return Err(error);
+        for suffix in suffixes {
+            for chunk in suffix.chunks(CHUNK) {
+                if let Err(error) = ctx.work_bytes(chunk.len()) {
+                    owned.data.original.truncate(old_len);
+                    return Err(error);
+                }
+                owned.data.original.extend_from_slice(chunk);
             }
-            owned.data.original.extend_from_slice(chunk);
         }
         if owned.data.original.capacity() > owned.data.original.len() {
             ctx.mark_grown_string();
