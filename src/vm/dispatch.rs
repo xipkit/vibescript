@@ -315,7 +315,7 @@ fn invoke(
             storage,
             binding.as_ref(),
         )?;
-        storage.addresses.apply_top(
+        storage.addresses.apply_top_with(
             ctx,
             address::Bindings {
                 recover: handlers::recover(&frames.data, &storage.handlers.data),
@@ -325,6 +325,7 @@ fn invoke(
                 bindings: &mut storage.bindings.buffer.data,
                 namespaces: &mut storage.namespaces.data,
             },
+            &args.positional.data,
             |ctx, receiver| members::call_keywords(ctx, site, name, receiver, &args),
         )?
     } else {

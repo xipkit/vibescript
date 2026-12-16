@@ -555,3 +555,518 @@ run
         serde_json::json!([[1]])
     );
 }
+
+#[test]
+fn same_frame_rescue_and_ensure_preserve_flat_and_nested_nonlocal_roots_on_errors() {
+    let expected_32: Vec<i64> = (0..32).collect();
+
+    // 1. Root::Binding (host-declared globals): flat and nested >= 32-element containers
+    //    preserve state across rescue, ensure, pending selector, and depth-limit unwinds.
+    {
+        let mut deep = Value::int(1);
+        for _ in 0..9999 {
+            deep = Value::array(vec![deep]);
+        }
+        let mut engine = Engine::new();
+        engine.declare_global("items", "array<int>").unwrap();
+        engine
+            .declare_global("nested", "hash<string, array<int>>")
+            .unwrap();
+        engine
+            .declare_global("deep_arr", "array<array<any>>")
+            .unwrap();
+        engine.register("make_deep", move |ctx, _| ctx.import(&deep));
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let captured = recorded.clone();
+        engine.register("record_arr", move |_, args| {
+            let items = args[0].as_array().unwrap();
+            captured.lock().unwrap().push((
+                items.len(),
+                items.first().and_then(Value::as_int).unwrap(),
+                items.last().and_then(Value::as_int).unwrap(),
+            ));
+            Ok(Value::nil())
+        });
+
+        let script = engine
+            .compile(
+                r#"
+def run -> array<any>
+  begin
+    items.insert(-99, 1)
+  rescue
+    nil
+  end
+  begin
+    items.pop(-1)
+  rescue
+    nil
+  end
+  begin
+    items.shift(-1)
+  rescue
+    nil
+  end
+  begin
+    items.delete_if { |v| raise "stop" if v == 16; v < 8 }
+  rescue
+    nil
+  end
+  begin
+    items[begin
+      items.insert(-99, 1)
+      0
+    end] = 999
+  rescue
+    nil
+  end
+  begin
+    nested["a"].insert(-99, 1)
+  rescue
+    nil
+  end
+  begin
+    nested["a"][99] = 1
+  rescue
+    nil
+  end
+  begin
+    nested["a"].delete_if { |v| raise "stop" if v == 16; v < 8 }
+  rescue
+    nil
+  end
+  d = make_deep()
+  msg = begin
+    deep_arr[0].push(d)
+    "ok"
+  rescue LimitError => e
+    e.message
+  end
+  [items, nested.fetch("a"), msg, deep_arr.fetch(0)]
+end
+
+def run_ensure -> array<int>
+  begin
+    items.insert(-99, 1)
+  ensure
+    record_arr(items)
+  end
+end
+"#,
+            )
+            .unwrap();
+        let make_opts = || CallOptions {
+            globals: [
+                (
+                    "items".to_owned(),
+                    Value::array((0..32).map(Value::int).collect()),
+                ),
+                (
+                    "nested".to_owned(),
+                    Value::hash(vec![(
+                        b"a".to_vec(),
+                        Value::array((0..32).map(Value::int).collect()),
+                    )]),
+                ),
+                (
+                    "deep_arr".to_owned(),
+                    Value::array(vec![Value::array((1..=5).map(Value::int).collect())]),
+                ),
+            ]
+            .into(),
+            ..CallOptions::default()
+        };
+        let output = script.call("run", &[], make_opts()).unwrap();
+        let encoded = stringify_json(&output.value, CallOptions::default()).unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_slice(encoded.value.as_bytes().unwrap()).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!([
+                expected_32,
+                expected_32,
+                "value nesting too deep",
+                [1, 2, 3, 4, 5]
+            ])
+        );
+        let err = script.call("run_ensure", &[], make_opts()).unwrap_err();
+        assert!(err.message.contains("insert"), "{err}");
+        assert_eq!(*recorded.lock().unwrap(), vec![(32, 0, 31)]);
+    }
+
+    // 2. Root::Field (module class variables @@items / @@nested).
+    {
+        let mut deep = Value::int(1);
+        for _ in 0..9999 {
+            deep = Value::array(vec![deep]);
+        }
+        let mut engine = Engine::new();
+        engine.register("make_deep", move |ctx, _| ctx.import(&deep));
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let captured = recorded.clone();
+        engine.register("record_arr", move |_, args| {
+            let items = args[0].as_array().unwrap();
+            captured.lock().unwrap().push((
+                items.len(),
+                items.first().and_then(Value::as_int).unwrap(),
+                items.last().and_then(Value::as_int).unwrap(),
+            ));
+            Ok(Value::nil())
+        });
+        let field_source = r#"
+module Store
+  @@items: array<int> = (0...32).to_a
+  @@nested: hash<string, array<int>> = { a: (0...32).to_a }
+  @@deep: array<array<any>> = [[1, 2, 3, 4, 5]]
+  def self.run -> array<any>
+    begin
+      @@items.insert(-99, 1)
+    rescue
+      nil
+    end
+    begin
+      @@items.delete_if { |v| raise "stop" if v == 16; v < 8 }
+    rescue
+      nil
+    end
+    begin
+      @@items[begin
+        @@items.insert(-99, 1)
+        0
+      end] = 999
+    rescue
+      nil
+    end
+    begin
+      @@nested["a"].insert(-99, 1)
+    rescue
+      nil
+    end
+    begin
+      @@nested["a"][99] = 1
+    rescue
+      nil
+    end
+    begin
+      @@nested["a"].delete_if { |v| raise "stop" if v == 16; v < 8 }
+    rescue
+      nil
+    end
+    d = make_deep()
+    msg = begin
+      @@deep[0].push(d)
+      "ok"
+    rescue LimitError => e
+      e.message
+    end
+    [@@items, @@nested.fetch("a"), msg, @@deep.fetch(0)]
+  end
+  def self.run_ensure
+    begin
+      @@nested["a"].insert(-99, 1)
+    ensure
+      record_arr(@@nested.fetch("a"))
+    end
+  end
+end
+
+def run_field -> array<any>
+  Store.run
+end
+
+def run_field_ensure
+  Store.run_ensure
+end
+"#;
+        let script = engine.compile(field_source).unwrap();
+        let output = script
+            .call("run_field", &[], CallOptions::default())
+            .unwrap();
+        let encoded = stringify_json(&output.value, CallOptions::default()).unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_slice(encoded.value.as_bytes().unwrap()).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!([
+                expected_32,
+                expected_32,
+                "value nesting too deep",
+                [1, 2, 3, 4, 5]
+            ])
+        );
+        let err = script
+            .call("run_field_ensure", &[], CallOptions::default())
+            .unwrap_err();
+        assert!(err.message.contains("insert"), "{err}");
+        assert_eq!(*recorded.lock().unwrap(), vec![(32, 0, 31)]);
+    }
+
+    // 3. Root::Object (instance variables, including instances, depth limits,
+    //    and ivar type guard failure).
+    {
+        let mut deep = Value::int(1);
+        for _ in 0..9999 {
+            deep = Value::array(vec![deep]);
+        }
+        let mut engine = Engine::new();
+        engine.register("make_deep", move |ctx, _| ctx.import(&deep));
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let captured = recorded.clone();
+        engine.register("record_arr", move |_, args| {
+            let items = args[0].as_array().unwrap();
+            captured.lock().unwrap().push((
+                items.len(),
+                items.first().and_then(Value::as_int).unwrap(),
+                items.last().and_then(Value::as_int).unwrap(),
+            ));
+            Ok(Value::nil())
+        });
+        let object_source = r#"
+class Tag
+  getter n: int
+  def initialize(n: int)
+    @n = n
+  end
+end
+class Box
+  getter items: array<int>
+  getter nested: hash<string, array<int>>
+  getter deep_arr: array<array<any>>
+  getter mixed: array<any>
+  def initialize
+    @items = (0...32).to_a
+    @nested = { a: (0...32).to_a }
+    @deep_arr = [[1, 2, 3, 4, 5]]
+    @mixed = (0...32).to_a
+  end
+  def run -> array<any>
+    begin
+      @items.insert(-99, 1)
+    rescue
+      nil
+    end
+    begin
+      @items.delete_if { |v| raise "stop" if v == 16; v < 8 }
+    rescue
+      nil
+    end
+    begin
+      @items[begin
+        @items.insert(-99, 1)
+        0
+      end] = 999
+    rescue
+      nil
+    end
+    begin
+      @nested["a"].insert(-99, 1)
+    rescue
+      nil
+    end
+    begin
+      @nested["a"][99] = 1
+    rescue
+      nil
+    end
+    begin
+      @nested["a"].delete_if { |v| raise "stop" if v == 16; v < 8 }
+    rescue
+      nil
+    end
+    d = make_deep()
+    msg = begin
+      @deep_arr[0].push(d)
+      "ok"
+    rescue LimitError => e
+      e.message
+    end
+    begin
+      @mixed << Tag.new(99)
+      @mixed.insert(-99, Tag.new(1))
+    rescue
+      nil
+    end
+    [@items, @nested.fetch("a"), msg, @deep_arr.fetch(0), @mixed.length, @mixed.fetch(32).as(Tag).n]
+  end
+  def run_ensure
+    begin
+      @items.insert(-99, 1)
+    ensure
+      record_arr(@items)
+    end
+  end
+end
+def run_main -> array<any>
+  Box.new.run
+end
+def run_main_ensure
+  Box.new.run_ensure
+end
+"#;
+        let script = engine.compile(object_source).unwrap();
+        let output = script
+            .call("run_main", &[], CallOptions::default())
+            .unwrap();
+        let encoded = stringify_json(&output.value, CallOptions::default()).unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_slice(encoded.value.as_bytes().unwrap()).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!([
+                expected_32,
+                expected_32,
+                "value nesting too deep",
+                [1, 2, 3, 4, 5],
+                33,
+                99
+            ])
+        );
+        let err = script
+            .call("run_main_ensure", &[], CallOptions::default())
+            .unwrap_err();
+        assert!(err.message.contains("insert"), "{err}");
+        assert_eq!(*recorded.lock().unwrap(), vec![(32, 0, 31)]);
+
+        // Runtime ivar guard active (`set_keep_type_checks(true)` -> proven_ivars cleared):
+        // keeps guard active and preserves pre-error container across begin..rescue.
+        let mut guarded_engine = Engine::new();
+        guarded_engine.set_keep_type_checks(true);
+        let guard_script = guarded_engine
+            .compile(
+                r#"
+class TypedBox
+  getter items: array<int>
+  def initialize
+    @items = (0...16).to_a
+  end
+  def run_guarded -> array<int>
+    begin
+      @items.insert(-99, 1)
+    rescue
+      nil
+    end
+    @items.push(16)
+    @items
+  end
+end
+def run_guarded_box -> array<int>
+  TypedBox.new.run_guarded
+end
+"#,
+            )
+            .unwrap();
+        let out = guard_script
+            .call("run_guarded_box", &[], CallOptions::default())
+            .unwrap();
+        let encoded = stringify_json(&out.value, CallOptions::default()).unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_slice(encoded.value.as_bytes().unwrap()).unwrap();
+        assert_eq!(parsed, serde_json::json!((0..17).collect::<Vec<_>>()));
+    }
+
+    // 4. Root::Environment (required file top-level bindings).
+    {
+        let mut deep = Value::int(1);
+        for _ in 0..9999 {
+            deep = Value::array(vec![deep]);
+        }
+        let mut files = std::collections::BTreeMap::new();
+        files.insert(
+            "env_full.vibe".to_owned(),
+            r#"
+items: array<int> = (0...32).to_a
+nested: hash<string, array<int>> = { a: (0...32).to_a }
+deep_arr: array<array<any>> = [[1, 2, 3, 4, 5]]
+def run -> array<any>
+  begin
+    items.insert(-99, 1)
+  rescue
+    nil
+  end
+  begin
+    items.delete_if { |v| raise "stop" if v == 16; v < 8 }
+  rescue
+    nil
+  end
+  begin
+    items[begin
+      items.insert(-99, 1)
+      0
+    end] = 999
+  rescue
+    nil
+  end
+  begin
+    nested["a"].insert(-99, 1)
+  rescue
+    nil
+  end
+  begin
+    nested["a"][99] = 1
+  rescue
+    nil
+  end
+  begin
+    nested["a"].delete_if { |v| raise "stop" if v == 16; v < 8 }
+  rescue
+    nil
+  end
+  d = make_deep()
+  msg = begin
+    deep_arr[0].push(d)
+    "ok"
+  rescue LimitError => e
+    e.message
+  end
+  [items, nested.fetch("a"), msg, deep_arr.fetch(0)]
+end
+def run_ensure
+  begin
+    nested["a"].insert(-99, 1)
+  ensure
+    record_arr(nested.fetch("a"))
+  end
+end
+"#
+            .to_owned(),
+        );
+        let mut engine = Engine::new();
+        engine.register("make_deep", move |ctx, _| ctx.import(&deep));
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let captured = recorded.clone();
+        engine.register("record_arr", move |_, args| {
+            let items = args[0].as_array().unwrap();
+            captured.lock().unwrap().push((
+                items.len(),
+                items.first().and_then(Value::as_int).unwrap(),
+                items.last().and_then(Value::as_int).unwrap(),
+            ));
+            Ok(Value::nil())
+        });
+        engine.set_module_sources(files).unwrap();
+        let output = engine
+            .compile("m = require(\"env_full\")\nm.run")
+            .unwrap()
+            .run(CallOptions::default())
+            .unwrap();
+        let encoded = stringify_json(&output.value, CallOptions::default()).unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_slice(encoded.value.as_bytes().unwrap()).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!([
+                expected_32,
+                expected_32,
+                "value nesting too deep",
+                [1, 2, 3, 4, 5]
+            ])
+        );
+        let err = engine
+            .compile("m = require(\"env_full\")\nm.run_ensure")
+            .unwrap()
+            .run(CallOptions::default())
+            .unwrap_err();
+        assert!(err.message.contains("insert"), "{err}");
+        assert_eq!(*recorded.lock().unwrap(), vec![(32, 0, 31)]);
+    }
+}

@@ -4,6 +4,17 @@ use crate::checked::convert;
 const ABSENT: u32 = u32::MAX;
 const END: u32 = u32::MAX - 1;
 
+pub(super) enum TakenField {
+    Slots {
+        had: bool,
+    },
+    Named {
+        old_value_depth: usize,
+        old_hash_depth: u16,
+        old_hash_at_max: u32,
+    },
+}
+
 pub(super) enum Fields {
     Named(Hash),
     Slots {
@@ -166,6 +177,114 @@ impl Fields {
                 values.at_mut(slot)?.value = value;
                 Ok(())
             }
+        }
+    }
+
+    pub fn slot_present(&self, slot: usize) -> Result<bool> {
+        match self {
+            Self::Named(named) => {
+                named.buffer.at(slot)?;
+                Ok(true)
+            }
+            Self::Slots { values, .. } => {
+                let slot_id = convert::<u32, _>(slot)?;
+                if slot_id >= END {
+                    return Err(violation("field slot overlaps a list sentinel").into());
+                }
+                Ok(values
+                    .data
+                    .get(slot)
+                    .is_some_and(|entry| entry.next != ABSENT))
+            }
+        }
+    }
+
+    pub fn take_slot_direct(&mut self, slot: usize) -> Access<(Value, TakenField)> {
+        match self {
+            Self::Named(named) => {
+                let old_hash_depth = named.depth;
+                let old_hash_at_max = named.at_max;
+                let value_ref = &mut named.buffer.at_mut(slot)?.1;
+                let old_value_depth = value_ref.depth();
+                let previous = std::mem::take(value_ref);
+                Ok((
+                    previous,
+                    TakenField::Named {
+                        old_value_depth,
+                        old_hash_depth,
+                        old_hash_at_max,
+                    },
+                ))
+            }
+            Self::Slots { values, .. } => {
+                let entry = values.at_mut(slot)?;
+                if entry.next == ABSENT {
+                    return Err(violation("taken field slot must be present"));
+                }
+                let previous = std::mem::take(&mut entry.value);
+                Ok((previous, TakenField::Slots { had: true }))
+            }
+        }
+    }
+
+    pub fn restore_taken_slot(&mut self, slot: usize, taken: TakenField, value: Value) {
+        match (self, taken) {
+            (Self::Slots { values, .. }, TakenField::Slots { had: true }) => {
+                if let Some(entry) = values.data.get_mut(slot) {
+                    entry.value = value;
+                }
+            }
+            (
+                Self::Named(named),
+                TakenField::Named {
+                    old_hash_depth,
+                    old_hash_at_max,
+                    ..
+                },
+            ) => {
+                if let Some(entry) = named.buffer.data.get_mut(slot) {
+                    entry.1 = value;
+                    named.depth = old_hash_depth;
+                    named.at_max = old_hash_at_max;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn write_taken_slot(&mut self, slot: usize, taken: TakenField, value: Value) -> Access<()> {
+        match (self, taken) {
+            (Self::Slots { values, .. }, TakenField::Slots { had: true }) => {
+                values.at_mut(slot)?.value = value;
+                Ok(())
+            }
+            (
+                Self::Named(named),
+                TakenField::Named {
+                    old_value_depth, ..
+                },
+            ) => {
+                let new_depth = value.depth() + 1;
+                named.buffer.at_mut(slot)?.1 = value;
+                let old_depth = old_value_depth + 1;
+                let current = usize::from(named.depth);
+                let depth = current.max(new_depth);
+                let mut at_max = named.at_max as usize;
+                if new_depth > current {
+                    at_max = 1;
+                } else if old_depth == current && current > 1 && new_depth < current {
+                    if crate::value::can_decrement_depth_count(at_max) {
+                        at_max -= 1;
+                    } else {
+                        at_max = 0;
+                    }
+                } else if new_depth == depth && depth > 1 && old_depth != depth {
+                    at_max += 1;
+                }
+                named.set_depth_count(depth, at_max);
+                Ok(())
+            }
+            _ => Err(violation("taken field kind mismatch")),
         }
     }
 

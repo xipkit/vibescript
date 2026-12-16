@@ -746,7 +746,13 @@ impl Run {
                                         storage,
                                         binding.as_ref(),
                                     )?;
-                                    value = storage.addresses.apply_top(
+                                    let replace_input = match &mutation {
+                                        crate::iteration::Mutation::Replace(replacement) => {
+                                            Some(replacement.clone())
+                                        }
+                                        crate::iteration::Mutation::DeleteKeys(_) => None,
+                                    };
+                                    value = storage.addresses.apply_top_with(
                                         ctx,
                                         address::Bindings {
                                             recover: handlers::recover(
@@ -759,6 +765,7 @@ impl Run {
                                             bindings: &mut storage.bindings.buffer.data,
                                             namespaces: &mut storage.namespaces.data,
                                         },
+                                        replace_input.as_slice(),
                                         |ctx, receiver| mutation.apply(ctx, receiver, value),
                                     )?;
                                 } else {
@@ -2150,7 +2157,7 @@ impl Run {
                         storage,
                         binding.as_ref(),
                     )?;
-                    let result = storage.addresses.apply_top(
+                    let result = storage.addresses.apply_top_with(
                         ctx,
                         address::Bindings {
                             recover: handlers::recover(&frames.data, &storage.handlers.data),
@@ -2160,6 +2167,7 @@ impl Run {
                             bindings: &mut storage.bindings.buffer.data,
                             namespaces: &mut storage.namespaces.data,
                         },
+                        std::slice::from_ref(&value),
                         |ctx, receiver| {
                             let args = std::slice::from_ref(&value);
                             if let Some(remaining) = remaining {
@@ -2844,7 +2852,7 @@ impl Run {
                         storage,
                         binding.as_ref(),
                     )?;
-                    let value = storage.addresses.apply_top(
+                    let value = storage.addresses.apply_top_with(
                         ctx,
                         address::Bindings {
                             recover: handlers::recover(&frames.data, &storage.handlers.data),
@@ -2854,6 +2862,7 @@ impl Run {
                             bindings: &mut storage.bindings.buffer.data,
                             namespaces: &mut storage.namespaces.data,
                         },
+                        stack.tail(base)?,
                         |ctx, receiver| {
                             let name = program.members.at(site.name as usize)?;
                             let args = stack.tail(base)?;
