@@ -1,6 +1,10 @@
 use super::parse::{self, Assertion, Class, Kind, Part, UNBOUNDED};
+use super::plan::Plan;
 use crate::checked::{Access, Checked, violation};
-use crate::{CallContext, Error, ErrorKind, Result, Value, budget::Buffer};
+use crate::{
+    CallContext, Error, ErrorKind, Result, Value,
+    budget::{Buffer, Charge},
+};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Op {
@@ -27,6 +31,8 @@ pub(super) struct Program {
     pub parts: Buffer<Part>,
     pub names: Buffer<(usize, usize)>,
     pub source: Value,
+    pub plan: Plan,
+    pub plan_storage: Option<Charge>,
     pub start: usize,
     pub minimum: usize,
 }
@@ -37,6 +43,7 @@ pub(super) struct View<'a> {
     pub parts: &'a [Part],
     pub names: &'a [(usize, usize)],
     pub source: &'a [u8],
+    pub plan: &'a Plan,
     pub start: usize,
     pub minimum: usize,
 }
@@ -75,6 +82,7 @@ impl Program {
                 .as_bytes()
                 .ok_or(violation("compiled regex source must be bytes"))?,
             start: self.start,
+            plan: &self.plan,
             minimum: self.minimum,
         })
     }
@@ -126,6 +134,8 @@ impl Program {
             names: parsed.names,
             source,
             start: 0,
+            plan: Plan::default(),
+            plan_storage: None,
             minimum: parsed.nodes.at(parsed.root)?.minimum,
         };
         program.emit(ctx, Op::Fail, 0, 0)?;
@@ -266,7 +276,11 @@ impl Program {
                 }
             }
         }
+        drop(tasks);
+        drop(parsed.nodes);
         program.start = start;
+        (program.plan, program.plan_storage) =
+            Plan::compile(ctx, &program.instructions.data, start)?;
         Ok(program)
     }
 
