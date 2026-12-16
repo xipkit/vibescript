@@ -159,6 +159,19 @@ and keeps its original depth. As the VM puts the path back together from
 the leaf up, it uses the child's previous depth to update the parent's
 maximum depth and the count of children at that maximum.
 
+## In-place compound addition and string concatenation
+
+Compound `+=` extends the existing in-place path beyond untyped non-file
+locals to index/member addresses (`AddressAdd`), instance and namespace
+bindings (`InstanceAdd`, `NamespaceAdd`), host globals (`GlobalAdd`), and
+required-file or host root bindings. Each target borrows the destination slot
+after evaluating the right-hand side and leaves the previous value intact if
+addition, runtime type validation, or depth enforcement fails. `String#concat`
+reuses a uniquely owned receiver buffer directly (and `ConcatStore` moves a
+local, global, or file-local receiver into the slot before appending), while
+leading self-interpolation (`s = "#{s}..."`) appends onto the existing buffer
+via `TextPrefix` and `TextStore` when aliasing and guards allow it.
+
 ## Array loop tails
 
 For a loop whose result is discarded or whose expression returns its
@@ -248,5 +261,6 @@ Steps and tracked bytes stay exact and deterministic, and the portable and SIMD 
 - Declared instance fields skip name searches and per-instance key copies. Slot links preserve first-write order and distinguish absent fields from assigned nil.
 - Literal record reads remove the key-push instruction and its import work, with no change to lookup order or dynamic-boundary checks.
 - Distinct-key hash literals below 16 entries remove duplicate-key scans while retaining per-entry charges, depth checks and exact buffer/header reservations.
+- In-place compound `+=` (index/member, ivar/cvar, global, and file targets), `String#concat`, and leading self-interpolation drop redundant buffer copies and temporary-value steps while retaining growth/capacity charges.
 
 The golden README's counter log records each re-recording.

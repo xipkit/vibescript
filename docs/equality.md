@@ -16,7 +16,13 @@ result = a == a.push(2)
 
 Comparisons charge visited values, string bytes and hash lookups. Within one comparison, `==`, `<=>` and sorting walk each pair of shared arrays or hashes once: a pair reached again along another path reuses its recorded result, so structures built from shared parts compare in time proportional to their distinct pairs rather than their unfolded size. Recorded pairs are charged and reserved against the memory limit, and are released when the comparison finishes. Enum tokens and their temporary lookup cache are reserved before allocation; imports charge metadata independently. Exact step and memory limits, cancellation and uncatchable invocation exhaustion remain enforced.
 
-Array `uniq`, `union`, `difference`, `&` and `-` index their keys in a hash table reserved against the call's memory limit, so they take time and steps proportional to their inputs. Keys hash consistently with equality: numbers by exact value, times by instant and hashes independently of insertion order. Long strings, arrays and large integers hash bounded samples; equal hashes still compare by ordinary equality, and every probe and comparison is charged.
+Array `uniq`, `union`, `difference`, `&` and `-` index their keys in a hash table reserved against the call's memory limit. At the top level, integer and float keys are distinct and NaNs count as one key. Inside a collection, numbers compare by exact value. Times hash by instant. Instances hash by allocation order within their heap, so moving an instance during garbage collection preserves its key.
+
+The initial hash visits up to four levels below each key and divides a budget of 1,024 leaves evenly among the children it visits. It samples both ends of long arrays, strings and large integers. Hash entries combine independently of insertion order. A hash wider than its share of the budget contributes only its kind and size.
+
+When unequal keys share an incomplete sample, the index keeps the first key in place and probes a new location for the next key. For wide records, the first field of the original record supplies a name to look up in each new record. This gives equal records the same probe path even when their fields are reordered. If the field cannot distinguish the keys, or the field probe also collides, the index hashes the full key. The index stores the chosen hash so growth requires no further walks.
+
+Each full walk reuses the content hash of a shared array or hash wherever it recurs in that key. The runtime charges for hashing, probes and equality checks and reserves the traversal stack and memo against the call's memory limit. Equality still decides matches, so actual full-hash collisions can require extra comparisons.
 
 ## Float ordering
 

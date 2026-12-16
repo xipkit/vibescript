@@ -2349,3 +2349,77 @@ fn finding_a_required_file_counts_toward_the_compilations_budget() {
         roots.len()
     );
 }
+
+#[test]
+fn required_file_classes_stay_unproven_and_reject_wrong_class_values() {
+    let files = Files::new();
+    files.write(
+        "nodes.vibe",
+        "\
+class Node
+  @v: int
+  def initialize(@v: int)
+  end
+  def v -> int
+    @v
+  end
+end
+def make(v: int) -> Node
+  Node.new(v)
+end
+def take(n: Node) -> int
+  n.v
+end
+",
+    );
+    let engine = files.engine();
+    // Valid call with the required file's own `Node` succeeds.
+    let ok_script = engine
+        .compile("m = require(\"nodes\")\nm.take(m.make(11))\n")
+        .unwrap();
+    assert_eq!(
+        ok_script
+            .run(CallOptions::default())
+            .unwrap()
+            .value
+            .as_int(),
+        Some(11)
+    );
+    // Passing a same-named `Node` declared in the requiring script is refused.
+    let wrong_script = "class Node\n  @v: int\n  def initialize(@v: int)\n  end\nend\n\
+                        m = require(\"nodes\")\nm.take(Node.new(11))\n";
+    let error = engine.compile(wrong_script).err().unwrap();
+    assert_eq!(common::codes(&error), ["V0101"]);
+}
+
+#[test]
+fn repeated_failed_requires_with_exported_enums_do_not_grow_declaration_cache() {
+    let files = Files::new();
+    let mut module = String::new();
+    for i in 0..32 {
+        module.push_str(&format!("enum E{i}\n  A\n  B\nend\n"));
+    }
+    module.push_str("raise \"init failed\"\n");
+    files.write("failing_enums.vibe", &module);
+    let engine = files.engine();
+    let run = |retries: usize| -> usize {
+        let script = engine
+            .compile(&format!(
+                "def run -> int\n  failed = 0\n  for i in 0...{retries}\n    begin\n      require(\"failing_enums\")\n    rescue\n      failed += 1\n    end\n  end\n  failed\nend\n"
+            ))
+            .unwrap();
+        let mut options = CallOptions::default();
+        options.limits.steps = None;
+        options.limits.memory_bytes = Some(1 << 20);
+        let output = script.call("run", &[], options).unwrap();
+        assert_eq!(output.value.as_int(), Some(retries as i64));
+        assert_eq!(output.stats.retained_memory_bytes, 0);
+        output.stats.peak_memory_bytes
+    };
+    let few = run(64);
+    let many = run(256);
+    assert!(
+        many <= few + 8192,
+        "repeated failed requires grew peak memory past GC plateau: 64 retries={few}, 256 retries={many}"
+    );
+}

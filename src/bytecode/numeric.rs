@@ -34,8 +34,8 @@ impl Compiler<'_> {
         Ok(self.emit(Op::AddStore(narrow(slot)?, self.number_pair(a, b))))
     }
 
-    /// Recognizes a left-associated `name = name + e1 + e2 + ...` chain on an
-    /// own uncaptured local outside any local handler when no tail operand
+    /// Recognizes a left-associated `name = name + e1 + e2 + ...` chain on a
+    /// non-file own uncaptured local outside any local handler when no tail operand
     /// (`e2..`) can observe `name`, invoke a block, or jump/unwind locally.
     pub(super) fn chained_add_store<'x>(
         &self,
@@ -45,6 +45,7 @@ impl Compiler<'_> {
     ) -> Result<Option<(&'x Expr, Buffer<AddStep<'x>>)>> {
         if !matches!(left.node, Node::Binary("+", ..))
             || self.handler_depth != 0
+            || self.program.file
             || self.facts.number(rhs).is_some()
             || self.outer_binding(name)?.is_some()
         {

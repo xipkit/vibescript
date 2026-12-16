@@ -4,12 +4,10 @@
 import argparse
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
 
-ROOT = Path(__file__).resolve().parents[1]
-WASMTIME = ROOT / ".cache/toolchains/wasmtime-v48.0.2/wasmtime-v48.0.2-aarch64-macos/wasmtime"
+from wasi_tools import ROOT, WASMTIME
 
 
 def main():

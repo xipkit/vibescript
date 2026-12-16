@@ -65,9 +65,14 @@ enum ReturnTo {
     #[default]
     Stack,
     Address,
+    AddressStore,
     Assigned(Value),
     Local(usize),
+    FileBinding(Value),
     RootBinding(Value),
+    Global(usize),
+    InstanceSlot(Arc<crate::objects::Instance>, u32, bool),
+    NamespaceField(u32),
     Negate,
     Text(Value),
     Output,
@@ -268,7 +273,7 @@ struct Storage {
     discovered: usize,
     handlers: Buffer<handlers::Handler>,
     namespaces: Buffer<crate::namespace::State>,
-    declarations: Buffer<((usize, usize), Value)>,
+    declarations: Buffer<Option<Value>>,
     texts: TextStack,
     iterations: Buffer<Iteration>,
     iteration_pool: iteration::Pool,
@@ -746,16 +751,26 @@ impl Run {
                                         storage,
                                         binding.as_ref(),
                                     )?;
-                                    value = storage.addresses.apply_top(
+                                    let replace_input = match &mutation {
+                                        crate::iteration::Mutation::Replace(replacement) => {
+                                            Some(replacement.clone())
+                                        }
+                                        crate::iteration::Mutation::DeleteKeys(_) => None,
+                                    };
+                                    value = storage.addresses.apply_top_with(
                                         ctx,
                                         address::Bindings {
-                                            recover: !storage.handlers.data.is_empty(),
+                                            recover: handlers::recover(
+                                                &frames.data,
+                                                &storage.handlers.data,
+                                            ),
                                             guard,
                                             locals: &mut storage.locals.data,
                                             globals: &mut storage.globals.data,
                                             bindings: &mut storage.bindings.buffer.data,
                                             namespaces: &mut storage.namespaces.data,
                                         },
+                                        replace_input.as_slice(),
                                         |ctx, receiver| mutation.apply(ctx, receiver, value),
                                     )?;
                                 } else {
@@ -912,6 +927,10 @@ impl Run {
                 Op::Declare(n) => Op::Declare(bound(n)?),
                 Op::Store(n) => Op::Store(bound(n)?),
                 Op::AddStore(n, number) => Op::AddStore(bound(n)?, number),
+                Op::ConcatStore(n, name, count, auto) => {
+                    Op::ConcatStore(bound(n)?, name, count, auto)
+                }
+                Op::TextStore(n) => Op::TextStore(bound(n)?),
                 Op::AddressLocal(n) => Op::AddressLocal(bound(n)?),
                 Op::AddressBound(n, next) => Op::AddressBound(bound(n)?, next),
                 // A required file's own bindings live in its scope rather than in slots.
@@ -1132,6 +1151,67 @@ impl Run {
                     } else {
                         *stack.top_mut()? = value;
                     }
+                }
+                Op::InstanceAdd(slot) => {
+                    let b = stack.pop()?;
+                    let a = stack.pop()?;
+                    let Some(Value(Kind::Instance(instance))) = frame.receiver.clone() else {
+                        return Err(instance_context_error());
+                    };
+                    let proven = function.proven_ivar(program, frame.ip - 1);
+                    if let Some(resolved) =
+                        operators::resolve(program, ctx, &a, "+", (namespace, caller_instance))?
+                    {
+                        let args = Arguments::from_values(ctx, &[b])?;
+                        enter_arguments(
+                            program,
+                            ctx,
+                            frames,
+                            storage,
+                            resolved.call,
+                            args,
+                            stack.data.len(),
+                        )?;
+                        frames.top_mut()?.return_to =
+                            ReturnTo::InstanceSlot(instance, slot, proven);
+                        continue;
+                    }
+                    let a = if proven {
+                        match crate::objects::add_slot(ctx, &instance, slot as usize, a, &b)? {
+                            Ok(updated) => {
+                                storage.addresses.refresh(
+                                    ctx,
+                                    address::Root::Object(instance, slot as usize),
+                                    &updated,
+                                    &[],
+                                )?;
+                                stack.push(ctx, updated)?;
+                                continue;
+                            }
+                            Err(rejected) => rejected,
+                        }
+                    } else {
+                        a
+                    };
+                    let value = ops::binary(ctx, "+", a, b)?;
+                    let value = if proven {
+                        value
+                    } else {
+                        let name = instance
+                            .class()
+                            .field_layout()
+                            .ok_or(violation("field assignment must have a declared layout"))?
+                            .at(slot as usize)?;
+                        normalize_ivar(ctx, frames, storage, &instance, name, value)?
+                    };
+                    storage.addresses.refresh(
+                        ctx,
+                        address::Root::Object(instance.clone(), slot as usize),
+                        &value,
+                        &[],
+                    )?;
+                    crate::objects::set_slot(ctx, &instance, slot as usize, value.clone())?;
+                    stack.push(ctx, value)?;
                 }
                 Op::InitNamespace(module) => {
                     let state = namespaces::state(program, ctx, storage, module as usize)?;
@@ -1458,6 +1538,68 @@ impl Run {
                     )?;
                     namespaces::set(program, ctx, storage, module, name, stack.top()?.clone())?;
                 }
+                Op::NamespaceAdd(name) => {
+                    let b = stack.pop()?;
+                    let a = stack.pop()?;
+                    if let Some(resolved) =
+                        operators::resolve(program, ctx, &a, "+", (namespace, caller_instance))?
+                    {
+                        let args = Arguments::from_values(ctx, &[b])?;
+                        enter_arguments(
+                            program,
+                            ctx,
+                            frames,
+                            storage,
+                            resolved.call,
+                            args,
+                            stack.data.len(),
+                        )?;
+                        frames.top_mut()?.return_to = ReturnTo::NamespaceField(name);
+                        continue;
+                    }
+                    let raw = program.members.at(name as usize)?;
+                    if raw.starts_with('@') && !raw.starts_with("@@") {
+                        let Some(Value(Kind::Instance(instance))) = frame.receiver.clone() else {
+                            return Err(Error::new(
+                                ErrorKind::Name,
+                                "no instance context for ivar",
+                            ));
+                        };
+                        let field = raw
+                            .strip_prefix('@')
+                            .ok_or(violation("instance variable must start with @"))?;
+                        let proven = function.proven_ivar(program, frame.ip - 1);
+                        let a = if proven {
+                            match crate::objects::add_named(ctx, &instance, field, a, &b)? {
+                                Ok((slot, updated)) => {
+                                    storage.addresses.refresh(
+                                        ctx,
+                                        address::Root::Object(instance, slot),
+                                        &updated,
+                                        &[],
+                                    )?;
+                                    stack.push(ctx, updated)?;
+                                    continue;
+                                }
+                                Err(rejected) => rejected,
+                            }
+                        } else {
+                            a
+                        };
+                        let value = ops::binary(ctx, "+", a, b)?;
+                        let value = if proven {
+                            value
+                        } else {
+                            normalize_ivar(ctx, frames, storage, &instance, field, value)?
+                        };
+                        set_ivar(ctx, storage, &instance, field, &value)?;
+                        stack.push(ctx, value)?;
+                        continue;
+                    }
+                    let (module, var_name) = namespaces::variable_name(namespace, raw, true)?;
+                    let value = namespaces::add(program, ctx, storage, module, var_name, a, b)?;
+                    stack.push(ctx, value)?;
+                }
                 Op::StoreDeclaration(index) => {
                     if !program.file
                         && requires::contains(
@@ -1484,20 +1626,8 @@ impl Run {
                         )?;
                         continue;
                     }
-                    let mut found = false;
-                    for (key, value) in &mut storage.declarations.data {
-                        ctx.charge(1)?;
-                        if *key == (program.index, index as usize) {
-                            *value = stack.top()?.clone();
-                            found = true;
-                            break;
-                        }
-                    }
-                    if !found {
-                        storage
-                            .declarations
-                            .push(ctx, ((program.index, index as usize), stack.top()?.clone()))?;
-                    }
+                    let value = stack.top()?.clone();
+                    cache_declaration(program, ctx, storage, index as usize, value)?;
                 }
                 Op::Integer(n, radix) => {
                     let text = program
@@ -1545,6 +1675,26 @@ impl Run {
                 }
                 Op::Nil => stack.push(ctx, Value::nil())?,
                 Op::TextStart => storage.texts.start(ctx)?,
+                Op::TextPrefix => {
+                    storage.texts.start(ctx)?;
+                    if !matches!(stack.top()?.0, Kind::Bytes(_)) {
+                        let value = std::mem::take(stack.top_mut()?);
+                        if let Some(call) = operators::string(ctx, &value)? {
+                            enter_arguments(
+                                program,
+                                ctx,
+                                frames,
+                                storage,
+                                call,
+                                Arguments::empty(),
+                                stack.data.len(),
+                            )?;
+                            frames.top_mut()?.return_to = ReturnTo::Text(value);
+                            continue;
+                        }
+                        crate::text::append(ctx, &value, storage.texts.top_mut()?)?;
+                    }
+                }
                 Op::TextPart => {
                     let value = stack.pop()?;
                     if let Some(call) = operators::string(ctx, &value)? {
@@ -1564,6 +1714,22 @@ impl Run {
                 }
                 Op::TextEnd(symbol) => {
                     let value = storage.texts.finish(ctx, symbol)?;
+                    stack.push(ctx, value)?;
+                }
+                Op::TextStore(n) => {
+                    let suffix = stack.pop()?;
+                    let prefix = stack.pop()?;
+                    let value = if matches!(prefix.0, Kind::Nil) {
+                        store_binding(
+                            program, ctx, storage, n as usize, file_local, root_local, &suffix,
+                        )?;
+                        suffix
+                    } else {
+                        add_binding(
+                            program, ctx, storage, n as usize, file_local, root_local, prefix,
+                            suffix,
+                        )?
+                    };
                     stack.push(ctx, value)?;
                 }
                 Op::Load(n) => {
@@ -1786,37 +1952,29 @@ impl Run {
                     stack.push(ctx, value)?;
                 }
                 Op::StoreGlobal(index) => {
-                    if !program.file
-                        && requires::contains(
-                            ctx,
-                            storage,
-                            program.globals.at(index as usize)?.0.name(),
-                        )?
+                    store_global(program, ctx, storage, index as usize, stack.top()?)?;
+                }
+                Op::GlobalAdd(index) => {
+                    let b = stack.pop()?;
+                    let a = stack.pop()?;
+                    if let Some(resolved) =
+                        operators::resolve(program, ctx, &a, "+", (namespace, caller_instance))?
                     {
-                        requires::set(
-                            ctx,
-                            storage,
-                            program.globals.at(index as usize)?.0.name(),
-                            stack.top()?,
-                        )?;
-                        continue;
-                    }
-                    if file_bindings::environment(program).is_some() {
-                        file_bindings::set(
+                        let args = Arguments::from_values(ctx, &[b])?;
+                        enter_arguments(
                             program,
                             ctx,
+                            frames,
                             storage,
-                            program.globals.at(index as usize)?.0.name(),
-                            stack.top()?,
+                            resolved.call,
+                            args,
+                            stack.data.len(),
                         )?;
+                        frames.top_mut()?.return_to = ReturnTo::Global(index as usize);
                         continue;
                     }
-                    let index = program.global_base + index as usize;
-                    let value = stack.top()?;
-                    storage
-                        .addresses
-                        .refresh(ctx, address::Root::Global(index), value, &[])?;
-                    *storage.globals.at_mut(index)? = Some(value.clone());
+                    let value = add_global(program, ctx, storage, index as usize, a, b)?;
+                    stack.push(ctx, value)?;
                 }
                 Op::ResolveGlobalCall(index) => {
                     let value = global_value(program, ctx, storage, index as usize)?;
@@ -1977,9 +2135,9 @@ impl Run {
                 Op::Shadow(slot) => {
                     *storage.locals.at_mut(frame.local_base() + slot as usize)? = Some(Value::nil())
                 }
-                Op::BlockArg(index, autosplat) => {
-                    let value = block_arg(frame, stack, index as usize, autosplat)?.cloned();
-                    stack.push(ctx, value.unwrap_or_default())?;
+                Op::BlockArg(index, autosplat, last) => {
+                    let value = block_arg(frame, stack, index as usize, autosplat, last)?;
+                    stack.push(ctx, value)?;
                 }
                 Op::Attach(function) => {
                     storage.arguments.top_mut()?.block =
@@ -2067,6 +2225,7 @@ impl Run {
                     let a = stack.pop()?;
                     // An immediate sum cannot fail part way, so the slot is written once.
                     if root_local.is_none()
+                        && file_local.is_none()
                         && let Some(value) = ops::immediate(ctx, Operator::Add, &a, &b)?
                     {
                         storage.addresses.refresh(ctx, n as usize, &value, &[])?;
@@ -2087,21 +2246,59 @@ impl Run {
                             args,
                             stack.data.len(),
                         )?;
-                        frames.top_mut()?.return_to = if let Some(name) = root_local {
-                            ReturnTo::RootBinding(ctx.bytes(name.as_bytes())?)
-                        } else {
-                            ReturnTo::Local(n as usize)
-                        };
+                        frames.top_mut()?.return_to =
+                            binding_return_to(ctx, file_local, root_local, n as usize)?;
                         continue;
                     }
-                    let value = if let Some(name) = root_local {
-                        let value = ops::binary(ctx, "+", a, b)?;
-                        requires::set(ctx, storage, name, &value)?;
-                        value
-                    } else {
-                        add_local(ctx, storage, n as usize, a, b)?
-                    };
+                    let value = add_binding(
+                        program, ctx, storage, n as usize, file_local, root_local, a, b,
+                    )?;
                     stack.push(ctx, value)?;
+                }
+                Op::ConcatStore(n, name, count, auto) => {
+                    let base = stack.data.len() - count as usize - 1;
+                    if matches!(stack.at(base)?.0, Kind::Bytes(_)) {
+                        let (head, tail) = stack
+                            .data
+                            .get_mut(base..)
+                            .and_then(<[_]>::split_first_mut)
+                            .ok_or(violation("concat operands must remain on the stack"))?;
+                        let a = std::mem::take(head);
+                        let updated = concat_binding(
+                            program, ctx, storage, n as usize, file_local, root_local, a, tail,
+                        )?;
+                        stack.data.truncate(base);
+                        stack.push(ctx, updated)?;
+                    } else {
+                        let site = crate::bytecode::CallSite {
+                            name,
+                            method: None,
+                            iteration: None,
+                            auto,
+                            scope: false,
+                        };
+                        method(
+                            program,
+                            ctx,
+                            frames,
+                            storage,
+                            stack,
+                            site,
+                            count as usize,
+                            (namespace, caller_instance),
+                        )?;
+                        if frames.data.len() > current + 1 {
+                            frames.top_mut()?.return_to =
+                                binding_return_to(ctx, file_local, root_local, n as usize)?;
+                            continue;
+                        }
+                        let value = stack.pop()?;
+                        crate::exports::check(ctx, &value)?;
+                        store_binding(
+                            program, ctx, storage, n as usize, file_local, root_local, &value,
+                        )?;
+                        stack.push(ctx, value)?;
+                    }
                 }
                 Op::Shovel(site, last) => {
                     let value = stack.pop()?;
@@ -2147,26 +2344,27 @@ impl Run {
                         storage,
                         binding.as_ref(),
                     )?;
-                    let result = storage.addresses.apply_top(
+                    let result = storage.addresses.apply_top_with(
                         ctx,
                         address::Bindings {
-                            recover: !storage.handlers.data.is_empty(),
+                            recover: handlers::recover(&frames.data, &storage.handlers.data),
                             guard,
                             locals: &mut storage.locals.data,
                             globals: &mut storage.globals.data,
                             bindings: &mut storage.bindings.buffer.data,
                             namespaces: &mut storage.namespaces.data,
                         },
+                        std::slice::from_ref(&value),
                         |ctx, receiver| {
                             let args = std::slice::from_ref(&value);
                             if let Some(remaining) = remaining {
-                                let result = receiver.push_loop(ctx, args, remaining)?;
-                                return Ok((result.clone(), result));
+                                receiver.push_loop(ctx, args, remaining)?;
+                                return Ok(receiver.clone());
                             }
                             match members::direct::update(ctx, site.method, "push", receiver, args)
                             {
-                                Ok(result) => result,
-                                Err(receiver) => members::call(ctx, site, "push", receiver, args),
+                                Some(result) => result,
+                                None => members::call(ctx, site, "push", receiver, args),
                             }
                         },
                     )?;
@@ -2331,7 +2529,8 @@ impl Run {
                         )?;
                         storage.addresses.push(ctx, address)?;
                     } else {
-                        let (_, value) = members::call(ctx, site, name, receiver_value, &[])?;
+                        let mut receiver_value = receiver_value;
+                        let value = members::call(ctx, site, name, &mut receiver_value, &[])?;
                         storage.addresses.push(ctx, Address::new(None, value))?;
                     }
                 }
@@ -2457,8 +2656,8 @@ impl Run {
                         storage.addresses.index_top(ctx, &[key])?;
                     } else {
                         if !crate::bytecode::mutating_member(name) {
-                            let receiver = storage.addresses.pop_value()?;
-                            let (_, value) = members::call(ctx, site, name, receiver, &[])?;
+                            let mut receiver = storage.addresses.pop_value()?;
+                            let value = members::call(ctx, site, name, &mut receiver, &[])?;
                             storage.addresses.push(ctx, Address::new(None, value))?;
                             continue;
                         }
@@ -2478,7 +2677,7 @@ impl Run {
                         let value = storage.addresses.apply_top(
                             ctx,
                             address::Bindings {
-                                recover: !storage.handlers.data.is_empty(),
+                                recover: handlers::recover(&frames.data, &storage.handlers.data),
                                 guard,
                                 locals: &mut storage.locals.data,
                                 globals: &mut storage.globals.data,
@@ -2549,8 +2748,8 @@ impl Run {
                             }
                         }
                         let address = storage.addresses.top()?;
-                        let (_, value) =
-                            members::call(ctx, site, name, address.value.clone(), &[])?;
+                        let mut receiver = address.value.clone();
+                        let value = members::call(ctx, site, name, &mut receiver, &[])?;
                         stack.push(ctx, value)?;
                     }
                 }
@@ -2587,121 +2786,81 @@ impl Run {
                 }
                 Op::AddressStore => {
                     let value = stack.pop()?;
-                    let top = storage.addresses.top()?;
-                    if top.member_target
-                        && matches!(top.value.0, Kind::Namespace(_) | Kind::Instance(_))
+                    address_store_value(
+                        program,
+                        ctx,
+                        frames,
+                        stack,
+                        storage,
+                        namespace,
+                        caller_instance,
+                        value,
+                    )?;
+                }
+                Op::AddressAdd => {
+                    let b = stack.pop()?;
+                    let a = stack.pop()?;
+                    if let Some(resolved) =
+                        operators::resolve(program, ctx, &a, "+", (namespace, caller_instance))?
                     {
-                        let (receiver, name_value) = storage.addresses.pop_member_target()?;
-                        let name = requires::binding_name(&name_value)?;
-                        if let Some(function) = namespaces::setter(
-                            program,
-                            ctx,
-                            storage,
-                            &receiver,
-                            name,
-                            namespace,
-                            caller_instance,
-                        )? {
-                            let args = Arguments::from_values(ctx, std::slice::from_ref(&value))?;
-                            enter_arguments(
-                                program,
-                                ctx,
-                                frames,
-                                storage,
-                                function,
-                                args,
-                                stack.data.len(),
-                            )?;
-                            frames.top_mut()?.return_to = ReturnTo::Assigned(value);
-                            continue;
-                        }
-                        match &receiver.0 {
-                            Kind::Instance(instance) => {
-                                set_ivar(ctx, storage, instance, name, &value)?
-                            }
-                            Kind::Namespace(namespace) => {
-                                let owner = programs::namespace(ctx, storage, namespace)?;
-                                namespaces::set(
-                                    &owner,
-                                    ctx,
-                                    storage,
-                                    namespace.definition.index,
-                                    name,
-                                    value.clone(),
-                                )?;
-                            }
-                            _ => {
-                                return Err(crate::checked::internal(
-                                    "assignment receiver must be a class or instance",
-                                ));
-                            }
-                        }
-                        stack.push(ctx, value)?;
-                        continue;
-                    }
-                    // Capability objects expose declared data through dot access;
-                    // ordinary hashes still require an index.
-                    if top.member_target && !matches!(&top.value.0, Kind::Hash(hash) if hash.object)
-                    {
-                        let kind = top.value.type_name();
-                        storage.addresses.discard()?;
-                        return Err(Error::new(
-                            ErrorKind::Type,
-                            format!("cannot assign to {kind}"),
-                        ));
-                    }
-                    if matches!(top.value.0, Kind::Instance(_)) {
-                        let call = operators::index(
-                            program,
-                            ctx,
-                            &top.value,
-                            "[]=",
-                            (namespace, caller_instance),
-                        )?;
-                        let selectors = storage.addresses.top_selectors()?;
-                        let mut args = Arguments::empty();
-                        args.positional = Buffer::with_capacity(ctx, selectors.len() + 1)?;
-                        args.positional.extend(ctx, selectors)?;
-                        args.positional.push(ctx, value.clone())?;
-                        storage.addresses.discard()?;
+                        let args = Arguments::from_values(ctx, &[b])?;
                         enter_arguments(
                             program,
                             ctx,
                             frames,
                             storage,
-                            call,
+                            resolved.call,
                             args,
                             stack.data.len(),
                         )?;
-                        frames.top_mut()?.return_to = ReturnTo::Assigned(value);
+                        frames.top_mut()?.return_to = ReturnTo::AddressStore;
                         continue;
                     }
-                    let binding = top_object_binding(storage)?;
-                    let guard_program = programs::address_object(
-                        ctx,
-                        storage,
-                        binding.as_ref().map(|(i, _, _)| i),
-                    )?;
-                    let guard = address_guard(
-                        guard_program.as_deref(),
-                        ctx,
-                        frames,
-                        storage,
-                        binding.as_ref(),
-                    )?;
-                    let value = storage.addresses.assign_top(
-                        ctx,
-                        address::Bindings {
-                            recover: !storage.handlers.data.is_empty(),
-                            guard,
-                            locals: &mut storage.locals.data,
-                            globals: &mut storage.globals.data,
-                            bindings: &mut storage.bindings.buffer.data,
-                            namespaces: &mut storage.namespaces.data,
-                        },
-                        value,
-                    )?;
-                    stack.push(ctx, value)?;
+                    let top = storage.addresses.top()?;
+                    if (top.member_target
+                        && !matches!(&top.value.0, Kind::Hash(hash) if hash.object))
+                        || (!top.member_target && matches!(top.value.0, Kind::Instance(_)))
+                    {
+                        let value = ops::binary(ctx, "+", a, b)?;
+                        address_store_value(
+                            program,
+                            ctx,
+                            frames,
+                            stack,
+                            storage,
+                            namespace,
+                            caller_instance,
+                            value,
+                        )?;
+                    } else {
+                        let binding = top_object_binding(storage)?;
+                        let guard_program = programs::address_object(
+                            ctx,
+                            storage,
+                            binding.as_ref().map(|(i, _, _)| i),
+                        )?;
+                        let guard = address_guard(
+                            guard_program.as_deref(),
+                            ctx,
+                            frames,
+                            storage,
+                            binding.as_ref(),
+                        )?;
+                        let value = storage.addresses.add_top(
+                            ctx,
+                            address::Bindings {
+                                recover: handlers::recover(&frames.data, &storage.handlers.data),
+                                guard,
+                                locals: &mut storage.locals.data,
+                                globals: &mut storage.globals.data,
+                                bindings: &mut storage.bindings.buffer.data,
+                                namespaces: &mut storage.namespaces.data,
+                            },
+                            a,
+                            b,
+                        )?;
+                        stack.push(ctx, value)?;
+                    }
                 }
                 Op::AddressDrop => {
                     storage.addresses.discard()?;
@@ -2840,22 +2999,23 @@ impl Run {
                         storage,
                         binding.as_ref(),
                     )?;
-                    let value = storage.addresses.apply_top(
+                    let value = storage.addresses.apply_top_with(
                         ctx,
                         address::Bindings {
-                            recover: !storage.handlers.data.is_empty(),
+                            recover: handlers::recover(&frames.data, &storage.handlers.data),
                             guard,
                             locals: &mut storage.locals.data,
                             globals: &mut storage.globals.data,
                             bindings: &mut storage.bindings.buffer.data,
                             namespaces: &mut storage.namespaces.data,
                         },
+                        stack.tail(base)?,
                         |ctx, receiver| {
                             let name = program.members.at(site.name as usize)?;
                             let args = stack.tail(base)?;
                             match members::direct::update(ctx, site.method, name, receiver, args) {
-                                Ok(result) => result,
-                                Err(receiver) => members::call(ctx, site, name, receiver, args),
+                                Some(result) => result,
+                                None => members::call(ctx, site, name, receiver, args),
                             }
                         },
                     )?;
@@ -3661,7 +3821,7 @@ fn method(
     (namespace, caller_instance): (Option<usize>, bool),
 ) -> Result<()> {
     let base = stack.data.len() - n - 1;
-    let root = std::mem::take(stack.at_mut(base)?);
+    let mut root = std::mem::take(stack.at_mut(base)?);
     if let Some(method) =
         capabilities::member(ctx, site, program.members.at(site.name as usize)?, &root)?
     {
@@ -3747,11 +3907,11 @@ fn method(
             }
         }
     }
-    let (_, value) = members::call(
+    let value = members::call(
         ctx,
         site,
         program.members.at(site.name as usize)?,
-        root,
+        &mut root,
         stack.tail(base + 1)?,
     )?;
     stack.data.truncate(base);
@@ -4068,11 +4228,21 @@ fn prepare_type<'a>(
     (ty, context): (usize, crate::types::Context<'_>),
 ) -> Result<crate::types::Prepared<'a>> {
     let mut failed = None;
-    let prepared = crate::types::prepare(ctx, program.types.at(ty)?, |ctx, name| {
-        resolve_type(program, ctx, frames, storage, lexical, name, false).inspect_err(|_| {
-            failed = Some(name.to_owned());
-        })
-    });
+    let nominal_scope = program
+        .environment
+        .as_ref()
+        .map_or(0, |environment| environment.nominal_scope());
+    let prepared = crate::types::prepare_in_program(
+        ctx,
+        program.types.at(ty)?,
+        &program.namespaces,
+        nominal_scope,
+        |ctx, name| {
+            resolve_type(program, ctx, frames, storage, lexical, name, false).inspect_err(|_| {
+                failed = Some(name.to_owned());
+            })
+        },
+    );
     match (prepared, failed) {
         (Err(error), Some(name)) => Err(crate::types::host_resolution(ctx, context, &name, error)?),
         (prepared, _) => prepared,
@@ -4109,9 +4279,17 @@ fn address_guard<'a>(
     let Some(ty) = property_type(program, ctx, instance, name)? else {
         return Ok(None);
     };
-    crate::types::prepare(ctx, program.types.at(ty)?, |ctx, name| {
-        resolve_type(program, ctx, frames, storage, None, name, false)
-    })
+    let nominal_scope = program
+        .environment
+        .as_ref()
+        .map_or(0, |environment| environment.nominal_scope());
+    crate::types::prepare_in_program(
+        ctx,
+        program.types.at(ty)?,
+        &program.namespaces,
+        nominal_scope,
+        |ctx, name| resolve_type(program, ctx, frames, storage, None, name, false),
+    )
     .map(Some)
 }
 
@@ -4125,8 +4303,17 @@ fn add_local(
     a: Value,
     b: Value,
 ) -> Result<Value> {
+    let pending = storage.addresses.len();
+    let targets_slot = storage.addresses.has_local_root(slot);
     let local = storage.locals.at_mut(slot)?;
-    if let Some(current) = local
+    let compatible = match (&a.0, &b.0) {
+        (Kind::Array(_), Kind::Array(_)) => true,
+        (Kind::Bytes(_), Kind::Bytes(_)) => true,
+        _ => pending == 0,
+    };
+    if !targets_slot
+        && compatible
+        && let Some(current) = local
         && match (&current.0, &a.0) {
             (Kind::Array(current), Kind::Array(left)) => Arc::ptr_eq(current, left),
             (Kind::Bytes(current), Kind::Bytes(left)) => {
@@ -4135,15 +4322,299 @@ fn add_local(
             _ => false,
         }
     {
+        for _ in 0..pending {
+            ctx.charge(1)?;
+        }
         drop(a);
         ops::add(ctx, current, &b)?;
-        storage.addresses.refresh(ctx, slot, current, &[])?;
         return Ok(current.clone());
     }
     let value = ops::binary(ctx, "+", a, b)?;
     storage.addresses.refresh(ctx, slot, &value, &[])?;
     *local = Some(value.clone());
     Ok(value)
+}
+
+fn concat_local(
+    ctx: &mut CallContext,
+    storage: &mut Storage,
+    slot: usize,
+    a: Value,
+    args: &[Value],
+) -> Result<Value> {
+    let local = storage.locals.at_mut(slot)?;
+    let mut a = if let Some(current) = local {
+        match crate::text::basic::concat_slot(ctx, current, a, args)? {
+            Ok(updated) => {
+                storage.addresses.refresh(ctx, slot, &updated, &[])?;
+                return Ok(updated);
+            }
+            Err(rejected) => rejected,
+        }
+    } else {
+        a
+    };
+    let value = crate::text::basic::concat_in_place(ctx, &mut a, args)?;
+    storage.addresses.refresh(ctx, slot, &value, &[])?;
+    *local = Some(value.clone());
+    Ok(value)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_binding(
+    program: &Program,
+    ctx: &mut CallContext,
+    storage: &mut Storage,
+    slot: usize,
+    file_local: Option<&str>,
+    root_local: Option<&str>,
+    a: Value,
+    b: Value,
+) -> Result<Value> {
+    if let Some(name) = file_local {
+        file_bindings::add(program, ctx, storage, name, a, b)
+    } else if let Some(name) = root_local {
+        requires::add(ctx, storage, name, a, b)
+    } else {
+        add_local(ctx, storage, slot, a, b)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn concat_binding(
+    program: &Program,
+    ctx: &mut CallContext,
+    storage: &mut Storage,
+    slot: usize,
+    file_local: Option<&str>,
+    root_local: Option<&str>,
+    a: Value,
+    args: &[Value],
+) -> Result<Value> {
+    if let Some(name) = file_local {
+        file_bindings::concat(program, ctx, storage, name, a, args)
+    } else if let Some(name) = root_local {
+        requires::concat(ctx, storage, name, a, args)
+    } else {
+        concat_local(ctx, storage, slot, a, args)
+    }
+}
+
+fn store_binding(
+    program: &Program,
+    ctx: &mut CallContext,
+    storage: &mut Storage,
+    slot: usize,
+    file_local: Option<&str>,
+    root_local: Option<&str>,
+    value: &Value,
+) -> Result<()> {
+    if let Some(name) = file_local {
+        file_bindings::set(program, ctx, storage, name, value)
+    } else if let Some(name) = root_local {
+        requires::set(ctx, storage, name, value)
+    } else {
+        storage.addresses.refresh(ctx, slot, value, &[])?;
+        *storage.locals.at_mut(slot)? = Some(value.clone());
+        Ok(())
+    }
+}
+
+fn binding_return_to(
+    ctx: &mut CallContext,
+    file_local: Option<&str>,
+    root_local: Option<&str>,
+    slot: usize,
+) -> Result<ReturnTo> {
+    if let Some(name) = file_local {
+        Ok(ReturnTo::FileBinding(ctx.bytes(name.as_bytes())?))
+    } else if let Some(name) = root_local {
+        Ok(ReturnTo::RootBinding(ctx.bytes(name.as_bytes())?))
+    } else {
+        Ok(ReturnTo::Local(slot))
+    }
+}
+
+fn store_global(
+    program: &Program,
+    ctx: &mut CallContext,
+    storage: &mut Storage,
+    index: usize,
+    value: &Value,
+) -> Result<()> {
+    if !program.file && requires::contains(ctx, storage, program.globals.at(index)?.0.name())? {
+        return requires::set(ctx, storage, program.globals.at(index)?.0.name(), value);
+    }
+    if file_bindings::environment(program).is_some() {
+        return file_bindings::set(
+            program,
+            ctx,
+            storage,
+            program.globals.at(index)?.0.name(),
+            value,
+        );
+    }
+    let slot = program.global_base + index;
+    storage
+        .addresses
+        .refresh(ctx, address::Root::Global(slot), value, &[])?;
+    *storage.globals.at_mut(slot)? = Some(value.clone());
+    Ok(())
+}
+
+fn add_global(
+    program: &Program,
+    ctx: &mut CallContext,
+    storage: &mut Storage,
+    index: usize,
+    a: Value,
+    b: Value,
+) -> Result<Value> {
+    if !program.file && requires::contains(ctx, storage, program.globals.at(index)?.0.name())? {
+        return requires::add(ctx, storage, program.globals.at(index)?.0.name(), a, b);
+    }
+    if file_bindings::environment(program).is_some() {
+        return file_bindings::add(
+            program,
+            ctx,
+            storage,
+            program.globals.at(index)?.0.name(),
+            a,
+            b,
+        );
+    }
+    let slot = program.global_base + index;
+    let a = if let Some(current) = storage.globals.at_mut(slot)? {
+        match ops::add_slot(ctx, current, a, &b, None)? {
+            Ok(_) => {
+                let updated = current.clone();
+                storage
+                    .addresses
+                    .refresh(ctx, address::Root::Global(slot), &updated, &[])?;
+                return Ok(updated);
+            }
+            Err(rejected) => rejected,
+        }
+    } else {
+        a
+    };
+    let value = ops::binary(ctx, "+", a, b)?;
+    storage
+        .addresses
+        .refresh(ctx, address::Root::Global(slot), &value, &[])?;
+    *storage.globals.at_mut(slot)? = Some(value.clone());
+    Ok(value)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn address_store_value(
+    program: &Program,
+    ctx: &mut CallContext,
+    frames: &mut Buffer<Frame>,
+    stack: &mut Buffer<Value>,
+    storage: &mut Storage,
+    namespace: Option<usize>,
+    caller_instance: bool,
+    value: Value,
+) -> Result<()> {
+    let top = storage.addresses.top()?;
+    if top.member_target && matches!(top.value.0, Kind::Namespace(_) | Kind::Instance(_)) {
+        let (receiver, name_value) = storage.addresses.pop_member_target()?;
+        let name = requires::binding_name(&name_value)?;
+        if let Some(function) = namespaces::setter(
+            program,
+            ctx,
+            storage,
+            &receiver,
+            name,
+            namespace,
+            caller_instance,
+        )? {
+            let args = Arguments::from_values(ctx, std::slice::from_ref(&value))?;
+            enter_arguments(
+                program,
+                ctx,
+                frames,
+                storage,
+                function,
+                args,
+                stack.data.len(),
+            )?;
+            frames.top_mut()?.return_to = ReturnTo::Assigned(value);
+            return Ok(());
+        }
+        match &receiver.0 {
+            Kind::Instance(instance) => set_ivar(ctx, storage, instance, name, &value)?,
+            Kind::Namespace(namespace) => {
+                let owner = programs::namespace(ctx, storage, namespace)?;
+                namespaces::set(
+                    &owner,
+                    ctx,
+                    storage,
+                    namespace.definition.index,
+                    name,
+                    value.clone(),
+                )?;
+            }
+            _ => {
+                return Err(crate::checked::internal(
+                    "assignment receiver must be a class or instance",
+                ));
+            }
+        }
+        return stack.push(ctx, value);
+    }
+    // Capability objects expose declared data through dot access;
+    // ordinary hashes still require an index.
+    if top.member_target && !matches!(&top.value.0, Kind::Hash(hash) if hash.object) {
+        let kind = top.value.type_name();
+        storage.addresses.discard()?;
+        return Err(Error::new(
+            ErrorKind::Type,
+            format!("cannot assign to {kind}"),
+        ));
+    }
+    if matches!(top.value.0, Kind::Instance(_)) {
+        let call = operators::index(
+            program,
+            ctx,
+            &top.value,
+            "[]=",
+            (namespace, caller_instance),
+        )?;
+        let selectors = storage.addresses.top_selectors()?;
+        let mut args = Arguments::empty();
+        args.positional = Buffer::with_capacity(ctx, selectors.len() + 1)?;
+        args.positional.extend(ctx, selectors)?;
+        args.positional.push(ctx, value.clone())?;
+        storage.addresses.discard()?;
+        enter_arguments(program, ctx, frames, storage, call, args, stack.data.len())?;
+        frames.top_mut()?.return_to = ReturnTo::Assigned(value);
+        return Ok(());
+    }
+    let binding = top_object_binding(storage)?;
+    let guard_program =
+        programs::address_object(ctx, storage, binding.as_ref().map(|(i, _, _)| i))?;
+    let guard = address_guard(
+        guard_program.as_deref(),
+        ctx,
+        frames,
+        storage,
+        binding.as_ref(),
+    )?;
+    let value = storage.addresses.assign_top(
+        ctx,
+        address::Bindings {
+            recover: handlers::recover(&frames.data, &storage.handlers.data),
+            guard,
+            locals: &mut storage.locals.data,
+            globals: &mut storage.globals.data,
+            bindings: &mut storage.bindings.buffer.data,
+            namespaces: &mut storage.namespaces.data,
+        },
+        value,
+    )?;
+    stack.push(ctx, value)
 }
 
 fn normalize_type(
@@ -4192,11 +4663,15 @@ fn resolve_type(
             let mut found = None;
             for (slot, candidate) in function.local_names(&frame.program)?.iter().enumerate() {
                 ctx.charge(1)?;
-                if let Some(value) = storage.locals.at(frame.local_base() + slot)?
-                    && let Some(value) =
+                if let Some(value) = storage.locals.at(frame.local_base() + slot)? {
+                    if member.is_none() && !matches!(value.0, Kind::Enum(_) | Kind::Namespace(_)) {
+                        continue;
+                    }
+                    if let Some(value) =
                         type_candidate(ctx, candidate, value, binding, member, fold, enum_only)?
-                {
-                    merge_type(&mut found, value, binding)?;
+                    {
+                        merge_type(&mut found, value, binding)?;
+                    }
                 }
             }
             if let Some(value) = found {
@@ -4207,87 +4682,180 @@ fn resolve_type(
         let mut found = None;
         let mut declaration = None;
         if let Some(environment) = file_bindings::environment(program) {
-            for (key, value) in crate::objects::bindings(ctx, environment)?.data {
-                let candidate = requires::binding_name(&key)?;
-                if let Some(value) =
-                    type_candidate(ctx, candidate, &value, binding, member, fold, enum_only)?
+            if !fold {
+                if let Some(value) = file_bindings::get(program, ctx, binding)?
+                    && let Some(value) =
+                        type_candidate(ctx, binding, &value, binding, member, false, enum_only)?
                 {
-                    merge_type(&mut found, value, binding)?;
+                    return Ok(value);
                 }
-            }
-            if let Some(value) = found {
-                return Ok(value);
+            } else {
+                for (key, value) in crate::objects::bindings(ctx, environment)?.data {
+                    let candidate = requires::binding_name(&key)?;
+                    if let Some(value) =
+                        type_candidate(ctx, candidate, &value, binding, member, fold, enum_only)?
+                    {
+                        merge_type(&mut found, value, binding)?;
+                    }
+                }
+                if let Some(value) = found {
+                    return Ok(value);
+                }
             }
         }
         globals::types(ctx, storage, binding, fold)?;
         if !storage.bindings.buffer.data.is_empty() {
-            for index in 0..storage.bindings.buffer.data.len() {
+            if !fold {
+                if let Some(index) = storage.bindings.find(ctx, binding.as_bytes())? {
+                    let (key, value) = storage.bindings.buffer.at(index)?;
+                    let candidate = requires::binding_name(key)?;
+                    if let Some(value) =
+                        type_candidate(ctx, candidate, value, binding, member, false, enum_only)?
+                    {
+                        return Ok(value);
+                    }
+                }
+            } else {
+                for index in 0..storage.bindings.buffer.data.len() {
+                    ctx.charge(1)?;
+                    let (key, value) = storage.bindings.buffer.at(index)?;
+                    let candidate = requires::binding_name(key)?;
+                    if let Some(value) =
+                        type_candidate(ctx, candidate, value, binding, member, fold, enum_only)?
+                    {
+                        merge_type(&mut found, value, binding)?;
+                    }
+                }
+                if let Some(value) = found {
+                    return Ok(value);
+                }
+            }
+        }
+        if !fold {
+            if let Some(target) = Global::parse(binding) {
+                for (index, (global, original)) in program.globals.iter().enumerate() {
+                    ctx.charge(1)?;
+                    if *global != target {
+                        continue;
+                    }
+                    let scoped = if file_bindings::environment(program).is_some() {
+                        Some(global_value(program, ctx, storage, index)?)
+                    } else {
+                        None
+                    };
+                    let value = match scoped.as_ref() {
+                        Some(value) => value,
+                        None => storage
+                            .globals
+                            .at(program.global_base + index)?
+                            .as_ref()
+                            .unwrap_or(original),
+                    };
+                    if let Some(value) = type_candidate(
+                        ctx,
+                        global.name(),
+                        value,
+                        binding,
+                        member,
+                        false,
+                        enum_only,
+                    )? {
+                        merge_type(&mut found, value, binding)?;
+                    }
+                    break;
+                }
+            }
+            if let Some(&index) = program.declaration_names.get(binding) {
                 ctx.charge(1)?;
-                let (key, value) = storage.bindings.buffer.at(index)?;
-                let candidate = requires::binding_name(key)?;
+                let value = program.declarations.at(index)?;
+                let name = match &value.0 {
+                    Kind::Enum(enumeration) => Some(enumeration.definition.name.as_str()),
+                    Kind::Namespace(namespace) => Some(namespace.definition.name.as_str()),
+                    _ => None,
+                };
+                if let Some(name) = name {
+                    let scoped = if program.file {
+                        file_bindings::get(program, ctx, name)?
+                    } else {
+                        requires::get(ctx, storage, name)?
+                    };
+                    let cached = if scoped.is_none() {
+                        cached_declaration(program, storage, index)?
+                    } else {
+                        None
+                    };
+                    if found.is_none()
+                        && member.is_none()
+                        && let Some(value) = cached
+                        && matches!(value.0, Kind::Enum(_) | Kind::Namespace(_))
+                    {
+                        return Ok(value.clone());
+                    }
+                    let value = scoped.as_ref().or(cached).unwrap_or(value);
+                    if let Some(value) =
+                        type_candidate(ctx, name, value, binding, member, false, enum_only)?
+                    {
+                        if found.is_none() {
+                            declaration = Some(index);
+                        }
+                        merge_type(&mut found, value, binding)?;
+                    }
+                }
+            }
+        } else {
+            for (index, (global, original)) in program.globals.iter().enumerate() {
+                ctx.charge(1)?;
+                if !type_name_matches(ctx, global.name(), binding, fold)? {
+                    continue;
+                }
+                let scoped = if file_bindings::environment(program).is_some() {
+                    Some(global_value(program, ctx, storage, index)?)
+                } else {
+                    None
+                };
+                let value = match scoped.as_ref() {
+                    Some(value) => value,
+                    None => storage
+                        .globals
+                        .at(program.global_base + index)?
+                        .as_ref()
+                        .unwrap_or(original),
+                };
                 if let Some(value) =
-                    type_candidate(ctx, candidate, value, binding, member, fold, enum_only)?
+                    type_candidate(ctx, global.name(), value, binding, member, fold, enum_only)?
                 {
                     merge_type(&mut found, value, binding)?;
                 }
             }
-            if let Some(value) = found {
-                return Ok(value);
-            }
-        }
-        for (index, (global, original)) in program.globals.iter().enumerate() {
-            ctx.charge(1)?;
-            if !type_name_matches(ctx, global.name(), binding, fold)? {
-                continue;
-            }
-            let scoped = if file_bindings::environment(program).is_some() {
-                Some(global_value(program, ctx, storage, index)?)
-            } else {
-                None
-            };
-            let value = match scoped.as_ref() {
-                Some(value) => value,
-                None => storage
-                    .globals
-                    .at(program.global_base + index)?
-                    .as_ref()
-                    .unwrap_or(original),
-            };
-            if let Some(value) =
-                type_candidate(ctx, global.name(), value, binding, member, fold, enum_only)?
-            {
-                merge_type(&mut found, value, binding)?;
-            }
-        }
-        for (index, value) in program.declarations.iter().enumerate() {
-            ctx.charge(1)?;
-            let name = match &value.0 {
-                Kind::Enum(enumeration) => &enumeration.definition.name,
-                Kind::Namespace(namespace) => &namespace.definition.name,
-                _ => continue,
-            };
-            if !type_name_matches(ctx, name, binding, fold)? {
-                continue;
-            }
-            let scoped = if program.file {
-                file_bindings::get(program, ctx, name)?
-            } else {
-                requires::get(ctx, storage, name)?
-            };
-            let value = scoped.as_ref().unwrap_or_else(|| {
-                storage
-                    .declarations
-                    .data
-                    .iter()
-                    .find(|(slot, _)| *slot == (program.index, index))
-                    .map_or(value, |(_, value)| value)
-            });
-            if let Some(value) = type_candidate(ctx, name, value, binding, member, fold, enum_only)?
-            {
-                if found.is_none() {
-                    declaration = Some(index);
+            for (index, value) in program.declarations.iter().enumerate() {
+                ctx.charge(1)?;
+                let name = match &value.0 {
+                    Kind::Enum(enumeration) => &enumeration.definition.name,
+                    Kind::Namespace(namespace) => &namespace.definition.name,
+                    _ => continue,
+                };
+                if !type_name_matches(ctx, name, binding, fold)? {
+                    continue;
                 }
-                merge_type(&mut found, value, binding)?;
+                let scoped = if program.file {
+                    file_bindings::get(program, ctx, name)?
+                } else {
+                    requires::get(ctx, storage, name)?
+                };
+                let cached = if scoped.is_none() {
+                    cached_declaration(program, storage, index)?
+                } else {
+                    None
+                };
+                let value = scoped.as_ref().or(cached).unwrap_or(value);
+                if let Some(value) =
+                    type_candidate(ctx, name, value, binding, member, fold, enum_only)?
+                {
+                    if found.is_none() {
+                        declaration = Some(index);
+                    }
+                    merge_type(&mut found, value, binding)?;
+                }
             }
         }
         if let Some(value) = found {
@@ -4517,7 +5085,7 @@ fn implicit_read(
                     text,
                 ));
             }
-            let receiver = if let Some(value) = self_value {
+            let mut receiver = if let Some(value) = self_value {
                 value
             } else {
                 namespaces::value(program, ctx, storage, module)?
@@ -4529,7 +5097,7 @@ fn implicit_read(
                 auto: true,
                 scope: false,
             };
-            let (_, value) = members::call(ctx, site, text, receiver, &[])?;
+            let value = members::call(ctx, site, text, &mut receiver, &[])?;
             stack.push(ctx, value)
         }
     }
@@ -4633,6 +5201,46 @@ fn global_index(program: &Program, name: &str) -> Option<usize> {
         .position(|(kind, _)| *kind == namespace)
 }
 
+fn cached_declaration<'a>(
+    program: &Program,
+    storage: &'a Storage,
+    index: usize,
+) -> Access<Option<&'a Value>> {
+    let Some(base) = storage.programs.at(program.index)?.declarations_base() else {
+        return Ok(None);
+    };
+    Ok(storage.declarations.at(base + index)?.as_ref())
+}
+
+fn cache_declaration(
+    program: &Program,
+    ctx: &mut CallContext,
+    storage: &mut Storage,
+    index: usize,
+    value: Value,
+) -> Result<()> {
+    let base = match storage.programs.at(program.index)?.declarations_base() {
+        Some(base) => base,
+        None => {
+            let base = storage.declarations.data.len();
+            storage
+                .declarations
+                .ensure(ctx, base + program.declarations.len())?;
+            storage
+                .declarations
+                .data
+                .resize(base + program.declarations.len(), None);
+            storage
+                .programs
+                .at_mut(program.index)?
+                .set_declarations_base(base)?;
+            base
+        }
+    };
+    *storage.declarations.at_mut(base + index)? = Some(value);
+    Ok(())
+}
+
 fn declaration_value(
     program: &Program,
     ctx: &mut CallContext,
@@ -4658,11 +5266,8 @@ fn declaration_value(
     {
         return Ok(value);
     }
-    for (cached, value) in &storage.declarations.data {
-        ctx.charge(1)?;
-        if *cached == (program.index, index) {
-            return Ok(value.clone());
-        }
+    if let Some(value) = cached_declaration(program, storage, index)? {
+        return Ok(value.clone());
     }
     let value = if let Kind::Namespace(namespace) = &program.declarations.at(index)?.0 {
         namespaces::value(program, ctx, storage, namespace.definition.index)?
@@ -4684,10 +5289,9 @@ fn declaration_value(
             file_bindings::declaration_name(program, index)?,
             &value,
         )?;
+    } else {
+        cache_declaration(program, ctx, storage, index, value.clone())?;
     }
-    storage
-        .declarations
-        .push(ctx, ((program.index, index), value.clone()))?;
     Ok(value)
 }
 
@@ -5543,19 +6147,38 @@ fn visible_top<'a>(frames: &[Frame], stack: &'a Buffer<Value>) -> Access<Option<
 }
 
 /// The argument a block's prologue reads at `index`: from the one argument
-/// when it is an array and the block names several.
-fn block_arg<'a>(
+/// when it is an array and the block names several. When `last` is set, the
+/// prologue is finished reading block arguments, so any extra `Arc` refs held
+/// in the argument slots are moved out or cleared to `nil`.
+fn block_arg(
     frame: &Frame,
-    stack: &'a Buffer<Value>,
+    stack: &mut Buffer<Value>,
     index: usize,
     autosplat: bool,
-) -> Access<Option<&'a Value>> {
-    let args = stack.span(frame.base(), frame.base() + frame.block_args())?;
-    let args = match args {
-        [single] if autosplat => single.as_array().unwrap_or(args),
-        _ => args,
+    last: bool,
+) -> Access<Value> {
+    let args = stack.span_mut(frame.base(), frame.base() + frame.block_args())?;
+    let value = if last {
+        let value = if let [single] = &*args
+            && autosplat
+            && let Some(items) = single.as_array()
+        {
+            items.get(index).map_or_else(Value::nil, simple::copy)
+        } else {
+            args.get_mut(index).map_or_else(Value::nil, std::mem::take)
+        };
+        for slot in args {
+            simple::discard(std::mem::take(slot));
+        }
+        value
+    } else {
+        let view = match &*args {
+            [single] if autosplat => single.as_array().unwrap_or(args),
+            _ => args,
+        };
+        view.get(index).map_or_else(Value::nil, simple::copy)
     };
-    Ok(args.get(index))
+    Ok(value)
 }
 
 fn unwind(

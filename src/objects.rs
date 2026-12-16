@@ -4,9 +4,11 @@ use crate::{
     budget::{Buffer, Charge, MAX_VALUE_DEPTH, Memory},
     checked::{Access, Checked, violation},
     hash::Hash,
+    memo::Memo,
     namespace::Namespace,
     value::Kind,
 };
+use std::num::NonZeroU64;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -16,6 +18,7 @@ mod fields;
 use fields::Fields;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+const MIN_GC_THRESHOLD: usize = 32;
 
 pub(crate) struct Heap {
     owner: Arc<Memory>,
@@ -41,11 +44,14 @@ impl Heap {
     }
 }
 
+pub(crate) type Snapshots = Memo<NonZeroU64, Arc<Instance>>;
+
 struct Data {
     entries: Buffer<Entry>,
     classes: Buffer<Arc<Namespace>>,
-    imports: Buffer<(u64, Arc<Identity>)>,
-    allocations: usize,
+    imports: Memo<NonZeroU64, Arc<Identity>>,
+    next_sequence: u64,
+    next_gc: usize,
     pending: Buffer<usize>,
     /// Container frames for garbage-collection marking. Capacity is reserved
     /// when fields are written so marking never allocates, including during
@@ -142,11 +148,14 @@ impl<'a> MapFrame<'a> {
 
 struct Entry {
     internal: Arc<Instance>,
+    /// The ordinary import to forget when this entry is swept.
+    imported_from: Option<NonZeroU64>,
     fields: Fields,
 }
 
 struct Identity {
-    id: u64,
+    id: NonZeroU64,
+    sequence: u64,
     nominal_scope: u64,
     roots: AtomicUsize,
     marked: AtomicBool,
@@ -210,6 +219,14 @@ impl HeapWatch {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn inspect_slot_for_test(instance: &Arc<Instance>, field: usize) -> Option<Value> {
+    let heap = instance.heap().ok()?;
+    heap.read(|data| Ok(data.fields(instance)?.get(field).cloned()))
+        .ok()
+        .flatten()
+}
+
 /// Watches the invocation heap of `ctx`, if it has one.
 #[cfg(test)]
 #[allow(
@@ -248,6 +265,17 @@ impl std::fmt::Debug for Instance {
 }
 
 impl Instance {
+    /// Identifies the instance across internal and external handles and heap compaction.
+    pub(crate) fn id(&self) -> NonZeroU64 {
+        self.identity.id
+    }
+
+    /// Allocation order within this heap, stable across collection and
+    /// independent of the process-wide IDs used for imports.
+    pub(crate) fn heap_sequence(&self) -> u64 {
+        self.identity.sequence
+    }
+
     /// Identifies a type scope independently of copies of its mutable state.
     pub(crate) fn nominal_scope(&self) -> u64 {
         self.identity.nominal_scope
@@ -320,8 +348,9 @@ fn local(ctx: &mut CallContext) -> Result<Arc<Heap>> {
         data: Actor::new(Data {
             entries: Buffer::empty(),
             classes: Buffer::empty(),
-            imports: Buffer::empty(),
-            allocations: 0,
+            imports: Memo::new(),
+            next_sequence: 0,
+            next_gc: MIN_GC_THRESHOLD,
             pending: Buffer::empty(),
             scratch: Buffer::empty(),
         }),
@@ -365,7 +394,7 @@ fn new_scoped(
     nominal_scope: Option<u64>,
 ) -> Result<Arc<Instance>> {
     let heap = local(ctx)?;
-    if heap.read(|data| Ok(data.allocations >= 32))? {
+    if heap.read(|data| Ok(data.entries.data.len() >= data.next_gc))? {
         collect(ctx, &heap, false)?;
     }
     let imported = (class.environment.is_some() || ctx.snapshot_namespaces.is_some())
@@ -412,7 +441,8 @@ fn new_scoped(
                 .ensure(ctx, needed.max(8).next_power_of_two())?;
         }
         let identity = Arc::new(Identity {
-            id,
+            id: NonZeroU64::new(id).ok_or(violation("zero instance identity"))?,
+            sequence: data.next_sequence,
             nominal_scope: nominal_scope.unwrap_or(id),
             roots: AtomicUsize::new(1),
             marked: AtomicBool::new(false),
@@ -431,8 +461,16 @@ fn new_scoped(
             _header: external_header,
         });
         let fields = Fields::new(internal.class());
-        data.entries.push(ctx, Entry { internal, fields })?;
-        data.allocations += 1;
+        data.entries.push(
+            ctx,
+            Entry {
+                internal,
+                imported_from: None,
+                fields,
+            },
+        )?;
+        // The checked global ID counter advances at least once per allocation.
+        data.next_sequence += 1;
         Ok(external)
     })
 }
@@ -597,6 +635,87 @@ impl Data {
             self.scratch.ensure(ctx, depth.max(8).next_power_of_two())?;
         }
         Ok(())
+    }
+
+    fn has_objects(&mut self, ctx: &mut CallContext, inputs: &[Value]) -> Result<bool> {
+        for input in inputs {
+            if is_object_leaf(input) {
+                return Ok(true);
+            }
+            if !matches!(input.0, Kind::Array(_) | Kind::Hash(_)) {
+                continue;
+            }
+            self.scratch.data.clear();
+            let result = walk_has_objects(input, &mut self.scratch.data, &mut || ctx.charge(1));
+            self.scratch.data.clear();
+            if result? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+fn is_object_leaf(value: &Value) -> bool {
+    match &value.0 {
+        Kind::Instance(_) | Kind::Function(_) => true,
+        Kind::Namespace(namespace) => namespace.environment.is_some(),
+        _ => false,
+    }
+}
+
+fn value_may_contain_objects(value: &Value) -> bool {
+    matches!(value.0, Kind::Array(_) | Kind::Hash(_)) || is_object_leaf(value)
+}
+
+fn walk_has_objects(
+    root: &Value,
+    scratch: &mut Vec<(Value, usize)>,
+    tick: &mut impl FnMut() -> Result<()>,
+) -> Result<bool> {
+    if is_object_leaf(root) {
+        return Ok(true);
+    }
+    if !matches!(root.0, Kind::Array(_) | Kind::Hash(_)) {
+        return Ok(false);
+    }
+    if scratch.len() == scratch.capacity() {
+        return Ok(true);
+    }
+    scratch.push((root.clone(), 0));
+    loop {
+        let Some((container, position)) = scratch.last_mut() else {
+            return Ok(false);
+        };
+        let child = match &container.0 {
+            Kind::Array(array) => array.get(*position),
+            Kind::Hash(hash) => hash.buffer.data.get(*position).map(|(_, value)| value),
+            _ => {
+                return Err(crate::checked::internal(
+                    "object traversal container and output kinds disagree",
+                ));
+            }
+        };
+        let Some(child) = child else {
+            scratch.pop();
+            continue;
+        };
+        *position += 1;
+        tick()?;
+        if is_object_leaf(child) {
+            return Ok(true);
+        }
+        let next = if matches!(child.0, Kind::Array(_) | Kind::Hash(_)) {
+            Some(child.clone())
+        } else {
+            None
+        };
+        if let Some(next) = next {
+            if scratch.len() == scratch.capacity() {
+                return Ok(true);
+            }
+            scratch.push((next, 0));
+        }
     }
 }
 
@@ -803,6 +922,153 @@ pub(crate) fn field_slot(
     heap.read(|data| data.fields(instance)?.find(ctx, instance.class(), name))
 }
 
+pub(crate) struct TakenSlot {
+    kind: fields::TakenField,
+    backup: Option<Value>,
+    scratch_capacity: usize,
+    needs_map: bool,
+}
+
+impl TakenSlot {
+    pub(crate) fn has_backup(&self) -> bool {
+        self.backup.is_some()
+    }
+}
+
+/// Clears a pre-resolved instance field slot for an in-place address update,
+/// validating writability, reserving GC scratch for known inputs, and returning
+/// `None` when moving would require fallible re-mapping on rollback.
+pub(crate) fn take_slot(
+    ctx: &mut CallContext,
+    instance: &Arc<Instance>,
+    field: usize,
+    current: &Value,
+    path_len: usize,
+    inputs: &[Value],
+    rollback: bool,
+) -> Result<Option<TakenSlot>> {
+    let heap = instance.writable_heap(ctx)?;
+    heap.with(|data| {
+        if !data.fields(instance)?.slot_present(field)? {
+            return Ok(None);
+        }
+        let same_as_current = {
+            let previous = data
+                .fields(instance)?
+                .get(field)
+                .ok_or(violation("present field slot must exist"))?;
+            crate::address::same_storage(previous, current) && !is_object_leaf(previous)
+        };
+        let mut inputs_have_objects = false;
+        if rollback && same_as_current {
+            let mut max_input_depth = 0usize;
+            let mut has_container = false;
+            for input in inputs {
+                if is_object_leaf(input) {
+                    return Ok(None);
+                }
+                if matches!(input.0, Kind::Array(_) | Kind::Hash(_)) {
+                    if input.depth() > MAX_VALUE_DEPTH {
+                        return Ok(None);
+                    }
+                    has_container = true;
+                    max_input_depth = max_input_depth.max(input.depth());
+                }
+            }
+            let prev_depth = data
+                .fields(instance)?
+                .get(field)
+                .ok_or(violation("present field slot must exist"))?
+                .depth();
+            let needed_depth = if max_input_depth > 0 {
+                prev_depth
+                    .max(path_len.saturating_add(1).saturating_add(max_input_depth))
+                    .min(MAX_VALUE_DEPTH)
+            } else {
+                prev_depth
+            };
+            data.reserve_scratch(ctx, needed_depth)?;
+            if has_container && data.has_objects(ctx, inputs)? {
+                return Ok(None);
+            }
+        } else if !rollback {
+            inputs_have_objects = inputs.iter().any(value_may_contain_objects);
+        }
+        let scratch_capacity = data.scratch.data.capacity();
+        let (previous, kind) = data.fields_mut(instance)?.take_slot_direct(field)?;
+        let backup = (!same_as_current).then_some(previous);
+        let needs_map = !same_as_current || inputs_have_objects;
+        Ok(Some(TakenSlot {
+            kind,
+            backup,
+            scratch_capacity,
+            needs_map,
+        }))
+    })
+}
+
+/// Restores a slot cleared by [`take_slot`] without allocating or charging steps.
+pub(crate) fn restore_slot(instance: &Arc<Instance>, field: usize, taken: TakenSlot, value: Value) {
+    let Ok(heap) = instance.heap() else {
+        return;
+    };
+    let restored = taken.backup.unwrap_or(value);
+    let Ok(()) = heap.with(|data| {
+        if let Ok(fields) = data.fields_mut(instance) {
+            fields.restore_taken_slot(field, taken.kind, restored);
+        }
+        Ok(())
+    }) else {
+        return;
+    };
+}
+
+/// Performs any fallible internal mapping and scratch reservation needed before
+/// committing `updated` to a slot cleared by [`take_slot`].
+pub(crate) fn prepare_commit(
+    ctx: &mut CallContext,
+    instance: &Arc<Instance>,
+    taken: &TakenSlot,
+    updated: &Value,
+) -> Result<Option<Value>> {
+    if !taken.needs_map && updated.depth() <= taken.scratch_capacity {
+        return Ok(None);
+    }
+    let heap = instance.writable_heap(ctx)?;
+    heap.with(|data| {
+        let mapped = if taken.needs_map {
+            data.map(ctx, &heap, updated, true)?
+        } else {
+            None
+        };
+        let depth = mapped.as_ref().unwrap_or(updated).depth();
+        data.reserve_scratch(ctx, depth)?;
+        Ok(mapped)
+    })
+}
+
+/// Writes the prepared value back to a pre-resolved slot without fallible work.
+pub(crate) fn finish_commit(
+    instance: &Arc<Instance>,
+    field: usize,
+    taken: TakenSlot,
+    value: Value,
+) -> Result<()> {
+    let heap = instance.heap()?;
+    heap.with(|data| {
+        #[cfg(debug_assertions)]
+        if !taken.needs_map {
+            data.scratch.data.clear();
+            let has = walk_has_objects(&value, &mut data.scratch.data, &mut || Ok(()))?;
+            data.scratch.data.clear();
+            debug_assert!(!has, "unmapped object value committed to instance slot");
+        }
+        data.fields_mut(instance)?
+            .write_taken_slot(field, taken.kind, value)
+            .map_err(Into::into)
+    })
+}
+
 pub(crate) fn set_slot(
     ctx: &mut CallContext,
     instance: &Arc<Instance>,
@@ -819,6 +1085,85 @@ pub(crate) fn set_slot(
     })
 }
 
+/// Appends to declared field `slot` in place when `a` still matches its stored
+/// value, mapping array operands across the heap boundary when needed.
+pub(crate) fn add_slot(
+    ctx: &mut CallContext,
+    instance: &Arc<Instance>,
+    slot: usize,
+    a: Value,
+    b: &Value,
+) -> Result<std::result::Result<Value, Value>> {
+    add_in_heap(ctx, instance, a, b, |ctx, fields, a, rhs| {
+        fields.add_slot(ctx, slot, a, rhs)
+    })
+}
+
+/// Appends to named field `name` in place when `a` still matches its stored
+/// value, returning `(field_slot, updated)` on success.
+pub(crate) fn add_named(
+    ctx: &mut CallContext,
+    instance: &Arc<Instance>,
+    name: &str,
+    a: Value,
+    b: &Value,
+) -> Result<std::result::Result<(usize, Value), Value>> {
+    let class = instance.class().clone();
+    add_in_heap(ctx, instance, a, b, |ctx, fields, a, rhs| {
+        fields.add_named(ctx, &class, name, a, rhs)
+    })
+}
+
+/// Concatenates string `args` onto existing named string field `name` in
+/// place when `a` still shares its storage.
+pub(crate) fn concat_named(
+    ctx: &mut CallContext,
+    instance: &Arc<Instance>,
+    name: &str,
+    a: Value,
+    args: &[Value],
+) -> Result<std::result::Result<(usize, Value), Value>> {
+    let heap = instance.writable_heap(ctx)?;
+    let class = instance.class().clone();
+    heap.with(|data| {
+        data.fields_mut(instance)?
+            .concat_named(ctx, &class, name, a, args)
+    })
+}
+
+fn add_in_heap<T>(
+    ctx: &mut CallContext,
+    instance: &Arc<Instance>,
+    a: Value,
+    b: &Value,
+    apply: impl FnOnce(
+        &mut CallContext,
+        &mut Fields,
+        Value,
+        &Value,
+    ) -> Result<std::result::Result<T, Value>>,
+) -> Result<std::result::Result<T, Value>> {
+    let heap = instance.writable_heap(ctx)?;
+    let imported_b = if matches!(a.0, Kind::Array(_)) && matches!(b.0, Kind::Array(_)) {
+        Some(ctx.import(b)?)
+    } else {
+        None
+    };
+    heap.with(|data| {
+        let rhs = if let Some(ref imported) = imported_b {
+            if data.map(ctx, &heap, imported, true)?.is_some() {
+                return Ok(Err(a));
+            }
+            data.reserve_scratch(ctx, a.depth().max(imported.depth()))?;
+            imported
+        } else {
+            b
+        };
+        let fields = data.fields_mut(instance)?;
+        apply(ctx, fields, a, rhs)
+    })
+}
+
 fn import_root(ctx: &mut CallContext, instance: &Arc<Instance>) -> Result<Arc<Instance>> {
     if ctx.snapshot_objects.is_some() {
         return snapshot_root(ctx, instance);
@@ -832,55 +1177,48 @@ fn import_root(ctx: &mut CallContext, instance: &Arc<Instance>) -> Result<Arc<In
         };
     }
     let target = local(ctx)?;
+    ctx.charge(1)?;
     let imported = target.read(|data| {
-        for (from, to) in &data.imports.data {
-            ctx.charge(1)?;
-            if *from == instance.identity.id && to.slot.load(Ordering::Relaxed) != usize::MAX {
-                return data.root(ctx, &target, to).map(Some);
-            }
-        }
-        Ok(None)
+        data.imports
+            .get(instance.id())
+            .map(|identity| data.root(ctx, &target, identity))
+            .transpose()
     })?;
     if let Some(imported) = imported {
         return Ok(imported);
     }
     let result = new_scoped(ctx, instance.class(), Some(instance.nominal_scope()))?;
     target.with(|data| {
+        let slot = result.identity.slot.load(Ordering::Relaxed);
+        let entry = data.entries.at_mut(slot)?;
         data.imports
-            .push(ctx, (instance.identity.id, result.identity.clone()))
+            .insert(ctx, instance.id(), result.identity.clone())?;
+        entry.imported_from = Some(instance.id());
+        Ok(())
     })?;
     queue_import(ctx, instance, result)
 }
 
 fn snapshot_root(ctx: &mut CallContext, instance: &Arc<Instance>) -> Result<Arc<Instance>> {
-    let mut index = 0;
-    while index
-        < ctx
-            .snapshot_objects
-            .as_ref()
-            .ok_or(violation("missing object snapshot memo"))?
-            .data
-            .len()
+    ctx.charge(1)?;
+    if let Some(target) = ctx
+        .snapshot_objects
+        .as_ref()
+        .ok_or(violation("missing object snapshot memo"))?
+        .get(instance.id())
     {
-        ctx.charge(1)?;
-        let (source, target) = ctx
-            .snapshot_objects
-            .as_ref()
-            .ok_or(violation("missing object snapshot memo"))?
-            .at(index)?;
-        // Importing already copied fields and class environments must reuse the
-        // new identities instead of making snapshots of the snapshot itself.
-        if *source == instance.identity.id || target.same(instance) {
-            return Ok(target.clone());
-        }
-        index += 1;
+        return Ok(target.clone());
     }
     let result = new_scoped(ctx, instance.class(), Some(instance.nominal_scope()))?;
     let mut copies = ctx
         .snapshot_objects
         .take()
         .ok_or(violation("missing object snapshot memo"))?;
-    let saved = copies.push(ctx, (instance.identity.id, result.clone()));
+    // Fields and class environments can already refer to the copy. Both
+    // handles must resolve to it before we queue its children.
+    let saved = copies
+        .insert(ctx, instance.id(), result.clone())
+        .and_then(|_| copies.insert(ctx, result.id(), result.clone()));
     ctx.snapshot_objects = Some(copies);
     saved?;
     queue_import(ctx, instance, result)
@@ -953,7 +1291,7 @@ pub(crate) fn cleanup(ctx: &mut CallContext) {
         let limit = ctx.options.limits.memory_bytes;
         let reclaimed = heap.with(|data| {
             let depth = reclaim(data, &mut || Ok(())).ok();
-            data.imports = Buffer::empty();
+            data.imports = Memo::new();
             data.pending = Buffer::empty();
             if depth == Some(0) {
                 data.scratch = Buffer::empty();
@@ -1000,7 +1338,7 @@ fn collect(ctx: &mut CallContext, heap: &Arc<Heap>, shrink: bool) -> Result<()> 
             }
         }
         if shrink {
-            data.imports = Buffer::empty();
+            data.imports = Memo::new();
             data.classes.shrink(ctx)?;
             data.entries.shrink(ctx)?;
             data.pending.shrink(ctx)?;
@@ -1075,6 +1413,10 @@ fn reclaim(data: &mut Data, tick: &mut impl FnMut() -> Result<()>) -> Result<usi
         if entry.internal.identity.marked.load(Ordering::Relaxed) {
             slot += 1;
         } else {
+            if let Some(source) = entry.imported_from {
+                tick()?;
+                data.imports.remove(source)?;
+            }
             let removed = swap_out(&mut data.entries.data, slot)?;
             removed
                 .internal
@@ -1086,10 +1428,13 @@ fn reclaim(data: &mut Data, tick: &mut impl FnMut() -> Result<()>) -> Result<usi
             }
         }
     }
-    data.imports
+    // Amortize the next full scan over as many new entries as survived this one.
+    data.next_gc = data
+        .entries
         .data
-        .retain(|(_, to)| to.slot.load(Ordering::Relaxed) != usize::MAX);
-    data.allocations = 0;
+        .len()
+        .saturating_mul(2)
+        .max(MIN_GC_THRESHOLD);
     Ok(depth)
 }
 

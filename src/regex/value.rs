@@ -1,6 +1,7 @@
 use super::{
     Program, Search,
     parse::Part,
+    plan::Plan,
     program::{Instruction, View},
 };
 use crate::checked::{Access, Checked, violation};
@@ -17,6 +18,7 @@ struct Code {
     instructions: Vec<Instruction>,
     parts: Vec<Part>,
     names: Vec<(usize, usize)>,
+    plan: Plan,
     start: usize,
     minimum: usize,
 }
@@ -49,7 +51,7 @@ pub(crate) struct Regex {
     code: Arc<Code>,
     header: Option<Charge>,
     _metadata: Option<Charge>,
-    _storage: [Option<Charge>; 3],
+    _storage: Option<Charge>,
 }
 
 impl Regex {
@@ -76,9 +78,12 @@ impl Regex {
         let program = Program::compile_limit(ctx, pattern, super::MAX_PATTERN + 8, method)?;
         let header = ctx.reserve(size_of::<Self>() + 2 * size_of::<usize>())?;
         let metadata = ctx.reserve(size_of::<Code>() + 2 * size_of::<usize>())?;
-        let (instructions, a) = program.instructions.into_parts();
+        let (instructions, mut storage) = program.instructions.into_parts();
         let (parts, b) = program.parts.into_parts();
         let (names, c) = program.names.into_parts();
+        Charge::merge(&mut storage, b);
+        Charge::merge(&mut storage, c);
+        Charge::merge(&mut storage, program.plan_storage);
         Ok(Value(Kind::Regex(Arc::new(Self {
             source,
             pattern: program.source,
@@ -88,11 +93,12 @@ impl Regex {
                 parts,
                 names,
                 start: program.start,
+                plan: program.plan,
                 minimum: program.minimum,
             }),
             header,
             _metadata: metadata,
-            _storage: [a, b, c],
+            _storage: storage,
         }))))
     }
 
@@ -108,11 +114,12 @@ impl Regex {
         };
         let header = ctx.reserve(size_of::<Self>() + 2 * size_of::<usize>())?;
         let metadata = ctx.reserve(size_of::<Code>() + 2 * size_of::<usize>())?;
-        let storage = [
-            ctx.reserve(value.code.instructions.capacity() * size_of::<Instruction>())?,
-            ctx.reserve(value.code.parts.capacity() * size_of::<Part>())?,
-            ctx.reserve(value.code.names.capacity() * size_of::<(usize, usize)>())?,
-        ];
+        let storage = ctx.reserve(
+            value.code.instructions.capacity() * size_of::<Instruction>()
+                + value.code.parts.capacity() * size_of::<Part>()
+                + value.code.names.capacity() * size_of::<(usize, usize)>()
+                + value.code.plan.storage_bytes(),
+        )?;
         Ok(Arc::new(Self {
             source,
             pattern,
@@ -144,6 +151,7 @@ impl Regex {
                 .as_bytes()
                 .ok_or(violation("compiled regex pattern must be bytes"))?,
             start: self.code.start,
+            plan: &self.code.plan,
             minimum: self.code.minimum,
         })
     }

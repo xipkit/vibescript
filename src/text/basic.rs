@@ -29,7 +29,7 @@ fn nullary(name: &str, args: &[Value], keywords: bool, block: bool) -> Result<()
 pub(crate) fn call(
     ctx: &mut CallContext,
     name: &str,
-    receiver: &Value,
+    receiver: &mut Value,
     args: &[Value],
     keywords: bool,
     block: bool,
@@ -68,7 +68,7 @@ pub(crate) fn call(
         crate::arguments::between("string.between?", args, keywords, block)?;
     }
     let value = match name {
-        "concat" => concat(ctx, receiver, args)?,
+        "concat" => concat_in_place(ctx, receiver, args)?,
         "index" | "rindex" => super::index::call(ctx, bytes.data(), args, name == "rindex")?,
         "hex" | "oct" => {
             if !args.is_empty() {
@@ -105,7 +105,7 @@ pub(crate) fn call(
     Ok(Some(value))
 }
 
-fn concat(ctx: &mut CallContext, receiver: &Value, args: &[Value]) -> Result<Value> {
+fn concat_total_length(ctx: &mut CallContext, receiver: &Value, args: &[Value]) -> Result<usize> {
     let mut length = receiver.require_bytes()?.len();
     for value in args {
         ctx.charge(1)?;
@@ -120,9 +120,15 @@ fn concat(ctx: &mut CallContext, receiver: &Value, args: &[Value]) -> Result<Val
             None => return ctx.fail(ErrorKind::Memory, "concatenation size overflow"),
         };
     }
-    if length == receiver.require_bytes()?.len() {
-        return Ok(receiver.clone());
-    }
+    Ok(length)
+}
+
+fn concat_copy(
+    ctx: &mut CallContext,
+    receiver: &Value,
+    args: &[Value],
+    length: usize,
+) -> Result<Value> {
     let projected = Bytes::buffered_bytes(length);
     ctx.check_memory(projected)?;
     let mut output = Buffer::with_capacity(ctx, length)?;
@@ -131,6 +137,73 @@ fn concat(ctx: &mut CallContext, receiver: &Value, args: &[Value]) -> Result<Val
         output.extend(ctx, value.require_bytes()?)?;
     }
     Value::from_bytes(ctx, output)
+}
+
+#[cfg(test)]
+fn concat(ctx: &mut CallContext, receiver: &Value, args: &[Value]) -> Result<Value> {
+    let length = concat_total_length(ctx, receiver, args)?;
+    if length == receiver.require_bytes()?.len() {
+        return Ok(receiver.clone());
+    }
+    concat_copy(ctx, receiver, args, length)
+}
+
+/// Appends `args` to `receiver`, reusing `receiver`'s heap buffer in place
+/// when uniquely owned so chained `.concat` and `s = s.concat(...)` avoid
+/// quadratic copying.
+pub(crate) fn concat_in_place(
+    ctx: &mut CallContext,
+    receiver: &mut Value,
+    args: &[Value],
+) -> Result<Value> {
+    let length = concat_total_length(ctx, receiver, args)?;
+    if length == receiver.require_bytes()?.len() {
+        return Ok(receiver.clone());
+    }
+    let appended = try_append_args(ctx, receiver, args)?;
+    if appended {
+        return Ok(std::mem::take(receiver));
+    }
+    concat_copy(ctx, receiver, args, length)
+}
+
+/// Appends string `args` onto `slot` in place when `left` still shares its
+/// `Bytes` storage, returning `Ok(updated)` or `Err(left)` if `slot` changed
+/// or `left` is not a string.
+pub(crate) fn concat_slot(
+    ctx: &mut CallContext,
+    slot: &mut Value,
+    left: Value,
+    args: &[Value],
+) -> Result<std::result::Result<Value, Value>> {
+    if !matches!(left.0, Kind::Bytes(_)) || !crate::address::same_storage(slot, &left) {
+        return Ok(Err(left));
+    }
+    drop(left);
+    let updated = concat_in_place(ctx, slot, args)?;
+    *slot = updated.clone();
+    Ok(Ok(updated))
+}
+
+fn try_append_args(ctx: &mut CallContext, receiver: &mut Value, args: &[Value]) -> Result<bool> {
+    let mut stack: [&[u8]; 8] = [&[]; 8];
+    if let Some(prefix) = stack.get_mut(..args.len()) {
+        for (slot, value) in prefix.iter_mut().zip(args) {
+            *slot = value.require_bytes()?;
+        }
+        let Kind::Bytes(bytes) = &mut receiver.0 else {
+            return Ok(false);
+        };
+        return bytes.try_append_all_in_place(ctx, prefix);
+    }
+    let mut slices = Buffer::with_capacity(ctx, args.len())?;
+    for value in args {
+        slices.data.push(value.require_bytes()?);
+    }
+    let Kind::Bytes(bytes) = &mut receiver.0 else {
+        return Ok(false);
+    };
+    bytes.try_append_all_in_place(ctx, &slices.data)
 }
 
 fn clamp(ctx: &mut CallContext, receiver: &Value, args: &[Value]) -> Result<Value> {
@@ -270,10 +343,10 @@ mod tests {
     #[test]
     fn symbol_conversion_shares_storage_and_imports_keep_independent_charges() {
         let mut origin = CallContext::new(CallOptions::default());
-        let input = origin.bytes(b"heap symbol name\xff\0").unwrap();
+        let mut input = origin.bytes(b"heap symbol name\xff\0").unwrap();
         let baseline = origin.stats().retained_memory_bytes;
         origin.options.limits.memory_bytes = Some(baseline);
-        let symbol = call(&mut origin, "to_sym", &input, &[], false, false)
+        let symbol = call(&mut origin, "to_sym", &mut input, &[], false, false)
             .unwrap()
             .unwrap();
         assert_eq!(symbol.type_name(), "symbol");
@@ -344,5 +417,51 @@ mod tests {
             assert_eq!(ctx.stats().retained_memory_bytes, 0);
             assert_eq!(ctx.checkpoint().unwrap_err().kind, ErrorKind::Steps);
         }
+    }
+
+    #[test]
+    fn concat_in_place_reuses_unique_buffer_and_preserves_on_failure() {
+        let mut ctx = CallContext::new(CallOptions::default());
+        let mut buf = Buffer::with_capacity(&mut ctx, 64).unwrap();
+        buf.extend(&mut ctx, b"prefix buffer value!").unwrap();
+        let mut unique = Value::from_bytes(&mut ctx, buf).unwrap();
+        let ptr = unique.as_bytes().unwrap().as_ptr();
+        let tail = ctx.bytes(b" + tail").unwrap();
+        let out = concat_in_place(&mut ctx, &mut unique, std::slice::from_ref(&tail)).unwrap();
+        assert_eq!(out.as_bytes().unwrap(), b"prefix buffer value! + tail");
+        assert_eq!(out.as_bytes().unwrap().as_ptr(), ptr);
+        assert!(matches!(unique.0, Kind::Nil));
+
+        // Shared alias stops in-place reuse and remains unchanged.
+        let mut aliased = out;
+        let alias = aliased.clone();
+        let copy = concat_in_place(&mut ctx, &mut aliased, &[tail]).unwrap();
+        assert_eq!(alias.as_bytes().unwrap(), b"prefix buffer value! + tail");
+        assert_eq!(
+            copy.as_bytes().unwrap(),
+            b"prefix buffer value! + tail + tail"
+        );
+        assert_ne!(copy.as_bytes().unwrap().as_ptr(), ptr);
+
+        // Type error and mid-append step limit leave the receiver intact.
+        let mut kept = ctx.bytes(b"original string bytes").unwrap();
+        let ok_part = ctx.bytes(b"-a").unwrap();
+        assert_eq!(
+            concat_in_place(&mut ctx, &mut kept, &[ok_part, Value::int(9)])
+                .unwrap_err()
+                .kind,
+            ErrorKind::Type
+        );
+        assert_eq!(kept.as_bytes().unwrap(), b"original string bytes");
+
+        let large = ctx.bytes(&[b'x'; 2 * crate::budget::CHUNK]).unwrap();
+        ctx.options.limits.steps = Some(ctx.stats().steps + 4);
+        assert_eq!(
+            concat_in_place(&mut ctx, &mut kept, &[large])
+                .unwrap_err()
+                .kind,
+            ErrorKind::Steps
+        );
+        assert_eq!(kept.as_bytes().unwrap(), b"original string bytes");
     }
 }

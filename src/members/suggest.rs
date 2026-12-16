@@ -484,10 +484,10 @@ mod tests {
                 auto: true,
                 scope: false,
             };
-            let error =
-                crate::members::call(&mut ctx, site, name, crate::Value::object(fields), &[])
-                    .err()
-                    .unwrap();
+            let mut object = crate::Value::object(fields);
+            let error = crate::members::call(&mut ctx, site, name, &mut object, &[])
+                .err()
+                .unwrap();
             (error, ctx.stats().steps)
         };
         // Looking the name up costs the same steps either way; only ranking

@@ -16,10 +16,10 @@ pub(crate) fn call_keywords(
     ctx: &mut CallContext,
     site: CallSite,
     name: &str,
-    receiver: Value,
+    receiver: &mut Value,
     args: &crate::arguments::Arguments,
-) -> Result<(Value, Value)> {
-    let kind = names::Receiver::of(&receiver);
+) -> Result<Value> {
+    let kind = names::Receiver::of(receiver);
     dispatch_keywords(ctx, site, name, receiver, args)
         .map_err(|error| unknown(ctx, site, kind, name, error))
 }
@@ -28,127 +28,125 @@ fn dispatch_keywords(
     ctx: &mut CallContext,
     site: CallSite,
     name: &str,
-    receiver: Value,
+    receiver: &mut Value,
     args: &crate::arguments::Arguments,
-) -> Result<(Value, Value)> {
+) -> Result<Value> {
     let (keywords, block) = (!args.keywords.buffer.data.is_empty(), args.block.is_some());
     if let Some(value) = conversion::call(
         ctx,
         site,
         name,
-        &receiver,
+        receiver,
         &args.positional.data,
         (keywords, block),
     )? {
-        return Ok((receiver, value));
+        return Ok(value);
     }
     if let Some(value) =
-        crate::shapes::member(ctx, name, &receiver, &args.positional.data, keywords, block)?
+        crate::shapes::member(ctx, name, receiver, &args.positional.data, keywords, block)?
     {
-        return Ok((receiver, value));
+        return Ok(value);
     }
     if let Some(value) = crate::enums::call(
         ctx,
         site,
         name,
-        &receiver,
+        receiver,
         &args.positional.data,
         keywords,
         block,
     )? {
-        return Ok((receiver, value));
+        return Ok(value);
     }
     if let Some(value) = crate::time::member(
         ctx,
         site,
         name,
-        &receiver,
+        receiver,
         &args.positional.data,
         keywords,
         block,
     )? {
-        return Ok((receiver, value));
+        return Ok(value);
     }
     if let Some(value) = crate::money::member(
         ctx,
         site,
         name,
-        &receiver,
+        receiver,
         &args.positional.data,
         keywords,
         block,
     )? {
-        return Ok((receiver, value));
+        return Ok(value);
     }
     if let Some(value) = crate::duration::member(
         ctx,
         site,
         name,
-        &receiver,
+        receiver,
         &args.positional.data,
         keywords,
         block,
     )? {
-        return Ok((receiver, value));
+        return Ok(value);
     }
-    if let Some(value) = field(ctx, site, name, &receiver)? {
-        let result = field_call(
+    if let Some(value) = field(ctx, site, name, receiver)? {
+        return field_call(
             ctx,
             site,
             value,
             &args.positional.data,
             &args.keywords.buffer.data,
             block,
-        )?;
-        return Ok((receiver, result));
+        );
     }
     if let Some(result) =
-        crate::text::basic::call(ctx, name, &receiver, &args.positional.data, keywords, block)?
+        crate::text::basic::call(ctx, name, receiver, &args.positional.data, keywords, block)?
     {
-        return Ok((receiver, result));
+        return Ok(result);
     }
     if let Some(result) =
-        crate::text::inspect::call(ctx, name, &receiver, &args.positional.data, keywords, block)?
+        crate::text::inspect::call(ctx, name, receiver, &args.positional.data, keywords, block)?
     {
-        return Ok((receiver, result));
+        return Ok(result);
     }
     if let Some(result) = crate::text::template::call(
         ctx,
         name,
-        &receiver,
+        receiver,
         &args.positional.data,
         &args.keywords.buffer.data,
     )? {
-        return Ok((receiver, result));
+        return Ok(result);
     }
     if let Some(result) = crate::regex::member(
         ctx,
         name,
-        &receiver,
+        receiver,
         &args.positional.data,
         &args.keywords.buffer.data,
         block,
     )? {
-        return Ok((receiver, result));
+        return Ok(result);
     }
-    if let Some(result) = crate::sets::call(ctx, name, &receiver, &args.positional.data, keywords)?
-    {
-        return Ok((receiver, result));
-    }
-    if let Some(result) =
-        crate::combinatorics::call(ctx, name, &receiver, &args.positional.data, keywords, block)?
-    {
-        return Ok((receiver, result));
+    if let Some(result) = crate::sets::call(ctx, name, receiver, &args.positional.data, keywords)? {
+        return Ok(result);
     }
     if let Some(result) =
-        crate::text::charset::call(ctx, name, &receiver, &args.positional.data, keywords, block)?
+        crate::combinatorics::call(ctx, name, receiver, &args.positional.data, keywords, block)?
     {
-        return Ok((receiver, result));
+        return Ok(result);
     }
     if let Some(result) =
-        crate::text::transform::call(ctx, name, &receiver, &args.positional.data, keywords)?
+        crate::text::charset::call(ctx, name, receiver, &args.positional.data, keywords, block)?
     {
-        return Ok((receiver, result));
+        return Ok(result);
+    }
+    if let Some(result) =
+        crate::text::transform::call(ctx, name, receiver, &args.positional.data, keywords)?
+    {
+        return Ok(result);
     }
     let numeric = matches!(receiver.0, Kind::Int(_) | Kind::Big(_) | Kind::Float(_));
     let count = args.positional.data.len();
@@ -188,7 +186,7 @@ fn dispatch_keywords(
         return Err(hash.tag.mutation_error(name));
     }
     if keywords {
-        let refusal = names::Receiver::of(&receiver).keyword_refusal(site.method, name, count);
+        let refusal = names::Receiver::of(receiver).keyword_refusal(site.method, name, count);
         if let Some(message) = refusal {
             return Err(Error::new(ErrorKind::Argument, message));
         }
@@ -196,7 +194,7 @@ fn dispatch_keywords(
     // Resolve stored-field overrides before rejecting a native block, and
     // reject before `call` can mutate the receiver.
     if block {
-        let rejection = names::Receiver::of(&receiver)
+        let rejection = names::Receiver::of(receiver)
             .rejects_block(site.method, !args.positional.data.is_empty());
         if let Some(message) = rejection {
             return Err(Error::new(ErrorKind::Argument, message));
@@ -209,10 +207,10 @@ pub(crate) fn call(
     ctx: &mut CallContext,
     site: CallSite,
     name: &str,
-    receiver: Value,
+    receiver: &mut Value,
     args: &[Value],
-) -> Result<(Value, Value)> {
-    let kind = names::Receiver::of(&receiver);
+) -> Result<Value> {
+    let kind = names::Receiver::of(receiver);
     dispatch(ctx, site, name, receiver, args).map_err(|error| unknown(ctx, site, kind, name, error))
 }
 
@@ -220,9 +218,9 @@ fn dispatch(
     ctx: &mut CallContext,
     site: CallSite,
     name: &str,
-    receiver: Value,
+    receiver: &mut Value,
     args: &[Value],
-) -> Result<(Value, Value)> {
+) -> Result<Value> {
     // No probe below serves a string's or array's length, and each declines
     // it without charging, so it goes straight to the builtin.
     if let Some(method @ Method::Length) = site.method
@@ -230,69 +228,66 @@ fn dispatch(
         && args.is_empty()
         && matches!(receiver.0, Kind::Bytes(_) | Kind::Array(_))
     {
-        let result = ops::method(ctx, method, name, receiver.clone(), args)?;
-        return Ok((receiver, result));
+        return ops::method(ctx, method, name, receiver.clone(), args);
     }
-    if let Some(value) = conversion::call(ctx, site, name, &receiver, args, (false, false))? {
-        return Ok((receiver, value));
+    if let Some(value) = conversion::call(ctx, site, name, receiver, args, (false, false))? {
+        return Ok(value);
     }
-    if let Some(result) = crate::text::basic::call(ctx, name, &receiver, args, false, false)? {
-        return Ok((receiver, result));
+    if let Some(result) = crate::text::basic::call(ctx, name, receiver, args, false, false)? {
+        return Ok(result);
     }
-    if let Some(value) = crate::shapes::member(ctx, name, &receiver, args, false, false)? {
-        return Ok((receiver, value));
+    if let Some(value) = crate::shapes::member(ctx, name, receiver, args, false, false)? {
+        return Ok(value);
     }
-    if let Some(value) = crate::enums::call(ctx, site, name, &receiver, args, false, false)? {
-        return Ok((receiver, value));
+    if let Some(value) = crate::enums::call(ctx, site, name, receiver, args, false, false)? {
+        return Ok(value);
     }
-    if let Some(value) = crate::time::member(ctx, site, name, &receiver, args, false, false)? {
-        return Ok((receiver, value));
+    if let Some(value) = crate::time::member(ctx, site, name, receiver, args, false, false)? {
+        return Ok(value);
     }
-    if let Some(value) = crate::money::member(ctx, site, name, &receiver, args, false, false)? {
-        return Ok((receiver, value));
+    if let Some(value) = crate::money::member(ctx, site, name, receiver, args, false, false)? {
+        return Ok(value);
     }
-    if let Some(value) = crate::duration::member(ctx, site, name, &receiver, args, false, false)? {
-        return Ok((receiver, value));
+    if let Some(value) = crate::duration::member(ctx, site, name, receiver, args, false, false)? {
+        return Ok(value);
     }
-    if let Some(value) = field(ctx, site, name, &receiver)? {
-        let result = field_call(ctx, site, value, args, &[], false)?;
-        return Ok((receiver, result));
+    if let Some(value) = field(ctx, site, name, receiver)? {
+        return field_call(ctx, site, value, args, &[], false);
     }
-    if let Some(result) = crate::text::inspect::call(ctx, name, &receiver, args, false, false)? {
-        return Ok((receiver, result));
+    if let Some(result) = crate::text::inspect::call(ctx, name, receiver, args, false, false)? {
+        return Ok(result);
     }
-    if let Some(result) = crate::text::template::call(ctx, name, &receiver, args, &[])? {
-        return Ok((receiver, result));
+    if let Some(result) = crate::text::template::call(ctx, name, receiver, args, &[])? {
+        return Ok(result);
     }
-    if let Some(result) = crate::regex::member(ctx, name, &receiver, args, &[], false)? {
-        return Ok((receiver, result));
+    if let Some(result) = crate::regex::member(ctx, name, receiver, args, &[], false)? {
+        return Ok(result);
     }
-    if let Some(result) = crate::text::case::call(ctx, name, &receiver, args)? {
-        return Ok((receiver, result));
+    if let Some(result) = crate::text::case::call(ctx, name, receiver, args)? {
+        return Ok(result);
     }
-    if let Some(result) = crate::sets::call(ctx, name, &receiver, args, false)? {
-        return Ok((receiver, result));
+    if let Some(result) = crate::sets::call(ctx, name, receiver, args, false)? {
+        return Ok(result);
     }
-    if let Some(result) = crate::combinatorics::call(ctx, name, &receiver, args, false, false)? {
-        return Ok((receiver, result));
+    if let Some(result) = crate::combinatorics::call(ctx, name, receiver, args, false, false)? {
+        return Ok(result);
     }
-    if let Some(result) = crate::text::charset::call(ctx, name, &receiver, args, false, false)? {
-        return Ok((receiver, result));
+    if let Some(result) = crate::text::charset::call(ctx, name, receiver, args, false, false)? {
+        return Ok(result);
     }
-    if let Some(result) = crate::text::transform::call(ctx, name, &receiver, args, false)? {
-        return Ok((receiver, result));
+    if let Some(result) = crate::text::transform::call(ctx, name, receiver, args, false)? {
+        return Ok(result);
     }
-    if let Some(result) = crate::numeric::call(ctx, name, &receiver, args)? {
-        return Ok((receiver, result));
+    if let Some(result) = crate::numeric::call(ctx, name, receiver, args)? {
+        return Ok(result);
     }
     if name == "inspect" && matches!(receiver.0, Kind::Int(_) | Kind::Big(_) | Kind::Float(_)) {
         let kind = receiver.type_name();
         nullary(format_args!("{kind}.inspect"), args.len(), false, false)?;
-        let result = ops::to_string(ctx, &receiver)?;
-        return Ok((receiver, result));
+        return ops::to_string(ctx, receiver);
     }
-    if let Some(value) = crate::iteration::without_block(ctx, name, &receiver, args)? {
-        return Ok((receiver, value));
+    if let Some(value) = crate::iteration::without_block(ctx, name, receiver, args)? {
+        return Ok(value);
     }
     if let Kind::Hash(hash) = &receiver.0
         && !hash_builtin(name)
@@ -304,8 +299,7 @@ fn dispatch(
                     "attempted to call non-callable value",
                 ));
             }
-            let result = hash.buffer.at(index)?.1.clone();
-            return Ok((receiver, result));
+            return Ok(hash.buffer.at(index)?.1.clone());
         }
         return Err(unknown_hash_member(ctx, hash, name));
     }
@@ -341,8 +335,7 @@ fn dispatch(
     ) {
         return crate::mutate::call(ctx, method, name, receiver, args);
     }
-    let result = ops::method(ctx, method, name, receiver.clone(), args)?;
-    Ok((receiver, result))
+    ops::method(ctx, method, name, receiver.clone(), args)
 }
 
 /// Refuses arguments, then keywords, then a block passed to `subject`, a

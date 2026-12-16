@@ -4,7 +4,7 @@ use crate::checked::Checked;
 use crate::{
     Error, Result,
     compilation::{Buffer, Type, Work},
-    syntax::{TypeAlias, modules::Module},
+    syntax::TypeAlias,
     types,
 };
 use std::collections::HashMap;
@@ -21,6 +21,10 @@ pub(super) struct Aliases {
     /// Resolved aliases by scope and name. The scope is empty for the top
     /// level and a module or class's qualified name otherwise.
     scopes: HashMap<String, HashMap<String, types::Type>>,
+    /// Statically-known namespaces by qualified name: `Some(index)` for a
+    /// proven non-coercing class in `Program::namespaces`, `None` for a module
+    /// or host-shadowed declaration that stops lookup from leaking outward.
+    classes: HashMap<String, Option<u32>>,
     /// Whether the program's own declarations leave the signature table's
     /// aliases, such as `comparable`, visible.
     builtins: bool,
@@ -38,37 +42,29 @@ struct Resolving<'a> {
     resolved: Vec<Option<types::Type>>,
     /// The aliases being resolved, innermost last.
     path: Vec<usize>,
+    classes: &'a HashMap<String, Option<u32>>,
     builtins: bool,
 }
 
 impl Aliases {
     /// Resolves the program's aliases, refusing duplicates and cycles. Each
     /// comes with the offset of its declaring module or class, which
-    /// `modules` names, or none at the top level.
+    /// `namespace_offsets` maps into `namespaces`, or none at the top level.
     pub fn new(
         declarations: Buffer<(Option<u32>, TypeAlias)>,
-        modules: &Buffer<Module>,
+        namespace_offsets: &HashMap<u32, usize>,
+        namespaces: &[std::sync::Arc<crate::namespace::Definition>],
+        classes: HashMap<String, Option<u32>>,
         declared: impl Fn(&str) -> bool,
         work: &dyn Work,
     ) -> Result<Self> {
         let builtins = !declared("comparable");
         if declarations.is_empty() {
             return Ok(Self {
+                classes,
                 builtins,
                 ..Self::default()
             });
-        }
-        let mut qualified = HashMap::new();
-        let mut stack: Vec<(&Module, String)> = modules
-            .iter()
-            .map(|module| (module, module.name.to_string()))
-            .collect();
-        while let Some((module, scope)) = stack.pop() {
-            work.charge(1)?;
-            for nested in &module.modules {
-                stack.push((nested, format!("{scope}::{}", nested.name)));
-            }
-            qualified.insert(module.offset, scope);
         }
         let mut declared = Vec::with_capacity(declarations.len());
         for (owner, alias) in declarations {
@@ -76,8 +72,11 @@ impl Aliases {
             // neither are its aliases.
             let scope = match owner {
                 None => String::new(),
-                Some(offset) => match qualified.get(&offset) {
-                    Some(scope) => scope.clone(),
+                Some(offset) => match namespace_offsets
+                    .get(&offset)
+                    .and_then(|&index| namespaces.get(index))
+                {
+                    Some(namespace) => namespace.name.clone(),
                     None => continue,
                 },
             };
@@ -88,6 +87,7 @@ impl Aliases {
             index: HashMap::new(),
             resolved: vec![None; declared.len()],
             path: Vec::new(),
+            classes: &classes,
             builtins,
         };
         for (position, entry) in declared.iter().enumerate() {
@@ -111,7 +111,11 @@ impl Aliases {
                 resolved.ok_or(crate::checked::violation("type alias must be resolved"))?,
             );
         }
-        Ok(Self { scopes, builtins })
+        Ok(Self {
+            scopes,
+            classes,
+            builtins,
+        })
     }
 
     /// The type `name` names as an alias seen from `scope`: the scope's own
@@ -134,12 +138,19 @@ impl Aliases {
         declared.or_else(|| crate::signatures::alias_type(name).filter(|_| self.builtins))
     }
 
-    /// Compiles an annotation written in `scope`, substituting its aliases.
+    /// Compiles an annotation written in `scope`, substituting its aliases and
+    /// resolving statically-known local classes.
     pub fn compile(&self, scope: &str, ty: &Type, work: &dyn Work) -> Result<types::Type> {
         let mut nodes = 0;
         let compiled = ty.compile_with(work, &mut |work, name| {
             let Some(resolved) = self.get(scope, name) else {
-                return Ok(None);
+                return Ok(
+                    lookup_class(&self.classes, scope, name).map(|index| types::Type {
+                        name: name.to_owned(),
+                        kind: types::TypeKind::Class(index),
+                        nullable: false,
+                    }),
+                );
             };
             nodes += resolved.nodes();
             work.charge(resolved.nodes())?;
@@ -194,7 +205,16 @@ impl Resolving<'_> {
         let mut nodes = 0;
         let compiled = entry.alias.ty.compile_with(work, &mut |work, name| {
             let Some(target) = self.lookup(&entry.scope, name) else {
-                return self.builtin(name).map(|ty| copy_type(ty, work)).transpose();
+                if let Some(ty) = self.builtin(name) {
+                    return copy_type(ty, work).map(Some);
+                }
+                return Ok(lookup_class(self.classes, &entry.scope, name).map(|index| {
+                    types::Type {
+                        name: name.to_owned(),
+                        kind: types::TypeKind::Class(index),
+                        nullable: false,
+                    }
+                }));
             };
             self.resolve(target, work)?;
             let resolved = self
@@ -294,6 +314,7 @@ fn copy_type(ty: &types::Type, work: &dyn Work) -> Result<types::Type> {
                 .map(|described| -> Result<_> { Ok(Box::new(copy_type(described, work)?)) })
                 .transpose()?,
         ),
+        TypeKind::Class(index) => TypeKind::Class(*index),
         TypeKind::Named => TypeKind::Named,
     };
     Ok(types::Type {
@@ -301,6 +322,25 @@ fn copy_type(ty: &types::Type, work: &dyn Work) -> Result<types::Type> {
         kind,
         nullable: ty.nullable,
     })
+}
+
+/// Resolves `name` written in `scope` to a statically-known local class index.
+fn lookup_class(classes: &HashMap<String, Option<u32>>, scope: &str, name: &str) -> Option<u32> {
+    if classes.is_empty() || name.contains('.') {
+        return None;
+    }
+    for enclosing in scopes(scope) {
+        let found = if enclosing.is_empty() {
+            classes.get(name)
+        } else {
+            let qualified = format!("{enclosing}::{name}");
+            classes.get(&qualified)
+        };
+        if let Some(&class) = found {
+            return class;
+        }
+    }
+    None
 }
 
 /// A scope and each scope enclosing it, ending with the top level.

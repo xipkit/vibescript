@@ -188,15 +188,41 @@ The [differential tests](../../docs/checker-diff.md), extended to hosts, nested 
   (delegating end-inserts to `push_capacity` and reusing front slack on
   prepend) and add a `head: usize` offset to `Heap<Value>` (`size_of` 64 → 72
   bytes, header reservation 80 → 88 bytes on 64-bit targets) for amortized
-  O(1) `Array#shift`. Compared with `09af899d`, updated 88,883 stable counter
-  records (`717` conformance, `80,043` language, `68` compatibility, `8,055`
+  O(1) `Array#shift`. Compared with `92813e09`, updated 88,881 stable counter
+  records (`717` conformance, `80,043` language, `68` compatibility, `8,053`
   replay): 342 cases charge fewer steps (`126` conformance, `28` language,
   `28` compatibility, `160` replay), zero cases charge more steps, and the
-  remaining 88,541 reflect only the +8-byte array header reservation. Applied
+  remaining 88,539 reflect only the +8-byte array header reservation. Applied
   only these measured deltas, preserving all observations, varying cases, and
   pre-existing offsets; among tight-quota `replay` cases, one former memory
   error now succeeds, three former successes hit the memory limit, and three
   memory errors move to another point.
+- Reuse the left buffer in place for compound `+=` on index, member, instance,
+  namespace, global, and required-file targets, for `String#concat`, and for
+  leading self-interpolation (`s = "#{s}..."`). Paired against `dbd42de4`,
+  427 stable cases charge fewer steps (31 compatibility, 134 conformance, 220
+  language, 42 replay). Peak bytes drop in six cases and rise by 112 bytes in
+  replay case `call14476`, with retained bytes unchanged. Applied only those
+  427 measured deltas; `call14478` keeps its original record while tripping the
+  65,536-byte memory quota on the same source line (`5:12` instead of `5:22`).
+- Reuse compiled search plans, skip impossible ASCII starts and build scan
+  and substitution results in one pass when quotas allow. Against `45e15a89`,
+  17,104 cases take fewer steps and 3,928 take more. Peak bytes fall in
+  6,164 cases and rise in 6,314. Retained bytes fall in 18 and rise in eight.
+  Applied the measured deltas to eight conformance, 18,192 language, four
+  compatibility and 3,346 replay counters. Stable results agree and 24 replay
+  calls now fit their step quotas. Kept all recorded observations.
+- Collect regex alternatives before indexing distinct branches and merging
+  character classes. Compared with `fc9f0a33`, 302 cases use fewer steps and
+  283 use up to 32 more for short lists. A smaller group record lowers peak
+  bytes in 10,566 cases. Temporary branch storage raises five peaks by at
+  most 48 bytes. Re-recorded 10,351 language, 712 replay and one compatibility
+  counter. Stable results, quota outcomes and retained bytes are unchanged.
+- Load named timezones once per process outside any call's quotas, as the
+  local zone is, and share the parsed data. Compared with `09af899d`, 299
+  language and 9 replay cases that name a zone charge about 620 fewer steps
+  (one zone load) and peak 32 bytes lower. Applied those deltas only.
+  Results, quota outcomes and retained bytes are unchanged.
 - Clamp container growth halfway to remaining memory headroom, shrink arrays
   and hashes only below one quarter of capacity, and track `at_max` depth
   counts in `keep_array_range`. Compared with `fc9f0a33`, 78 stable cases

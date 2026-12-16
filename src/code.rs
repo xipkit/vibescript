@@ -225,9 +225,16 @@ impl Code {
             ));
         }
         checked.facts.keep_type_checks = loader.is_some_and(|loader| loader.keep_type_checks);
-        let mut program =
-            crate::bytecode::compile_parsed(source, parsed, names, file, &checked.facts, work)
-                .map_err(parse_error)?;
+        let mut program = crate::bytecode::compile_parsed(
+            source,
+            parsed,
+            names,
+            file,
+            declared,
+            &checked.facts,
+            work,
+        )
+        .map_err(parse_error)?;
         program.source.filename = filename;
         let mut hosts = Vec::new();
         for (name, host) in registered {

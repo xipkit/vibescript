@@ -339,7 +339,7 @@ pub struct CallContext {
     pub(crate) pending_objects:
         Buffer<(Arc<crate::objects::Instance>, Arc<crate::objects::Instance>)>,
     pub(crate) importing_objects: bool,
-    pub(crate) snapshot_objects: Option<Buffer<(u64, Arc<crate::objects::Instance>)>>,
+    pub(crate) snapshot_objects: Option<crate::objects::Snapshots>,
     pub(crate) snapshot_namespaces:
         Option<Buffer<(Arc<crate::code::Code>, Arc<crate::objects::Instance>)>>,
     pub(crate) namespace_depth: usize,
@@ -354,12 +354,22 @@ pub struct CallContext {
     pub(crate) output_writer: Option<crate::output::Writer>,
     pub(crate) error_writer: Option<crate::output::Writer>,
     pub(crate) random: Option<crate::random::Seeded>,
+    /// System entropy read ahead for unseeded draws without a random source.
+    pub(crate) entropy: Option<Box<crate::random::Pool>>,
     /// Idle buffers left by the invocation's last single regex search.
     pub(crate) regex_search: Option<crate::regex::Search>,
     /// A returned capture buffer available to the next search.
     pub(crate) regex_captures: Buffer<usize>,
     /// Imported regexes by the VM's program index and literal slot.
     pub(crate) regex_literals: crate::bytecode::RegexImports,
+    /// Active value depth cap for the current `apply_popped` action; lowered
+    /// below `MAX_VALUE_DEPTH` when detached hops sit above the receiver.
+    pub(crate) depth_limit: usize,
+    /// Set during `apply_popped` when a detached parent hop has a single
+    /// deepest child, so a depth-dropping update preserves the original child
+    /// until the parent's rescan succeeds.
+    pub(crate) preserve_on_depth_drop: bool,
+    pub(crate) depth_drop_backup: Option<Value>,
 }
 
 impl CallContext {
@@ -389,10 +399,38 @@ impl CallContext {
             output_writer: None,
             error_writer: None,
             random: None,
+            entropy: None,
             regex_search: None,
             regex_captures: Buffer::empty(),
             regex_literals: crate::bytecode::RegexImports::empty(),
+            depth_limit: MAX_VALUE_DEPTH,
+            preserve_on_depth_drop: false,
+            depth_drop_backup: None,
         }
+    }
+
+    #[inline]
+    pub(crate) fn depth_limit(&self) -> usize {
+        self.depth_limit
+    }
+
+    #[inline]
+    pub(crate) fn preserve_on_depth_drop(&self) -> bool {
+        self.preserve_on_depth_drop
+    }
+
+    #[inline]
+    pub(crate) fn replace_value(&mut self, slot: &mut Value, updated: Value) {
+        if self.preserve_on_depth_drop && updated.depth() < slot.depth() {
+            self.depth_drop_backup = Some(std::mem::replace(slot, updated));
+        } else {
+            *slot = updated;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn take_depth_drop_backup(&mut self) -> Option<Value> {
+        self.depth_drop_backup.take()
     }
 
     /// Reports whether step and tracked-memory counters are enabled for this call.
@@ -738,6 +776,7 @@ impl CallContext {
     fn check_memory_after_reclaim(&mut self, bytes: usize, limit: usize) -> Result<()> {
         self.regex_search = None;
         self.regex_captures = Buffer::empty();
+        self.entropy = None;
         if bytes > limit.saturating_sub(self.memory.used()) {
             self.regex_literals = crate::bytecode::RegexImports::empty();
         }

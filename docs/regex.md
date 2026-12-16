@@ -45,7 +45,9 @@ The result is `["id-[0-9]+", "i", true, 2]`. `=~` accepts a string and a regex i
 
 `Regex.new(pattern)` compiles a string. `Regex.union(*patterns)` quotes and combines literal alternatives; no arguments produce a regex that never matches. `Regex.escape` escapes regex metacharacters without the pattern-size cap, subject to invocation quotas. The `Regexp` namespace, `Regexp.quote` and `Regexp.last_match` were removed by ADR-008; `Regex` is the one namespace.
 
-The host API provides `Value::regex(pattern_bytes, flags)` and `Value::as_regex()`. Imported regexes share immutable compiled instructions but receive independent invocation charges. Repeated matching reuses compilation, and search scratch is reclaimed after each call.
+The host API provides `Value::regex(pattern_bytes, flags)` and `Value::as_regex()`. Imported regexes share immutable instructions and a search plan. Each invocation pays for both. The plan records anchors, literal prefixes and their failure links, or which ASCII characters can start a match. Non-ASCII input still uses Unicode matching. Searches within one invocation can reuse buffers even when the pattern changes. The runtime can reclaim idle buffers under memory pressure and releases them when the invocation ends.
+
+Scans and substitutions can grow their results as they find matches. When memory is tight, the runtime can measure the result first and reserve exactly the space it needs. A literal substitution with an equally long replacement already knows the result size. The same output limits apply in each case.
 
 ## Match data
 

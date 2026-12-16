@@ -12,6 +12,7 @@ use crate::{
     CallContext, ErrorKind, Result,
     budget::{Buffer, CHUNK, MAX_VALUE_DEPTH},
     hash::Hash,
+    memo::Memo,
     range::Range,
 };
 
@@ -153,6 +154,8 @@ impl CallContext {
         }
         let mut frames: Buffer<Frame> = Buffer::empty();
         let mut keys = Keys::new();
+        // The borrowed input keeps every source address valid for this copy.
+        let mut copies: Memo<_, Value> = Memo::new();
         let mut produced = self.open(value, rooted, &mut frames)?;
         while let Some(frame) = frames.data.last_mut() {
             if let Some(value) = produced.take() {
@@ -179,6 +182,10 @@ impl CallContext {
                     self.charge(1)?;
                     if key {
                         produced = Some(keys.import(self, child)?);
+                    } else if let Some(copy) =
+                        child.shared_container(1).and_then(|id| copies.get(id))
+                    {
+                        produced = Some(copy.clone());
                     } else {
                         produced = self.open(child, rooted, &mut frames)?;
                     }
@@ -188,7 +195,15 @@ impl CallContext {
                         .data
                         .pop()
                         .ok_or(crate::checked::violation("import frame expected"))?;
-                    produced = Some(frame.finish(self)?);
+                    let copy = frame.finish(self)?;
+                    // The parent still points at this child until accept().
+                    // The root itself cannot recur in its own descendants.
+                    if let Some(source) = frames.data.last().and_then(Frame::next_child)
+                        && let Some(id) = source.shared_container(1)
+                    {
+                        copies.insert(self, id, copy.clone())?;
+                    }
+                    produced = Some(copy);
                 }
             }
         }

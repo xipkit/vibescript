@@ -49,12 +49,14 @@ pub(crate) enum Op {
     BindField(u32, u32),
     InstanceField(u32),
     InstanceStore(u32),
+    InstanceAdd(u32),
     InstanceAddress(u32),
     NamespaceSelf(u32),
     NamespaceConstant(u32, u32),
     NamespaceConstantAddress(u32, u32),
     NamespaceVariable(u32, bool),
     NamespaceStore(u32),
+    NamespaceAdd(u32),
     NamespaceAddress(u32, bool),
     AmbientValue(u32, u32),
     AmbientAddress(u32, u32),
@@ -74,6 +76,7 @@ pub(crate) enum Op {
     Global(u32),
     GlobalReceiver(u32, Receiving),
     StoreGlobal(u32),
+    GlobalAdd(u32),
     ResolveGlobalCall(u32),
     AddressGlobal(u32),
     Integer(u32, u32),
@@ -93,7 +96,10 @@ pub(crate) enum Op {
     BindEnd,
     Declare(u32),
     Shadow(u32),
-    BlockArg(u32, bool),
+    /// Reads a block argument at `.0`; `.1` enables autosplat when one array
+    /// was passed to multiple parameters; `.2` marks the prologue's final read,
+    /// which moves the value out when possible and clears the argument slice.
+    BlockArg(u32, bool, bool),
     Attach(u32),
     BlockGiven(bool, bool),
     CheckBlock,
@@ -106,10 +112,13 @@ pub(crate) enum Op {
     /// The flag marks an append whose enclosing loop result is unused.
     Shovel(CallSite, bool),
     AddStore(u32, bool),
+    ConcatStore(u32, u32, u32, bool),
     Array(u32),
     TextStart,
+    TextPrefix,
     TextPart,
     TextEnd(bool),
+    TextStore(u32),
     /// Builds a hash literal from `.0` key-value pairs on the stack; `.1` is
     /// set when all keys are statically distinct strings below the index
     /// threshold, letting the VM skip duplicate-key scans.
@@ -128,6 +137,7 @@ pub(crate) enum Op {
     AddressNamespaceField(CallSite),
     AddressMemberTarget(CallSite, bool),
     AddressStore,
+    AddressAdd,
     AddressDrop,
     Mutate(CallSite, u32),
     /// Selects a destructuring target's value by an index into
@@ -197,9 +207,13 @@ pub(crate) enum Extended {
     Shovel(CallSite, bool),
     AddressTarget(u32, bool),
     AddressStore,
+    AddressAdd,
+    ConcatStore(u32, u32, u32, bool),
     TextStart,
+    TextPrefix,
     TextPart,
     TextEnd(bool),
+    TextStore(u32),
     Hash(u32, bool),
 }
 
@@ -212,9 +226,13 @@ impl Extended {
             Self::Shovel(site, last) => Op::Shovel(site, last),
             Self::AddressTarget(count, read) => Op::AddressTarget(count, read),
             Self::AddressStore => Op::AddressStore,
+            Self::AddressAdd => Op::AddressAdd,
+            Self::ConcatStore(slot, name, count, auto) => Op::ConcatStore(slot, name, count, auto),
             Self::TextStart => Op::TextStart,
+            Self::TextPrefix => Op::TextPrefix,
             Self::TextPart => Op::TextPart,
             Self::TextEnd(symbol) => Op::TextEnd(symbol),
+            Self::TextStore(slot) => Op::TextStore(slot),
             Self::Hash(count, distinct) => Op::Hash(count, distinct),
         }
     }
@@ -657,6 +675,10 @@ pub(crate) struct Function {
     /// evaluated the last expression for effect: a function the static
     /// language compiles without `-> T` (ADR-007).
     pub returns_nil: bool,
+    /// Whether callers ignore what [`Op::Finish`] leaves on the stack:
+    /// true for functions with `returns_nil` and blocks whose callers discard
+    /// their result.
+    pub discards_result: bool,
 }
 
 #[derive(Debug, Default)]
@@ -933,11 +955,13 @@ fn compile_mode(
     work: &dyn crate::compilation::Work,
 ) -> Result<Program> {
     let facts = crate::typing::Facts::default();
+    let declared = crate::declared::Declarations::new();
     compile_parsed(
         source,
         syntax::parse(source, work)?,
         hosts,
         file,
+        &declared,
         &facts,
         work,
     )
@@ -950,6 +974,7 @@ pub(crate) fn compile_parsed(
     parsed: syntax::Declarations,
     hosts: Vec<String>,
     file: bool,
+    host_declared: &crate::declared::Declarations,
     facts: &crate::typing::Facts,
     work: &dyn crate::compilation::Work,
 ) -> Result<Program> {
@@ -1035,22 +1060,39 @@ pub(crate) fn compile_parsed(
         extended: Vec::new(),
         outline,
     };
-    let declared = |name: &str| {
-        program.declaration_names.contains_key(name)
-            || parsed.modules.iter().any(|module| module.name == name)
-    };
-    let mut typing = typing::Typing::new(parsed.additions, &parsed.modules, declared, work)?;
+    let mut typing = typing::Typing::new(parsed.additions, work)?;
     let mut members = pools::Members::default();
     let mut types = pools::Types::default();
     for module in parsed.modules {
-        program.register_module(
-            module,
-            &mut defs,
-            &mut contexts,
-            &mut typing,
-            &mut types,
-            work,
-        )?;
+        program.register_module(module, &mut defs, &mut contexts, &mut typing, work)?;
+    }
+    let mut classes = HashMap::new();
+    if !file {
+        for (index, namespace) in program.namespaces.iter().enumerate() {
+            work.charge(1)?;
+            work.bytes(namespace.name.len())?;
+            let root = namespace
+                .name
+                .split_once("::")
+                .map_or(namespace.name.as_str(), |(head, _)| head);
+            let proven = namespace.constructor.is_some() && !host_declared.contains_key(root);
+            classes.insert(
+                namespace.name.clone(),
+                if proven { Some(narrow(index)?) } else { None },
+            );
+        }
+    }
+    let declared = |name: &str| program.declaration_names.contains_key(name);
+    let pending_ivars = typing.resolve_aliases(&program.namespaces, classes, declared, work)?;
+    for (index, ivars) in pending_ivars {
+        let scope = program.namespaces.at(index)?.name.as_str();
+        let mut declared = Vec::with_capacity(ivars.len());
+        for ivar in ivars {
+            work.bytes(ivar.name.len())?;
+            let ty = types.intern(typing.aliases.compile(scope, &ivar.ty, work)?)?;
+            declared.push((ivar.name.into_string(), ty));
+        }
+        program.ivars.insert(index, declared);
     }
     // Only named definitions have formal parameters. Their total is known
     // before any bytecode is emitted, including generated namespace methods.
@@ -1159,6 +1201,7 @@ pub(crate) fn compile_parsed(
             locals: narrow(c.slots)?,
             local_names: names,
             returns_nil,
+            discards_result: returns_nil,
             return_type: return_type.map(narrow).transpose()?,
             return_check: return_check.map(narrow).transpose()?,
             ..Function::default()
@@ -1170,7 +1213,7 @@ pub(crate) fn compile_parsed(
     program.shared_slots = HashMap::new();
     program.members = members.finish();
     program.types = types.finish();
-    loops::discarded(&mut program)?;
+    loops::discarded(&mut program, work)?;
     let plain_bits_end = program.bits.len();
     program.prove_instance_variables(work)?;
     if facts.keep_type_checks {
@@ -1221,6 +1264,7 @@ impl Program {
             for (ip, op) in function.instructions(self)?.iter().enumerate() {
                 work.charge(1)?;
                 let (Op::NamespaceStore(name)
+                | Op::NamespaceAdd(name)
                 | Op::NamespaceAddress(name, _)
                 | Op::BindIvar(name, _)) = *op
                 else {
@@ -1252,6 +1296,7 @@ impl Program {
                     Op::BindIvar(name, _) => self.members.at(name as usize)?,
                     Op::NamespaceVariable(name, _)
                     | Op::NamespaceStore(name)
+                    | Op::NamespaceAdd(name)
                     | Op::NamespaceAddress(name, _) => {
                         let raw = self.members.at(name as usize)?;
                         if !raw.starts_with('@') || raw.starts_with("@@") {
@@ -1276,6 +1321,7 @@ impl Program {
                     Op::BindIvar(_, local) => Op::BindField(slot, local),
                     Op::NamespaceVariable(..) => Op::InstanceField(slot),
                     Op::NamespaceStore(..) => Op::InstanceStore(slot),
+                    Op::NamespaceAdd(..) => Op::InstanceAdd(slot),
                     Op::NamespaceAddress(..) => Op::InstanceAddress(slot),
                     _ => {
                         return Err(crate::checked::internal(
@@ -1769,9 +1815,15 @@ impl Compiler<'_> {
             Op::Shovel(site, last) => Some(Extended::Shovel(site, last)),
             Op::AddressTarget(count, read) => Some(Extended::AddressTarget(count, read)),
             Op::AddressStore => Some(Extended::AddressStore),
+            Op::AddressAdd => Some(Extended::AddressAdd),
+            Op::ConcatStore(slot, name, count, auto) => {
+                Some(Extended::ConcatStore(slot, name, count, auto))
+            }
             Op::TextStart => Some(Extended::TextStart),
+            Op::TextPrefix => Some(Extended::TextPrefix),
             Op::TextPart => Some(Extended::TextPart),
             Op::TextEnd(symbol) => Some(Extended::TextEnd(symbol)),
+            Op::TextStore(slot) => Some(Extended::TextStore(slot)),
             Op::Hash(count, distinct) => Some(Extended::Hash(count, distinct)),
             _ => None,
         };
@@ -2236,7 +2288,12 @@ impl Compiler<'_> {
         scope
     }
     // Finish the block generated since `begin_block` and restore its parent.
-    fn finish_block(&mut self, parent: Scope, block_arity: usize) -> Result<usize> {
+    fn finish_block(
+        &mut self,
+        parent: Scope,
+        block_arity: usize,
+        discards_result: bool,
+    ) -> Result<usize> {
         let start = self.program.captures.len();
         let mut len = 0;
         for (name, &slot) in self.locals.iter(self.work)? {
@@ -2268,6 +2325,7 @@ impl Compiler<'_> {
             local_names,
             captures,
             block_arity: narrow(block_arity)?,
+            discards_result,
             ..Function::default()
         };
         child.instructions.finish(self.program, &mut function)?;
@@ -2846,6 +2904,14 @@ impl<'a, 'x> Compiling<'a, 'x> {
                         c.patch(skip, end)?;
                         return Ok(());
                     }
+                    if binary == Some("+") {
+                        self.c().emit(Op::Global(narrow(global)?));
+                        self.assignment_rhs(binding_target, &[rhs]).await?;
+                        let mut c = self.c();
+                        let add = c.emit(Op::GlobalAdd(narrow(global)?));
+                        *c.instructions.locations.at_mut(add)? = target.offset;
+                        return Ok(());
+                    }
                     if binary.is_some() {
                         self.c().emit(Op::Global(narrow(global)?));
                     }
@@ -2880,9 +2946,10 @@ impl<'a, 'x> Compiling<'a, 'x> {
                     return Ok(());
                 }
                 // A proven annotation has no runtime check between addition
-                // and publication, so the local can reuse its own buffer.
+                // and publication, so the local (or required-file binding) can
+                // reuse its own buffer.
                 let check = self.c().local_type(name)?.copied().flatten();
-                let fused = !self.c().program.file && check.is_none();
+                let fused = check.is_none();
                 if binary.is_none()
                     && fused
                     && let Node::Binary("+", left, right) = &rhs.node
@@ -2906,6 +2973,72 @@ impl<'a, 'x> Compiling<'a, 'x> {
                     let mut c = self.c();
                     let instruction = c.number_store(slot, left, right)?;
                     *c.instructions.locations.at_mut(instruction)? = rhs.offset;
+                    return Ok(());
+                }
+                if binary.is_none()
+                    && fused
+                    && let Node::Method(recv, method_name, args, form) = &rhs.node
+                    && method_name == "concat"
+                    && matches!(&recv.node, Node::Var(var) if var == name)
+                    && !expanded(args, self.c().work)?
+                {
+                    let direct =
+                        self.c().facts.base(rhs) == Some(crate::members::direct::Base::String);
+                    let slots = self.begin_assignment_rhs(binding_target, &[rhs])?;
+                    self.expr(recv).await?;
+                    let site = {
+                        let mut c = self.c();
+                        let auto = *form == CallForm::Auto;
+                        let site = c.call_site("concat", auto)?;
+                        if *form != CallForm::Auto && !direct {
+                            let prepare = c.emit(Op::PrepareMember(site, Preparation::Read));
+                            *c.instructions.locations.at_mut(prepare)? = rhs.offset;
+                        }
+                        site
+                    };
+                    for arg in args {
+                        self.expr(&arg.value).await?;
+                    }
+                    let mut c = self.c();
+                    if slots != 0 {
+                        c.emit(Op::BypassEnd(narrow(slots)?));
+                    }
+                    debug_assert!(site.method.is_none() && site.iteration.is_none() && !site.scope);
+                    let store = c.emit(Op::ConcatStore(
+                        narrow(slot)?,
+                        site.name,
+                        narrow(args.len())?,
+                        site.auto,
+                    ));
+                    *c.instructions.locations.at_mut(store)? = rhs.offset;
+                    return Ok(());
+                }
+                if binary.is_none()
+                    && fused
+                    && let Node::Template(parts, false) = &rhs.node
+                    && let Some((first, tail)) = parts.split_first()
+                    && matches!(&first.node, Node::Var(var) if var == name)
+                {
+                    let slots = self.begin_assignment_rhs(binding_target, &[rhs])?;
+                    self.expr(first).await?;
+                    {
+                        let mut c = self.c();
+                        let prefix = c.emit(Op::TextPrefix);
+                        *c.instructions.locations.at_mut(prefix)? = first.offset;
+                    }
+                    for part in tail {
+                        self.expr(part).await?;
+                        let mut c = self.c();
+                        let instruction = c.emit(Op::TextPart);
+                        *c.instructions.locations.at_mut(instruction)? = part.offset;
+                    }
+                    let mut c = self.c();
+                    c.emit(Op::TextEnd(false));
+                    if slots != 0 {
+                        c.emit(Op::BypassEnd(narrow(slots)?));
+                    }
+                    let store = c.emit(Op::TextStore(narrow(slot)?));
+                    *c.instructions.locations.at_mut(store)? = rhs.offset;
                     return Ok(());
                 }
                 if binary.is_some() {
@@ -2960,16 +3093,21 @@ impl<'a, 'x> Compiling<'a, 'x> {
                     } else {
                         self.assignment_rhs(binding_target, &[rhs]).await?;
                         let mut c = self.c();
-                        let operator = c.number_binary(
-                            binary.ok_or(violation(
-                                "compound assignment must have a binary operator",
-                            ))?,
-                            target,
-                            rhs,
-                        )?;
-                        let store = c.emit(Op::AddressStore);
-                        *c.instructions.locations.at_mut(operator)? = target.offset;
-                        *c.instructions.locations.at_mut(store)? = target.offset;
+                        if binary == Some("+") {
+                            let add = c.emit(Op::AddressAdd);
+                            *c.instructions.locations.at_mut(add)? = target.offset;
+                        } else {
+                            let operator = c.number_binary(
+                                binary.ok_or(violation(
+                                    "compound assignment must have a binary operator",
+                                ))?,
+                                target,
+                                rhs,
+                            )?;
+                            let store = c.emit(Op::AddressStore);
+                            *c.instructions.locations.at_mut(operator)? = target.offset;
+                            *c.instructions.locations.at_mut(store)? = target.offset;
+                        }
                     }
                 }
             }
@@ -3819,11 +3957,12 @@ impl<'a, 'x> Compiling<'a, 'x> {
     }
 
     async fn compile_block(&self, block: &'x Block) -> Result<usize> {
+        let discards_result = self.c().facts.discarded_block(block);
         let parent = self.c().begin_block()?;
         let result = self.block_function(block).await;
         let mut c = self.c();
         match result {
-            Ok(block_arity) => c.finish_block(parent, block_arity),
+            Ok(block_arity) => c.finish_block(parent, block_arity, discards_result),
             Err(error) => {
                 c.swap_scope(parent);
                 Err(error)
@@ -3850,11 +3989,13 @@ impl<'a, 'x> Compiling<'a, 'x> {
             }
         }
         let plain_params = self.c().facts.plain_block(block);
+        let mut last_arg = None;
         for (index, target) in block.params.iter().enumerate() {
             {
                 let mut c = self.c();
-                let ip = c.emit(Op::BlockArg(narrow(index)?, block.params.len() > 1));
+                let ip = c.emit(Op::BlockArg(narrow(index)?, block.params.len() > 1, false));
                 c.mark_plain(ip, plain_params);
+                last_arg = Some(ip);
             }
             self.assign_value(target).await?;
             self.c().emit(Op::Pop);
@@ -3874,12 +4015,18 @@ impl<'a, 'x> Compiling<'a, 'x> {
                     let slot = c.slot(&name)?;
                     c.parameters.insert(work, name, ())?;
                     c.emit(Op::Shadow(narrow(slot)?));
-                    let ip = c.emit(Op::BlockArg(narrow(index)?, false));
+                    let ip = c.emit(Op::BlockArg(narrow(index)?, false, false));
                     c.mark_plain(ip, plain_params);
+                    last_arg = Some(ip);
                     c.emit(Op::Store(narrow(slot)?));
                     c.emit(Op::Pop);
                 }
             }
+        }
+        if let Some(ip) = last_arg
+            && let Op::BlockArg(_, _, last) = self.c().instructions.code.at_mut(ip)?
+        {
+            *last = true;
         }
         self.block(&block.body).await?;
         let mut c = self.c();
@@ -4433,7 +4580,9 @@ mod budget_tests {
             let mut facts = crate::typing::Facts::default();
             facts.keep_type_checks = keep_type_checks;
             let parsed = syntax::parse(source, &()).unwrap();
-            let program = compile_parsed(source, parsed, Vec::new(), false, &facts, &()).unwrap();
+            let declared = crate::declared::Declarations::new();
+            let program =
+                compile_parsed(source, parsed, Vec::new(), false, &declared, &facts, &()).unwrap();
             let function = &program.functions[1];
             let params = function.params(&program).unwrap();
             assert_eq!(params[0].ty, params[1].ty);
@@ -4455,6 +4604,91 @@ mod budget_tests {
                 keep_type_checks,
             );
         }
+    }
+
+    #[test]
+    fn statically_known_classes_are_proven_while_enums_files_and_host_globals_stay_unproven() {
+        let source = "\
+class Node
+  @v: int
+  def initialize(@v: int)
+  end
+end
+class Bag
+  @items: array<Node>
+  def initialize
+    @items = []
+  end
+  def push(n: Node)
+    @items << n
+  end
+end
+enum Status
+  Open
+  Closed
+end
+type NodeList = array<Node>
+def take_class(n: Node, xs: NodeList) -> Node
+  n
+end
+def take_enum(s: Status) -> Status
+  s
+end
+";
+        let facts = crate::typing::Facts::default();
+        let empty = crate::declared::Declarations::new();
+
+        // Ordinary host script: local class and its alias/array are proven; enum stays unproven.
+        let parsed = syntax::parse(source, &()).unwrap();
+        let program =
+            compile_parsed(source, parsed, Vec::new(), false, &empty, &facts, &()).unwrap();
+        let take_class = &program.functions[program.names["take_class"]];
+        let take_enum = &program.functions[program.names["take_enum"]];
+        assert!(take_class.proven.is_some());
+        assert!(take_class.return_check.is_none());
+        let params = take_class.params(&program).unwrap();
+        assert!(!program.types[params[0].ty.unwrap()].unproven());
+        assert!(!program.types[params[1].ty.unwrap()].unproven());
+        assert!(take_enum.proven.is_none());
+        assert!(take_enum.return_check.is_some());
+        let enum_params = take_enum.params(&program).unwrap();
+        assert!(program.types[enum_params[0].ty.unwrap()].unproven());
+        let bag_push = program
+            .functions
+            .iter()
+            .find(|f| f.name() == "Bag#push")
+            .unwrap();
+        let has_proven_ivar = bag_push
+            .instructions(&program)
+            .unwrap()
+            .iter()
+            .enumerate()
+            .any(|(ip, _)| bag_push.proven_ivar(&program, ip));
+        assert!(
+            has_proven_ivar,
+            "Bag#push should mark @items write as proven"
+        );
+
+        // Required file (`file = true`): classes stay unproven.
+        let parsed = syntax::parse(source, &()).unwrap();
+        let required =
+            compile_parsed(source, parsed, Vec::new(), true, &empty, &facts, &()).unwrap();
+        let take_class = &required.functions[required.names["take_class"]];
+        assert!(take_class.proven.is_none());
+        assert!(take_class.return_check.is_some());
+
+        // Host-declared global with the same name as a class: stays unproven.
+        let mut declared = crate::declared::Declarations::new();
+        declared.insert(
+            "Node".to_owned(),
+            crate::declared::Declaration::global("Node", "any").unwrap(),
+        );
+        let parsed = syntax::parse(source, &()).unwrap();
+        let shadowed =
+            compile_parsed(source, parsed, Vec::new(), false, &declared, &facts, &()).unwrap();
+        let take_class = &shadowed.functions[shadowed.names["take_class"]];
+        assert!(take_class.proven.is_none());
+        assert!(take_class.return_check.is_some());
     }
 
     #[test]

@@ -130,6 +130,9 @@ pub(crate) enum TypeKind {
     Tuple(Vec<Type>),
     /// A type literal, such as `JSON.parse_as`'s schema, describing the type.
     Literal(Option<Box<Type>>),
+    /// A class declared by the compiling program, statically resolved to its
+    /// index in [`crate::bytecode::Program::namespaces`].
+    Class(u32),
     Named,
 }
 
@@ -179,13 +182,15 @@ impl Type {
 
     /// Whether a check against this type does more than the checker
     /// proves, so the runtime keeps it even between two well-typed parts of
-    /// a program. A named type resolves at runtime and an enum turns a
-    /// symbol into its member, and the checker admits hash key types that
-    /// no string key satisfies, which only the runtime rejects.
+    /// a program. An unresolved or enum named type resolves at runtime and
+    /// an enum turns a symbol into its member, and the checker admits hash
+    /// key types that no string key satisfies, which only the runtime
+    /// rejects. A statically-resolved class declared in this program performs
+    /// no coercion, so the checker proves it.
     pub fn unproven(&self) -> bool {
         match &self.kind {
             TypeKind::Named => true,
-            TypeKind::Scalar(_) | TypeKind::Literal(_) => false,
+            TypeKind::Scalar(_) | TypeKind::Literal(_) | TypeKind::Class(_) => false,
             TypeKind::Array(element) => element.as_ref().is_some_and(|element| element.unproven()),
             TypeKind::Hash(pair) => pair.as_ref().is_some_and(|pair| {
                 pair.0.unproven() || !pair.0.admits_keys() || pair.1.unproven()
@@ -194,6 +199,32 @@ impl Type {
             TypeKind::Union(options) | TypeKind::Tuple(options) => {
                 options.iter().any(Type::unproven)
             }
+        }
+    }
+
+    /// Clears program-local class indices so a runtime type literal stays
+    /// portable across programs.
+    pub fn strip_classes(&mut self) {
+        match &mut self.kind {
+            TypeKind::Class(_) => self.kind = TypeKind::Named,
+            TypeKind::Array(Some(element)) | TypeKind::Literal(Some(element)) => {
+                element.strip_classes();
+            }
+            TypeKind::Hash(Some(pair)) => {
+                pair.0.strip_classes();
+                pair.1.strip_classes();
+            }
+            TypeKind::Shape(fields, _) => {
+                for field in fields {
+                    field.ty.strip_classes();
+                }
+            }
+            TypeKind::Union(options) | TypeKind::Tuple(options) => {
+                for option in options {
+                    option.strip_classes();
+                }
+            }
+            _ => (),
         }
     }
 
@@ -251,6 +282,8 @@ fn normalize(
 
 pub(crate) struct Prepared<'a> {
     ty: &'a Type,
+    classes: &'a [std::sync::Arc<crate::namespace::Definition>],
+    nominal_scope: u64,
     names: Buffer<(usize, Value)>,
 }
 
@@ -267,7 +300,7 @@ impl Prepared<'_> {
         context: Context<'_>,
     ) -> Result<Value> {
         let json = matches!(context, Context::Json);
-        if let Some((value, _)) = visit(ctx, self.ty, value.clone(), &self.names, 0, json)? {
+        if let Some((value, _)) = visit(ctx, self.ty, value.clone(), self, 0, json)? {
             return Ok(value);
         }
         Err(diagnostics::mismatch(ctx, self.ty, &value, context)?)
@@ -279,7 +312,7 @@ impl Prepared<'_> {
         value: Value,
         subject: impl FnOnce() -> String,
     ) -> Result<()> {
-        if visit(ctx, self.ty, value.clone(), &self.names, 0, false)?.is_some() {
+        if visit(ctx, self.ty, value.clone(), self, 0, false)?.is_some() {
             return Ok(());
         }
         let subject = subject();
@@ -295,11 +328,26 @@ impl Prepared<'_> {
 pub(crate) fn prepare<'a>(
     ctx: &mut CallContext,
     ty: &'a Type,
+    resolve: impl FnMut(&mut CallContext, &str) -> Result<Value>,
+) -> Result<Prepared<'a>> {
+    prepare_in_program(ctx, ty, &[], 0, resolve)
+}
+
+pub(crate) fn prepare_in_program<'a>(
+    ctx: &mut CallContext,
+    ty: &'a Type,
+    classes: &'a [std::sync::Arc<crate::namespace::Definition>],
+    nominal_scope: u64,
     mut resolve: impl FnMut(&mut CallContext, &str) -> Result<Value>,
 ) -> Result<Prepared<'a>> {
     let mut names = Buffer::empty();
     resolve_names(ctx, ty, &mut names, &mut resolve, 0)?;
-    Ok(Prepared { ty, names })
+    Ok(Prepared {
+        ty,
+        classes,
+        nominal_scope,
+        names,
+    })
 }
 
 fn resolve_names(
@@ -349,7 +397,7 @@ fn visit(
     ctx: &mut CallContext,
     ty: &Type,
     value: Value,
-    names: &Buffer<(usize, Value)>,
+    prepared: &Prepared<'_>,
     depth: usize,
     json: bool,
 ) -> Result<Option<(Value, bool)>> {
@@ -401,7 +449,7 @@ fn visit(
             let mut output = None;
             for (index, (item, element)) in items.iter().zip(elements).enumerate() {
                 let Some((normalized, changed)) =
-                    visit(ctx, element, item.clone(), names, depth + 1, json)?
+                    visit(ctx, element, item.clone(), prepared, depth + 1, json)?
                 else {
                     return Ok(None);
                 };
@@ -419,10 +467,25 @@ fn visit(
                 None => Ok(Some((value, false))),
             }
         }
+        TypeKind::Class(index) => {
+            let definition = prepared.classes.at(*index as usize)?;
+            let matches = matches!(
+                &value.0,
+                Kind::Instance(instance)
+                    if std::sync::Arc::ptr_eq(&instance.class().definition, definition)
+                        && instance
+                            .class()
+                            .environment
+                            .as_ref()
+                            .map_or(0, |env| env.nominal_scope())
+                            == prepared.nominal_scope
+            );
+            Ok(matches.then_some((value, false)))
+        }
         TypeKind::Named => {
             let id = std::ptr::from_ref(ty) as usize;
             let mut found = None;
-            for (node, enumeration) in &names.data {
+            for (node, enumeration) in &prepared.names.data {
                 ctx.charge(1)?;
                 if *node == id {
                     found = Some(enumeration);
@@ -471,7 +534,8 @@ fn visit(
                     if matches!(option.kind, TypeKind::Scalar(Scalar::Any)) != any {
                         continue;
                     }
-                    if let Some(result) = visit(ctx, option, value.clone(), names, depth + 1, json)?
+                    if let Some(result) =
+                        visit(ctx, option, value.clone(), prepared, depth + 1, json)?
                     {
                         return Ok(Some(result));
                     }
@@ -489,7 +553,7 @@ fn visit(
             let mut output = None;
             for (index, item) in items.iter().enumerate() {
                 let Some((normalized, changed)) =
-                    visit(ctx, element, item.clone(), names, depth + 1, json)?
+                    visit(ctx, element, item.clone(), prepared, depth + 1, json)?
                 else {
                     return Ok(None);
                 };
@@ -519,7 +583,7 @@ fn visit(
                 Some(true) => (),
                 None => {
                     for (key, _) in &hash.buffer.data {
-                        if visit(ctx, &pair.0, key.clone(), names, depth + 1, json)?.is_none() {
+                        if visit(ctx, &pair.0, key.clone(), prepared, depth + 1, json)?.is_none() {
                             return Ok(None);
                         }
                     }
@@ -528,7 +592,7 @@ fn visit(
             let mut output = None;
             for (index, (key, item)) in hash.buffer.data.iter().enumerate() {
                 let Some((normalized, changed)) =
-                    visit(ctx, &pair.1, item.clone(), names, depth + 1, json)?
+                    visit(ctx, &pair.1, item.clone(), prepared, depth + 1, json)?
                 else {
                     return Ok(None);
                 };
@@ -555,7 +619,7 @@ fn visit(
                     continue;
                 };
                 let Some((normalized, changed)) =
-                    visit(ctx, &field.ty, item.clone(), names, depth + 1, json)?
+                    visit(ctx, &field.ty, item.clone(), prepared, depth + 1, json)?
                 else {
                     return Ok(None);
                 };
@@ -575,7 +639,7 @@ fn visit(
 fn hash_keys(ctx: &mut CallContext, ty: &Type) -> Result<Option<bool>> {
     ctx.charge(1)?;
     Ok(match &ty.kind {
-        TypeKind::Named => None,
+        TypeKind::Named | TypeKind::Class(_) => None,
         TypeKind::Scalar(Scalar::Any | Scalar::String | Scalar::Symbol) => Some(true),
         TypeKind::Union(options) => {
             let mut matches = false;
@@ -660,6 +724,8 @@ mod tests {
         let ty = Type::named("Missing".into());
         let prepared = Prepared {
             ty: &ty,
+            classes: &[],
+            nominal_scope: 0,
             names: Buffer::empty(),
         };
         let error = prepared.normalize(&mut ctx, Value::int(1)).unwrap_err();

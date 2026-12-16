@@ -252,7 +252,7 @@ fn constant(name: &str, ty: signatures::Type) -> Item {
 /// cannot have.
 fn named(ty: &Type) -> Option<&str> {
     match &ty.kind {
-        TypeKind::Named => Some(&ty.name),
+        TypeKind::Class(_) | TypeKind::Named => Some(&ty.name),
         TypeKind::Array(Some(element)) | TypeKind::Literal(Some(element)) => named(element),
         TypeKind::Hash(Some(pair)) => named(&pair.0).or_else(|| named(&pair.1)),
         TypeKind::Shape(fields, _) => fields.iter().find_map(|field| named(&field.ty)),

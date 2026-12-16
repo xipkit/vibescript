@@ -440,7 +440,8 @@ pub(crate) fn start_method(
         }
     }
     if method == Delete {
-        let (updated, removed) = mutate::call(ctx, Method::Delete, name, receiver.clone(), args)?;
+        let mut updated = receiver.clone();
+        let removed = mutate::call(ctx, Method::Delete, name, &mut updated, args)?;
         let changed = match (&receiver.0, &updated.0) {
             (Kind::Array(before), Kind::Array(after)) => before.len() != after.len(),
             (Kind::Hash(before), Kind::Hash(after)) => {
@@ -828,7 +829,7 @@ impl Loop {
                     self.keys.entry(ctx, &self.other.data, &value, hash)?
                 {
                     self.other.push(ctx, value)?;
-                    self.keys.fill(slot, hash, self.other.data.len() - 1)?;
+                    self.keys.fill(slot, self.other.data.len() - 1)?;
                     self.output.push(ctx, self.pending[0].clone())?;
                 }
             }

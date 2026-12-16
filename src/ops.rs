@@ -258,6 +258,40 @@ pub(crate) fn add(ctx: &mut CallContext, a: &mut Value, b: &Value) -> Result<()>
     Ok(())
 }
 
+/// Updates a uniquely owned container or binding `slot` in place when `left`
+/// still shares the underlying storage, returning `(old_depth, new_depth)` on
+/// success or `Err(left)` when the caller should evaluate `+` and write back.
+/// Preserves `*slot` if the addition itself fails.
+pub(crate) fn add_slot(
+    ctx: &mut CallContext,
+    slot: &mut Value,
+    left: Value,
+    right: &Value,
+    depth_limit: Option<usize>,
+) -> Result<std::result::Result<(usize, usize), Value>> {
+    if !crate::address::same_storage(slot, &left) {
+        return Ok(Err(left));
+    }
+    if let Some(sum) = immediate(ctx, Operator::Add, &left, right)? {
+        *slot = sum;
+        return Ok(Ok((0, 0)));
+    }
+    if !matches!(left.0, Kind::Bytes(_) | Kind::Array(_)) {
+        return Ok(Err(left));
+    }
+    let old_depth = slot.depth();
+    if let Some(limit) = depth_limit
+        && matches!((&left.0, &right.0), (Kind::Array(_), Kind::Array(_)))
+        && old_depth.max(right.depth()) + 1 > limit
+    {
+        return ctx.guard(ErrorKind::Recursion, "value nesting too deep");
+    }
+    drop(left);
+    add(ctx, slot, right)?;
+    let new_depth = slot.depth();
+    Ok(Ok((old_depth, new_depth)))
+}
+
 fn string_operand(ctx: &mut CallContext, value: &Value) -> Result<Value> {
     if matches!(
         value.0,
@@ -409,19 +443,7 @@ fn integers(ctx: &mut CallContext, op: &str, a: &Value, b: &Value) -> Result<Val
                 .checked_mul(n)
                 .ok_or_else(|| Error::new(ErrorKind::Memory, "string size overflow"))?;
             let mut out = Buffer::with_capacity(ctx, len)?;
-            if !s.data().is_empty() && n != 0 {
-                out.extend(ctx, s.data())?;
-                // Each pass copies everything written so far, doubling it.
-                while out.data.len() < len {
-                    ctx.charge(1)?;
-                    let count = out.data.len().min(len - out.data.len());
-                    for start in (0..count).step_by(CHUNK) {
-                        let end = count.min(start + CHUNK);
-                        ctx.work_bytes(end - start)?;
-                        out.data.extend_from_within(start..end);
-                    }
-                }
-            }
+            bytes::repeat_into(ctx, &mut out, s.data(), len)?;
             Value::from_bytes(ctx, out)
         }
         _ => Err(unsupported(op)),
@@ -909,21 +931,21 @@ pub(crate) fn normalized(index: i64, len: usize) -> Option<usize> {
 
 pub(crate) fn set_index(
     ctx: &mut CallContext,
-    root: Value,
+    root: &mut Value,
     key: Value,
     value: Value,
-) -> Result<Value> {
+) -> Result<()> {
     write_index(ctx, root, key, value, None)
 }
 
 /// Restores a detached slot using the depth it had before the update.
 pub(crate) fn write_index(
     ctx: &mut CallContext,
-    root: Value,
+    root: &mut Value,
     key: Value,
     value: Value,
     detached_depth: Option<usize>,
-) -> Result<Value> {
+) -> Result<()> {
     match &root.0 {
         Kind::Array(h) => {
             let len = h.len();
@@ -938,7 +960,7 @@ pub(crate) fn write_index(
             key.hash_key()?;
             root.set_hash_index(ctx, key, value, detached_depth)
         }
-        _ => Err(cannot_index(&root)),
+        _ => Err(cannot_index(root)),
     }
 }
 
@@ -1026,7 +1048,8 @@ pub(crate) fn method(
     match method {
         Dup | ToString => Err(crate::checked::internal("member was not dispatched")),
         Prepend | Pop | Shift | Delete | Insert | Clear | Fill | Replace => {
-            crate::mutate::call(ctx, method, name, value, args).map(|(_, result)| result)
+            let mut value = value;
+            crate::mutate::call(ctx, method, name, &mut value, args)
         }
         Empty => {
             member_arity(&value, name, args)?;
@@ -1295,6 +1318,33 @@ pub(crate) fn trim(ctx: &mut CallContext, bytes: &[u8]) -> Result<(usize, usize)
     Ok((start, end))
 }
 
+/// A literal and its failure links, built only if the subject can contain it.
+pub(crate) struct LiteralSearch {
+    needle: Value,
+    table: Buffer<usize>,
+}
+
+impl LiteralSearch {
+    /// Keeps the same needle across successive non-overlapping searches.
+    pub(crate) fn new(needle: Value) -> Self {
+        Self {
+            needle,
+            table: Buffer::empty(),
+        }
+    }
+
+    /// Returns the first matching byte range within `bytes`.
+    pub(crate) fn next(
+        &mut self,
+        ctx: &mut CallContext,
+        bytes: &[u8],
+    ) -> Result<Option<std::ops::Range<usize>>> {
+        let needle = self.needle.require_bytes()?;
+        Ok(find_with_table(ctx, bytes, needle, false, &mut self.table)?
+            .map(|start| start..start + needle.len()))
+    }
+}
+
 /// Finds the first, or with `last` the final, occurrence of `needle` with a
 /// Knuth-Morris-Pratt scan. Each byte read and each table transition is one
 /// unit of byte work, charged in chunks.
@@ -1304,6 +1354,16 @@ pub(crate) fn find(
     needle: &[u8],
     last: bool,
 ) -> Result<Option<usize>> {
+    find_with_table(ctx, bytes, needle, last, &mut Buffer::empty())
+}
+
+fn find_with_table(
+    ctx: &mut CallContext,
+    bytes: &[u8],
+    needle: &[u8],
+    last: bool,
+    table: &mut Buffer<usize>,
+) -> Result<Option<usize>> {
     if needle.is_empty() {
         return Ok(Some(if last { bytes.len() } else { 0 }));
     }
@@ -1311,19 +1371,39 @@ pub(crate) fn find(
         return Ok(None);
     }
     let mut pending = 0;
-    let mut table = Buffer::with_capacity(ctx, needle.len())?;
-    table.data.push(0usize);
-    let mut matched = 0;
-    for i in 1..needle.len() {
-        ctx.scan_bytes(&mut pending, 1)?;
-        while matched > 0 && needle.at(i)? != needle.at(matched)? {
+    if let &[byte] = needle {
+        let mut found = None;
+        for (i, chunk) in bytes.chunks(CHUNK).enumerate() {
+            if let Some(offset) = if last {
+                memchr::memrchr(byte, chunk)
+            } else {
+                memchr::memchr(byte, chunk)
+            } {
+                found = Some(i * CHUNK + offset);
+                if !last {
+                    ctx.work_bytes(offset + 1)?;
+                    break;
+                }
+            }
+            ctx.work_bytes(chunk.len())?;
+        }
+        return Ok(found);
+    }
+    if table.data.is_empty() {
+        table.ensure(ctx, needle.len())?;
+        table.data.push(0usize);
+        let mut matched = 0;
+        for i in 1..needle.len() {
             ctx.scan_bytes(&mut pending, 1)?;
-            matched = *table.at(matched - 1)?;
+            while matched > 0 && needle.at(i)? != needle.at(matched)? {
+                ctx.scan_bytes(&mut pending, 1)?;
+                matched = *table.at(matched - 1)?;
+            }
+            if needle.at(i)? == needle.at(matched)? {
+                matched += 1;
+            }
+            table.data.push(matched);
         }
-        if needle.at(i)? == needle.at(matched)? {
-            matched += 1;
-        }
-        table.data.push(matched);
     }
     let mut matched = 0;
     let mut found = None;
@@ -1589,6 +1669,29 @@ mod tests {
 
     fn ints(values: &[i64]) -> Value {
         Value::array(values.iter().copied().map(Value::int).collect())
+    }
+
+    #[test]
+    fn literal_search_reuses_failure_links_and_skips_impossible_needles() {
+        let mut ctx = CallContext::new(CallOptions::default());
+        ctx.options.limits.memory_bytes = Some(0);
+        let mut search = LiteralSearch::new(Value::bytes(b"aaab"));
+        assert_eq!(search.next(&mut ctx, b"aaa").unwrap(), None);
+        let mut bytes = vec![b'a'; CHUNK * 2];
+        bytes[CHUNK] = b'b';
+        bytes.push(b'b');
+        assert_eq!(find(&mut ctx, &bytes, b"b", false).unwrap(), Some(CHUNK));
+        assert_eq!(ctx.stats().steps, (CHUNK / 64 + 1) as u64);
+        assert_eq!(find(&mut ctx, &bytes, b"b", true).unwrap(), Some(CHUNK * 2));
+        assert_eq!(ctx.stats().peak_memory_bytes, 0);
+
+        ctx.options.limits.memory_bytes = Some(4 * size_of::<usize>());
+        for _ in 0..3 {
+            assert_eq!(search.next(&mut ctx, b"aaaaab").unwrap(), Some(2..6));
+            assert_eq!(search.next(&mut ctx, b"aaaaaa").unwrap(), None);
+        }
+        drop(search);
+        assert_eq!(ctx.stats().retained_memory_bytes, 0);
     }
 
     #[test]

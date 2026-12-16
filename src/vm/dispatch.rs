@@ -315,21 +315,22 @@ fn invoke(
             storage,
             binding.as_ref(),
         )?;
-        storage.addresses.apply_top(
+        storage.addresses.apply_top_with(
             ctx,
             address::Bindings {
-                recover: !storage.handlers.data.is_empty(),
+                recover: handlers::recover(&frames.data, &storage.handlers.data),
                 guard,
                 locals: &mut storage.locals.data,
                 globals: &mut storage.globals.data,
                 bindings: &mut storage.bindings.buffer.data,
                 namespaces: &mut storage.namespaces.data,
             },
+            &args.positional.data,
             |ctx, receiver| members::call_keywords(ctx, site, name, receiver, &args),
         )?
     } else {
-        let receiver = stack.pop()?;
-        members::call_keywords(ctx, site, name, receiver, &args)?.1
+        let mut receiver = stack.pop()?;
+        members::call_keywords(ctx, site, name, &mut receiver, &args)?
     };
     stack.push(ctx, value)?;
     Ok(())
