@@ -247,14 +247,10 @@ end
 "#,
         )
         .unwrap();
-    // The typed property's writes are checked at runtime, which takes more
-    // than the default step quota.
-    let mut options = CallOptions::default();
-    options.limits.steps = Some(5_000_000);
-    let output = script.call("make", &[], options).unwrap();
-    let mut options = CallOptions::default();
-    options.limits.steps = Some(20_000_000);
-    let counted = script.call("count", &[output.value], options).unwrap();
+    let output = script.call("make", &[], CallOptions::default()).unwrap();
+    let counted = script
+        .call("count", &[output.value], CallOptions::default())
+        .unwrap();
     assert_eq!(json(&counted.value), serde_json::json!(4096));
     assert_eq!(counted.stats.retained_memory_bytes, 0);
 }
