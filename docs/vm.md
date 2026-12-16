@@ -173,7 +173,9 @@ Unique arrays grow geometrically. For a final `out << item` in a discarded
 iteration. If doubling exceeds the remaining memory budget, growth steps
 halfway from the required length to the available headroom (falling back to
 exact capacity once headroom reaches the required length), avoiding +1-slot
-reallocation collapse without consuming the entire remaining quota. Uniquely
+reallocation collapse without consuming the entire remaining quota. If a later
+larger append does not fit alongside existing speculative slack, the buffer
+reclaims its own slack to exact length before reserving. Uniquely
 owned arrays and hashes shrink only once their length drops below one quarter
 of capacity, avoiding grow/shrink thrashing on alternating pushes and pops;
 arrays that drop below half capacity without shrinking also enable the
@@ -193,7 +195,9 @@ reallocation volume while one-shot concatenations continue to allocate exact
 capacity. Whenever doubling would exceed the call's remaining memory headroom,
 growth steps halfway from `new_len` to the available headroom (falling back to
 exact `new_len` at the quota edge), avoiding +1-byte reallocation collapse
-while still failing at the same memory boundary as exact growth.
+while still failing at the same memory boundary as exact growth. If a later
+larger append does not fit alongside existing speculative slack, the buffer
+reclaims its own slack before reserving.
 
 Calls that grow a string past exact capacity record a flag on `CallContext` and
 shrink uniquely-owned over-provisioned strings back to exact capacity on call

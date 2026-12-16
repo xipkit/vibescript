@@ -466,8 +466,15 @@ impl Bytes {
         if suffix.is_empty() {
             return ctx.checkpoint();
         }
-        let old_cap = owned.data.original.capacity();
+        let mut old_cap = owned.data.original.capacity();
         if new_len > old_cap {
+            if let Some(limit) = ctx.options.limits.memory_bytes {
+                let headroom = limit.saturating_sub(ctx.memory_used());
+                if new_len > headroom && old_cap > old_len {
+                    Self::shrink_owned_to_exact(owned, ctx);
+                    old_cap = owned.data.original.capacity();
+                }
+            }
             let mut target = new_len.max(old_cap.saturating_mul(2));
             if let Some(limit) = ctx.options.limits.memory_bytes {
                 let headroom = limit.saturating_sub(ctx.memory_used());
@@ -530,23 +537,27 @@ impl Bytes {
             && owned.data.shared.get().is_none()
             && ctx.owns(&owned.charge)
         {
-            let old_cap = owned.data.original.capacity();
-            let len = owned.data.original.len();
-            if old_cap > len
-                && let Some(temporary) = ctx.reserve_cleanup(len)
-            {
-                owned.data.original.shrink_to_fit();
-                let new_cap = owned.data.original.capacity();
-                if let Some(charge) = &mut owned.charge
-                    && let Some(freed) = old_cap.checked_sub(new_cap)
-                    && freed > 0
-                {
-                    charge.release(freed);
-                }
-                drop(temporary);
-            }
+            Self::shrink_owned_to_exact(owned, ctx);
         }
         self.0 = Repr::Owned(PackedArc::from_arc(arc), Bounds::FULL);
+    }
+
+    fn shrink_owned_to_exact(owned: &mut Owned, ctx: &CallContext) {
+        let old_cap = owned.data.original.capacity();
+        let len = owned.data.original.len();
+        if old_cap > len
+            && let Some(temporary) = ctx.reserve_cleanup(len)
+        {
+            owned.data.original.shrink_to_fit();
+            let new_cap = owned.data.original.capacity();
+            if let Some(charge) = &mut owned.charge
+                && let Some(freed) = old_cap.checked_sub(new_cap)
+                && freed > 0
+            {
+                charge.release(freed);
+            }
+            drop(temporary);
+        }
     }
 }
 
@@ -989,6 +1000,43 @@ mod tests {
         );
         drop(bytes);
         assert_eq!(ctx.stats().retained_memory_bytes, 0);
+    }
+
+    #[test]
+    fn in_place_append_reclaims_speculative_slack_for_larger_appends() {
+        // 100-byte string under budget 250: 1-byte append grows with slack to 125;
+        // a follow-up 26-byte append (new_len = 127) and even an exact-edge 48-byte
+        // append (101 + 149 = 250) must succeed by reclaiming slack first, while
+        // 49 bytes (101 + 150 = 251) must fail cleanly with Memory.
+        for (second_len, should_succeed) in [(26usize, true), (48, true), (49, false)] {
+            let mut ctx = CallContext::new(Default::default());
+            let mut buf = Buffer::with_capacity(&mut ctx, 100).unwrap();
+            buf.extend(&mut ctx, &[b'a'; 100]).unwrap();
+            let mut bytes = Bytes::new(&mut ctx, buf).unwrap();
+            let limit = Bytes::header_bytes() + 250;
+            ctx.options.limits.memory_bytes = Some(limit);
+
+            assert!(bytes.try_append_in_place(&mut ctx, b"x").unwrap());
+            assert_eq!(bytes.data().len(), 101);
+            assert_eq!(
+                ctx.stats().retained_memory_bytes,
+                Bytes::header_bytes() + 125
+            );
+
+            let suffix = vec![b'b'; second_len];
+            let result = bytes.try_append_in_place(&mut ctx, &suffix);
+            if should_succeed {
+                assert!(result.unwrap(), "second_len={second_len}");
+                assert_eq!(bytes.data().len(), 101 + second_len);
+                assert!(ctx.stats().peak_memory_bytes <= limit);
+            } else {
+                assert_eq!(result.unwrap_err().kind, ErrorKind::Memory);
+                assert_eq!(bytes.data().len(), 101);
+                assert!(ctx.stats().peak_memory_bytes <= limit);
+            }
+            drop(bytes);
+            assert_eq!(ctx.stats().retained_memory_bytes, 0);
+        }
     }
 
     #[test]

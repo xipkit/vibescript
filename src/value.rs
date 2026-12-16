@@ -691,8 +691,15 @@ impl Value {
                 .transpose()?;
             let writable = Arc::get_mut(copy.as_mut().unwrap_or(heap))
                 .ok_or(crate::checked::violation("array must be uniquely owned"))?;
-            let old_capacity = writable.buffer.data.capacity();
+            let mut old_capacity = writable.buffer.data.capacity();
             if capacity > old_capacity {
+                if let Some(limit) = ctx.options.limits.memory_bytes {
+                    let headroom = limit.saturating_sub(ctx.memory_used()) / size_of::<Value>();
+                    if capacity > headroom && old_capacity > original_len {
+                        writable.buffer.shrink_to_exact(ctx);
+                        old_capacity = writable.buffer.data.capacity();
+                    }
+                }
                 let mut target = old_capacity
                     .saturating_mul(2)
                     .clamp(capacity, capacity.saturating_add(remaining));
@@ -1068,6 +1075,41 @@ mod tests {
         assert_eq!(heap.buffer.data.capacity(), 105);
         drop(items);
         assert_eq!(ctx.stats().retained_memory_bytes, 0);
+    }
+
+    #[test]
+    fn array_growth_reclaims_speculative_slack_for_larger_appends() {
+        // 100-slot array under 250-slot budget: 1-slot push grows with slack to 125;
+        // a follow-up 26-slot or exact-edge 48-slot append (101 + 149 = 250) must
+        // succeed by reclaiming slack first, while 49 slots (101 + 150 = 251) fails.
+        for (second_len, should_succeed) in [(26usize, true), (48, true), (49, false)] {
+            let mut ctx = CallContext::new(CallOptions::default());
+            let initial = vec![Value::int(1); 100];
+            let mut items = ctx.array(&initial).unwrap();
+            let limit = Heap::<Value>::header_bytes() + 250 * size_of::<Value>();
+            ctx.options.limits.memory_bytes = Some(limit);
+
+            items.extend_array(&mut ctx, &[Value::int(2)]).unwrap();
+            assert_eq!(items.as_array().unwrap().len(), 101);
+            assert_eq!(
+                ctx.stats().retained_memory_bytes,
+                Heap::<Value>::header_bytes() + 125 * size_of::<Value>()
+            );
+
+            let extra = vec![Value::int(3); second_len];
+            let result = items.extend_array(&mut ctx, &extra);
+            if should_succeed {
+                result.unwrap();
+                assert_eq!(items.as_array().unwrap().len(), 101 + second_len);
+                assert!(ctx.stats().peak_memory_bytes <= limit);
+            } else {
+                assert_eq!(result.unwrap_err().kind, ErrorKind::Memory);
+                assert_eq!(items.as_array().unwrap().len(), 101);
+                assert!(ctx.stats().peak_memory_bytes <= limit);
+            }
+            drop(items);
+            assert_eq!(ctx.stats().retained_memory_bytes, 0);
+        }
     }
 
     #[test]
