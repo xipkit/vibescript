@@ -1,63 +1,35 @@
-use crate::checked::Checked;
 use crate::{
-    CallContext, ErrorKind, Result,
-    budget::{Buffer, CHUNK},
+    CallContext, Result,
+    checked::violation,
+    memo::{Key, Memo},
 };
-use std::mem::size_of;
+use std::num::NonZeroUsize;
 
-/// Tables up to this many slots are cleared in place; larger ones are released.
-const RETAINED_SLOTS: usize = 64;
+type Pair = (NonZeroUsize, usize);
 
-/// Container pairs that one structural comparison has finished, keyed by the
-/// storage addresses of both sides.
-///
-/// Values are immutable and stay borrowed while a comparison runs, so an
-/// address pair names the same two containers until the table is cleared.
-/// Shared subtrees are then compared once per pair rather than once per path
-/// that reaches them. Insertions and growth are charged. Probes are expected
-/// constant time and uncharged, because addresses, unlike the number of
-/// entries, vary between runs.
-pub(crate) struct Pairs<T> {
-    slots: Buffer<(usize, usize, T)>,
-    len: usize,
-}
-
-impl<T: Copy + Default> Pairs<T> {
-    pub fn new() -> Self {
-        Self {
-            slots: Buffer::empty(),
-            len: 0,
-        }
-    }
-
-    fn hash(left: usize, right: usize) -> usize {
-        let mut hash =
-            (left as u64).wrapping_mul(0x9e3779b97f4a7c15) ^ (right as u64).rotate_left(27);
+impl Key for Pair {
+    fn hash(self) -> usize {
+        let mut hash = (self.0.get() as u64).wrapping_mul(0x9e3779b97f4a7c15)
+            ^ (self.1 as u64).rotate_left(27);
         hash ^= hash >> 33;
         hash = hash.wrapping_mul(0xff51afd7ed558ccd);
         crate::numeric::hash_word(hash ^ (hash >> 33))
     }
+}
 
-    /// Returns the slot holding the pair, or the vacant slot it would occupy.
-    fn slot(&self, left: usize, right: usize) -> crate::checked::Access<usize> {
-        let mask = self.slots.data.len() - 1;
-        let mut slot = Self::hash(left, right) & mask;
-        loop {
-            let (a, b, _) = *self.slots.at(slot)?;
-            if a == 0 || (a == left && b == right) {
-                return Ok(slot);
-            }
-            slot = (slot + 1) & mask;
-        }
+/// Container pairs that one structural comparison has finished. Values stay
+/// borrowed for the comparison, keeping both addresses valid until clear.
+pub(crate) struct Pairs<T>(Memo<Pair, T>);
+
+impl<T: Copy> Pairs<T> {
+    /// Starts a comparison without allocating storage.
+    pub fn new() -> Self {
+        Self(Memo::new())
     }
 
     /// Returns the result recorded for a pair of nonzero addresses.
     pub fn get(&self, left: usize, right: usize) -> Option<T> {
-        if self.len == 0 {
-            return None;
-        }
-        let (a, _, value) = *self.slots.data.get(self.slot(left, right).ok()?)?;
-        (a != 0).then_some(value)
+        self.0.get((NonZeroUsize::new(left)?, right)).copied()
     }
 
     /// Records the result for a pair of nonzero addresses not yet recorded.
@@ -68,54 +40,21 @@ impl<T: Copy + Default> Pairs<T> {
         right: usize,
         value: T,
     ) -> Result<()> {
-        debug_assert!(left != 0 && self.get(left, right).is_none());
-        ctx.charge(1)?;
-        if 2 * (self.len + 1) > self.slots.data.len() {
-            let Some(size) = self.slots.data.len().checked_mul(2).map(|n| n.max(8)) else {
-                return ctx.fail(ErrorKind::Memory, "comparison memo size overflow");
-            };
-            let mut slots = Buffer::with_capacity(ctx, size)?;
-            let empty = (0, 0, T::default());
-            while slots.data.len() < size {
-                let end = size.min(slots.data.len() + CHUNK / size_of::<(usize, usize, T)>());
-                ctx.work_bytes((end - slots.data.len()) * size_of::<(usize, usize, T)>())?;
-                slots.data.resize(end, empty);
-            }
-            let old = std::mem::replace(&mut self.slots, slots);
-            for &(a, b, value) in &old.data {
-                if a != 0 {
-                    ctx.charge(1)?;
-                    let slot = self.slot(a, b)?;
-                    *self.slots.at_mut(slot)? = (a, b, value);
-                }
-            }
-        }
-        let slot = self.slot(left, right)?;
-        *self.slots.at_mut(slot)? = (left, right, value);
-        self.len += 1;
+        let left = NonZeroUsize::new(left).ok_or(violation("missing container address"))?;
+        self.0.insert(ctx, (left, right), value)?;
         Ok(())
     }
 
     /// Forgets every pair before the compared values may be released.
     pub fn clear(&mut self, ctx: &mut CallContext) -> Result<()> {
-        if self.len == 0 {
-            return Ok(());
-        }
-        self.len = 0;
-        if self.slots.data.len() > RETAINED_SLOTS {
-            self.slots = Buffer::empty();
-            return Ok(());
-        }
-        ctx.work_bytes(std::mem::size_of_val(self.slots.data.as_slice()))?;
-        self.slots.data.fill((0, 0, T::default()));
-        Ok(())
+        self.0.clear(ctx)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::CallOptions;
+    use crate::{CallOptions, ErrorKind};
 
     #[test]
     fn growth_and_clearing_are_charged_by_entry_count_alone() {
