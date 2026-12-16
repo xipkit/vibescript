@@ -414,6 +414,28 @@ impl Hash {
         Ok(())
     }
 
+    fn mutate_preserving<T>(
+        ctx: &mut CallContext,
+        hash: &mut Arc<Self>,
+        action: impl FnOnce(&mut CallContext, &mut Self) -> Result<T>,
+    ) -> Result<(T, Option<Arc<Self>>)> {
+        if !ctx.preserve_on_depth_drop() {
+            let writable = Self::make_mut(ctx, hash)?;
+            let result = action(ctx, writable)?;
+            return Ok((result, None));
+        }
+        let backup = hash.clone();
+        let result = match Self::make_mut(ctx, hash).and_then(|writable| action(ctx, writable)) {
+            Ok(result) => result,
+            Err(error) => {
+                *hash = backup;
+                return Err(error);
+            }
+        };
+        let dropped = usize::from(hash.depth) < usize::from(backup.depth);
+        Ok((result, dropped.then_some(backup)))
+    }
+
     pub(crate) fn write_preserving(
         ctx: &mut CallContext,
         hash: &mut Arc<Self>,
@@ -424,9 +446,11 @@ impl Hash {
         if hash.tag.protected() {
             return Err(hash.tag.mutation_error("assignment"));
         }
-        if Arc::get_mut(hash).is_none() || !ctx.preserve_on_depth_drop() {
-            Self::make_mut(ctx, hash)?.write(ctx, key, value, detached_depth)?;
-            return Ok(None);
+        if !ctx.preserve_on_depth_drop() || Arc::get_mut(hash).is_none() {
+            return Self::mutate_preserving(ctx, hash, |ctx, writable| {
+                writable.write(ctx, key, value, detached_depth)
+            })
+            .map(|((), backup)| backup);
         }
         let limit = ctx.depth_limit();
         let (existing, hash_val, depth, at_max) =
@@ -726,9 +750,11 @@ impl Hash {
         hash: &mut Arc<Self>,
         indices: Buffer<usize>,
     ) -> Result<Option<Arc<Self>>> {
-        if Arc::get_mut(hash).is_none() || !ctx.preserve_on_depth_drop() {
-            Self::make_mut(ctx, hash)?.remove_keys(ctx, indices)?;
-            return Ok(None);
+        if !ctx.preserve_on_depth_drop() || Arc::get_mut(hash).is_none() {
+            return Self::mutate_preserving(ctx, hash, |ctx, writable| {
+                writable.remove_keys(ctx, indices)
+            })
+            .map(|((), backup)| backup);
         }
         let mut plan = hash.prepare_remove_keys(ctx, indices, true)?;
         if plan.deepest_removed && plan.depth < usize::from(hash.depth) {
@@ -878,9 +904,8 @@ impl Hash {
         hash: &mut Arc<Self>,
         index: usize,
     ) -> Result<(Value, Option<Arc<Self>>)> {
-        if Arc::get_mut(hash).is_none() || !ctx.preserve_on_depth_drop() {
-            let removed = Self::make_mut(ctx, hash)?.remove(ctx, index)?;
-            return Ok((removed, None));
+        if !ctx.preserve_on_depth_drop() || Arc::get_mut(hash).is_none() {
+            return Self::mutate_preserving(ctx, hash, |ctx, writable| writable.remove(ctx, index));
         }
         let mut plan = hash.prepare_remove(ctx, index, true)?;
         if let Some((depth, at_max)) = plan.new_depth

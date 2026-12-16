@@ -540,4 +540,18 @@ run
         parsed,
         serde_json::json!(["value nesting too deep", [1, 2, 3, 4, 5]])
     );
+
+    // Same-frame `begin..rescue` with flat depth >= 2 local inside pending assignment selector.
+    assert_eq!(
+        result(
+            "def run -> array<any>\n  a = [[1]]\n  b = [0]\n  begin\n    b[begin\n      a.clear\n      0\n    end] = 1\n  rescue\n    nil\n  end\n  a\nend\nrun"
+        ),
+        serde_json::json!([])
+    );
+    assert_eq!(
+        result(
+            "def run -> array<any>\n  a = [[1]]\n  b = [0]\n  begin\n    b[begin\n      a.delete_if { |v| raise \"stop\" if v[0] == 1; true }\n      0\n    end] = 1\n  rescue\n    nil\n  end\n  a\nend\nrun"
+        ),
+        serde_json::json!([[1]])
+    );
 }

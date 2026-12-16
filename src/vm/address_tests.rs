@@ -1167,3 +1167,280 @@ fn local_quota_unwind_preserves_flat_and_nested_containers() {
         );
     }
 }
+
+#[test]
+fn local_flat_depth_two_with_pending_address_does_not_underflow() {
+    let mut ctx = CallContext::new(CallOptions::default());
+    let inner = ctx.array(&[Value::int(1)]).unwrap();
+    let nested = ctx.array(&[inner]).unwrap();
+    let outer = ctx.array(&[Value::int(0)]).unwrap();
+    let mut locals = vec![Some(nested), Some(outer)];
+    let mut globals = Vec::new();
+    let mut bindings = Vec::new();
+    let mut namespaces = Vec::new();
+    let mut addresses = address::Addresses::empty();
+    let guarded = address::Recover::Active { locals_before: 2 };
+
+    // Pending outer address (`path_base == 0`) while mutating flat depth-2 local `locals[0]`.
+    addresses
+        .push(&mut ctx, Address::new(Some(1), locals[1].clone().unwrap()))
+        .unwrap();
+    addresses
+        .push(&mut ctx, Address::new(Some(0), locals[0].clone().unwrap()))
+        .unwrap();
+    addresses
+        .apply_top(
+            &mut ctx,
+            local_bindings(
+                guarded,
+                &mut locals,
+                &mut globals,
+                &mut bindings,
+                &mut namespaces,
+            ),
+            |ctx, leaf| {
+                leaf.keep_array_range(ctx, 0, 0)?;
+                Ok(leaf.clone())
+            },
+        )
+        .unwrap();
+    assert_eq!(array_ints(locals[0].as_ref().unwrap()), Vec::<i64>::new());
+
+    // Error unwind under the same shape (depth >= 2, `path_len == 0`, `path_base == 0`,
+    // non-empty `pending`) still restores the original depth-2 local without underflow.
+    let inner2 = ctx.array(&[Value::int(7)]).unwrap();
+    locals[0] = Some(ctx.array(&[inner2]).unwrap());
+    addresses
+        .push(&mut ctx, Address::new(Some(0), locals[0].clone().unwrap()))
+        .unwrap();
+    let err = addresses
+        .apply_top(
+            &mut ctx,
+            local_bindings(
+                guarded,
+                &mut locals,
+                &mut globals,
+                &mut bindings,
+                &mut namespaces,
+            ),
+            |ctx, leaf| {
+                crate::mutate::call(
+                    ctx,
+                    crate::bytecode::Method::Insert,
+                    "insert",
+                    leaf,
+                    &[Value::int(-99), Value::int(1)],
+                )
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Argument);
+    let restored = locals[0].as_ref().unwrap().as_array().unwrap();
+    assert_eq!(array_ints(&restored[0]), vec![7]);
+}
+
+#[test]
+fn local_shared_intermediate_hop_write_back_keeps_parent_depth_limit() {
+    let mut ctx = CallContext::new(CallOptions::default());
+    // `leaf` has depth `MAX_VALUE_DEPTH - 2` (9998) and > 64 bytes; `mid` is shared at
+    // depth `9999`, and `root` is unique at depth `MAX_VALUE_DEPTH` (10000).
+    let mut large_leaf_seed = Value::int(1);
+    for _ in 0..(crate::budget::MAX_VALUE_DEPTH - 3) {
+        large_leaf_seed = Value::array(vec![large_leaf_seed]);
+    }
+    let deep_child = ctx.import(&large_leaf_seed).unwrap();
+    assert_eq!(deep_child.depth(), crate::budget::MAX_VALUE_DEPTH - 3);
+    let mut leaf_items = vec![deep_child];
+    for i in 1..16 {
+        leaf_items.push(Value::int(i));
+    }
+    let leaf = ctx.array(&leaf_items).unwrap();
+    assert_eq!(leaf.depth(), crate::budget::MAX_VALUE_DEPTH - 2);
+    let shared_mid = ctx.array(&[leaf]).unwrap();
+    assert_eq!(shared_mid.depth(), crate::budget::MAX_VALUE_DEPTH - 1);
+    let shared_mid_alias = shared_mid.clone();
+    let root = ctx.array(&[shared_mid]).unwrap();
+    assert_eq!(root.depth(), crate::budget::MAX_VALUE_DEPTH);
+
+    let mut locals = vec![Some(root)];
+    let mut globals = Vec::new();
+    let mut bindings = Vec::new();
+    let mut namespaces = Vec::new();
+    let mut addresses = address::Addresses::empty();
+    let guarded = address::Recover::Active { locals_before: 1 };
+
+    // Pushing a scalar preserves `leaf.depth()` (9998) and must succeed when writing
+    // back into `shared_mid` (whose valid depth is 9999 < 10000).
+    addresses
+        .push(&mut ctx, Address::new(Some(0), locals[0].clone().unwrap()))
+        .unwrap();
+    addresses.index_top(&mut ctx, &[Value::int(0)]).unwrap();
+    addresses.index_top(&mut ctx, &[Value::int(0)]).unwrap();
+    addresses
+        .apply_top(
+            &mut ctx,
+            local_bindings(
+                guarded,
+                &mut locals,
+                &mut globals,
+                &mut bindings,
+                &mut namespaces,
+            ),
+            |ctx, leaf| {
+                leaf.extend_array(ctx, &[Value::int(99)])?;
+                Ok(leaf.clone())
+            },
+        )
+        .unwrap();
+    let updated_root = locals[0].as_ref().unwrap().as_array().unwrap();
+    assert_eq!(
+        updated_root[0].as_array().unwrap()[0]
+            .as_array()
+            .unwrap()
+            .len(),
+        17
+    );
+    assert_eq!(
+        shared_mid_alias.as_array().unwrap()[0]
+            .as_array()
+            .unwrap()
+            .len(),
+        16
+    );
+
+    // Exceeding the leaf cap (`9998`) via a deeper element still rejects cleanly.
+    let mut too_deep_seed = Value::int(2);
+    for _ in 0..(crate::budget::MAX_VALUE_DEPTH - 2) {
+        too_deep_seed = Value::array(vec![too_deep_seed]);
+    }
+    let too_deep = ctx.import(&too_deep_seed).unwrap();
+    addresses
+        .push(&mut ctx, Address::new(Some(0), locals[0].clone().unwrap()))
+        .unwrap();
+    addresses.index_top(&mut ctx, &[Value::int(0)]).unwrap();
+    addresses.index_top(&mut ctx, &[Value::int(0)]).unwrap();
+    let err = addresses
+        .apply_top(
+            &mut ctx,
+            local_bindings(
+                guarded,
+                &mut locals,
+                &mut globals,
+                &mut bindings,
+                &mut namespaces,
+            ),
+            |ctx, leaf| {
+                leaf.extend_array(ctx, std::slice::from_ref(&too_deep))?;
+                Ok(leaf.clone())
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Recursion);
+    let intact_root = locals[0].as_ref().unwrap().as_array().unwrap();
+    assert_eq!(
+        intact_root[0].as_array().unwrap()[0]
+            .as_array()
+            .unwrap()
+            .len(),
+        17
+    );
+}
+
+#[test]
+fn local_shared_hash_leaf_preserves_original_on_parent_depth_drop_rescan_error() {
+    for op in ["remove", "write", "remove_keys"] {
+        let mut ctx = CallContext::new(CallOptions::default());
+        let deep_elem = ctx.array(&[Value::int(99)]).unwrap();
+        let mut child_pairs = Vec::new();
+        for i in 0..20 {
+            let v = if i == 0 {
+                deep_elem.clone()
+            } else {
+                Value::int(i)
+            };
+            child_pairs.push((format!("c{i}").into_bytes(), v));
+        }
+        let child_hash = ctx.import(&Value::hash(child_pairs)).unwrap();
+        let mut root_elems = vec![child_hash.clone()];
+        for i in 1..20 {
+            root_elems.push(Value::int(i));
+        }
+        let root_template = ctx.import(&Value::array(root_elems)).unwrap();
+
+        let guarded = address::Recover::Active { locals_before: 1 };
+        let run_once = |ctx: &mut CallContext,
+                        locals: &mut Vec<Option<Value>>,
+                        _alias: &Value|
+         -> Result<()> {
+            let mut globals = Vec::new();
+            let mut bindings = Vec::new();
+            let mut namespaces = Vec::new();
+            let mut addresses = address::Addresses::empty();
+            let c0_key = ctx.bytes(b"c0").unwrap();
+            addresses
+                .push(ctx, Address::new(Some(0), locals[0].clone().unwrap()))
+                .unwrap();
+            addresses.index_top(ctx, &[Value::int(0)]).unwrap();
+            addresses.apply_top(
+                ctx,
+                local_bindings(
+                    guarded,
+                    locals,
+                    &mut globals,
+                    &mut bindings,
+                    &mut namespaces,
+                ),
+                |ctx, leaf| match op {
+                    "remove" => leaf.delete_hash(ctx, &c0_key),
+                    "write" => {
+                        leaf.set_hash_index(ctx, c0_key.clone(), Value::int(0), None)?;
+                        Ok(leaf.clone())
+                    }
+                    "remove_keys" => {
+                        if let crate::value::Kind::Hash(hash) = &mut leaf.0 {
+                            let mut indices = crate::budget::Buffer::with_capacity(ctx, 1)?;
+                            indices.push(ctx, 0)?;
+                            if let Some(old) =
+                                crate::hash::Hash::remove_keys_preserving(ctx, hash, indices)?
+                            {
+                                ctx.depth_drop_backup = Some(Value(crate::value::Kind::Hash(old)));
+                            }
+                        }
+                        Ok(leaf.clone())
+                    }
+                    _ => Err(Error::new(ErrorKind::Runtime, "unexpected op")),
+                },
+            )?;
+            Ok(())
+        };
+
+        let total_steps = {
+            let mut ctx = CallContext::new(CallOptions::default());
+            let imported = ctx.import(&root_template).unwrap();
+            let alias = imported.as_array().unwrap()[0].clone();
+            let mut locals = vec![Some(imported)];
+            let before = ctx.stats().steps;
+            run_once(&mut ctx, &mut locals, &alias).unwrap();
+            ctx.stats().steps - before
+        };
+
+        for budget in 1..total_steps {
+            let mut ctx = CallContext::new(CallOptions::default());
+            let imported = ctx.import(&root_template).unwrap();
+            let alias = imported.as_array().unwrap()[0].clone();
+            let mut locals = vec![Some(imported)];
+            ctx.options.limits.steps = Some(ctx.stats().steps + budget);
+            let err = run_once(&mut ctx, &mut locals, &alias).unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Steps, "op={op} budget={budget}");
+            let restored_root = locals[0].as_ref().unwrap().as_array().unwrap();
+            let restored_hash = restored_root[0].as_hash().unwrap();
+            assert_eq!(restored_hash.len(), 20, "op={op} budget={budget}");
+            assert_eq!(
+                restored_hash[0].1.as_array().unwrap()[0].as_int(),
+                Some(99),
+                "op={op} budget={budget}"
+            );
+            assert_eq!(alias.as_hash().unwrap().len(), 20);
+        }
+    }
+}

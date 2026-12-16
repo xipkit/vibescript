@@ -884,13 +884,14 @@ impl Addresses {
                 }
             }
         }
+        let base_depth_limit = ctx.depth_limit;
         let depth_limit = if rollback && detached_end > path_base {
-            ctx.depth_limit
-                .min(crate::budget::MAX_VALUE_DEPTH - path_len)
+            base_depth_limit.min(crate::budget::MAX_VALUE_DEPTH - path_len)
         } else {
-            ctx.depth_limit
+            base_depth_limit
         };
         let preserve_on_depth_drop = rollback
+            && path_len != 0
             && detached_end == path_base + path_len
             && value.depth() >= 2
             && hops
@@ -933,6 +934,11 @@ impl Addresses {
                 .hops
                 .pop()
                 .ok_or(crate::checked::violation("address hop must be present"))?;
+            if rollback && detached_end > path_base {
+                let remaining = hops.hops.len() - path_base;
+                ctx_guard.ctx.depth_limit =
+                    base_depth_limit.min(crate::budget::MAX_VALUE_DEPTH - remaining);
+            }
             let step = (|| -> Result<()> {
                 ctx_guard.ctx.charge(1)?;
                 let old_hop = forward.then(|| hop.container.clone());
