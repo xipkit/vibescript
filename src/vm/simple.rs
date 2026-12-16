@@ -599,7 +599,7 @@ fn addressed(
         Extended::AddressTarget(n, read) => address_target(ctx, frame, storage, stack, n, read),
         Extended::AddressStore => address_store(ctx, outer, frame, storage, stack),
         Extended::AddressAdd => address_add(ctx, outer, frame, storage, stack),
-        Extended::ConcatStore(n, count, _) => concat_store(
+        Extended::ConcatStore(n, _, count, _) => concat_store(
             ctx, outer, function, frame, storage, stack, n, count, shadowed,
         ),
         Extended::TextStart => text_start(ctx, frame, storage),

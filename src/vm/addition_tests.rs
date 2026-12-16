@@ -484,3 +484,102 @@ fn in_place_add_helpers_reuse_unique_buffers_and_preserve_on_type_and_step_failu
         }
     }
 }
+
+#[test]
+fn concat_store_encodes_concat_member_slot_and_preserves_instance_on_failure() {
+    let body = r##"
+class Box
+  getter text: string
+  def initialize(text: string)
+    @text = text
+  end
+  def concat(s: string) -> Box
+    if s == "boom"
+      raise "concat-boom"
+    end
+    Box.new(@text + s)
+  end
+end
+def run(iters: int) -> array<any>
+  b = Box.new("a")
+  i = 0
+  while i < iters
+    b = b.concat("b")
+    i += 1
+  end
+  recovered = begin
+    b = b.concat("boom")
+    "unexpected"
+  rescue RuntimeError
+    b.text
+  end
+  [b.text.length, recovered.length]
+end
+"##;
+    let build = |pad_count: usize| {
+        let mut padding = String::from("class Pad\n");
+        for idx in 0..pad_count {
+            padding.push_str(&format!("  def m_{idx} -> int\n    0\n  end\n"));
+        }
+        padding.push_str("end\ndef dead_members(x: Pad) -> int\n  if false\n");
+        for idx in 0..pad_count {
+            padding.push_str(&format!("    x.m_{idx}\n"));
+        }
+        padding.push_str("  end\n  0\nend\n");
+        format!("{padding}{body}")
+    };
+
+    let baseline = Engine::new().compile(&build(1)).unwrap();
+    let baseline_short = baseline
+        .call("run", &[Value::int(16)], CallOptions::default())
+        .unwrap();
+    let baseline_long = baseline
+        .call("run", &[Value::int(128)], CallOptions::default())
+        .unwrap();
+    assert_eq!(
+        baseline_long
+            .value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_int().unwrap())
+            .collect::<Vec<_>>(),
+        vec![129, 129]
+    );
+
+    // Place 5,000 distinct member names before `concat` so `concat` sits at a large
+    // member slot, then verify `ConcatStore` encodes that slot directly (no scan).
+    let padded = Engine::new().compile(&build(5_000)).unwrap();
+    let padded_short = padded
+        .call("run", &[Value::int(16)], CallOptions::default())
+        .unwrap();
+    let padded_long = padded
+        .call("run", &[Value::int(128)], CallOptions::default())
+        .unwrap();
+    assert_eq!(
+        padded_long
+            .value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_int().unwrap())
+            .collect::<Vec<_>>(),
+        vec![129, 129]
+    );
+    assert_eq!(
+        padded_long.stats.steps - padded_short.stats.steps,
+        baseline_long.stats.steps - baseline_short.stats.steps
+    );
+
+    let program = &padded.inner.code.program;
+    let concat_slot = program
+        .extended
+        .iter()
+        .find_map(|ext| match *ext {
+            crate::bytecode::Extended::ConcatStore(_, name, _, _) => Some(name),
+            _ => None,
+        })
+        .expect("expected ConcatStore opcode for b = b.concat(...)");
+    assert!(concat_slot >= 5_000, "unexpected slot {concat_slot}");
+    assert_eq!(program.members.get(concat_slot as usize), Some("concat"));
+}

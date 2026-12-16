@@ -755,3 +755,65 @@ end
         vec![2, 2, 2, 2, 2]
     );
 }
+
+#[test]
+fn file_binding_chained_addition_defers_publication_until_rhs_succeeds() {
+    let mut files = std::collections::BTreeMap::new();
+    files.insert(
+        "chained_mod.vibe".to_owned(),
+        r##"
+s = "old"
+t = "old"
+u = "fresh"
+def read_s -> string
+  s
+end
+def read_t -> string
+  t
+end
+def boom_tail -> string
+  raise "tail-boom"
+end
+t = t + "x" + read_t
+def top_t -> string
+  t
+end
+def concat_read -> string
+  s = s + "x" + read_s
+end
+def fail_tail -> string
+  u = u + "x" + boom_tail
+end
+def u_val -> string
+  u
+end
+"##
+        .to_owned(),
+    );
+
+    let mut engine = Engine::new();
+    engine.set_module_sources(files).unwrap();
+    let script = engine
+        .compile(
+            r##"
+m = require("chained_mod")
+first = m.concat_read
+after_fail = begin
+  m.fail_tail
+rescue RuntimeError
+  m.u_val
+end
+[m.top_t, first, after_fail, m.u_val]
+"##,
+        )
+        .unwrap();
+    let out = script.run(CallOptions::default()).unwrap();
+    let values = out
+        .value
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| std::str::from_utf8(v.as_bytes().unwrap()).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(values, vec!["oldxold", "oldxold", "fresh", "fresh"]);
+}

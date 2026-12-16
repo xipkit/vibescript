@@ -112,7 +112,7 @@ pub(crate) enum Op {
     /// The flag marks an append whose enclosing loop result is unused.
     Shovel(CallSite, bool),
     AddStore(u32, bool),
-    ConcatStore(u32, u32, bool),
+    ConcatStore(u32, u32, u32, bool),
     Array(u32),
     TextStart,
     TextPrefix,
@@ -208,7 +208,7 @@ pub(crate) enum Extended {
     AddressTarget(u32, bool),
     AddressStore,
     AddressAdd,
-    ConcatStore(u32, u32, bool),
+    ConcatStore(u32, u32, u32, bool),
     TextStart,
     TextPrefix,
     TextPart,
@@ -227,7 +227,7 @@ impl Extended {
             Self::AddressTarget(count, read) => Op::AddressTarget(count, read),
             Self::AddressStore => Op::AddressStore,
             Self::AddressAdd => Op::AddressAdd,
-            Self::ConcatStore(slot, count, auto) => Op::ConcatStore(slot, count, auto),
+            Self::ConcatStore(slot, name, count, auto) => Op::ConcatStore(slot, name, count, auto),
             Self::TextStart => Op::TextStart,
             Self::TextPrefix => Op::TextPrefix,
             Self::TextPart => Op::TextPart,
@@ -1796,7 +1796,9 @@ impl Compiler<'_> {
             Op::AddressTarget(count, read) => Some(Extended::AddressTarget(count, read)),
             Op::AddressStore => Some(Extended::AddressStore),
             Op::AddressAdd => Some(Extended::AddressAdd),
-            Op::ConcatStore(slot, count, auto) => Some(Extended::ConcatStore(slot, count, auto)),
+            Op::ConcatStore(slot, name, count, auto) => {
+                Some(Extended::ConcatStore(slot, name, count, auto))
+            }
             Op::TextStart => Some(Extended::TextStart),
             Op::TextPrefix => Some(Extended::TextPrefix),
             Op::TextPart => Some(Extended::TextPart),
@@ -2970,8 +2972,14 @@ impl<'a, 'x> Compiling<'a, 'x> {
                         c.emit(Op::BypassEnd(narrow(slots)?));
                     }
                     let auto = *form == CallForm::Auto;
-                    c.call_site("concat", auto)?;
-                    let store = c.emit(Op::ConcatStore(narrow(slot)?, narrow(args.len())?, auto));
+                    let site = c.call_site("concat", auto)?;
+                    debug_assert!(site.method.is_none() && site.iteration.is_none() && !site.scope);
+                    let store = c.emit(Op::ConcatStore(
+                        narrow(slot)?,
+                        site.name,
+                        narrow(args.len())?,
+                        auto,
+                    ));
                     *c.instructions.locations.at_mut(store)? = rhs.offset;
                     return Ok(());
                 }

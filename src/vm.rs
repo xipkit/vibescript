@@ -920,7 +920,9 @@ impl Run {
                 Op::Declare(n) => Op::Declare(bound(n)?),
                 Op::Store(n) => Op::Store(bound(n)?),
                 Op::AddStore(n, number) => Op::AddStore(bound(n)?, number),
-                Op::ConcatStore(n, count, auto) => Op::ConcatStore(bound(n)?, count, auto),
+                Op::ConcatStore(n, name, count, auto) => {
+                    Op::ConcatStore(bound(n)?, name, count, auto)
+                }
                 Op::TextStore(n) => Op::TextStore(bound(n)?),
                 Op::AddressLocal(n) => Op::AddressLocal(bound(n)?),
                 Op::AddressBound(n, next) => Op::AddressBound(bound(n)?, next),
@@ -2258,7 +2260,7 @@ impl Run {
                     )?;
                     stack.push(ctx, value)?;
                 }
-                Op::ConcatStore(n, count, auto) => {
+                Op::ConcatStore(n, name, count, auto) => {
                     let base = stack.data.len() - count as usize - 1;
                     if matches!(stack.at(base)?.0, Kind::Bytes(_)) {
                         let (head, tail) = stack
@@ -2273,10 +2275,6 @@ impl Run {
                         stack.data.truncate(base);
                         stack.push(ctx, updated)?;
                     } else {
-                        let name = program
-                            .members
-                            .position("concat")
-                            .ok_or(violation("concat member must be interned"))?;
                         let site = crate::bytecode::CallSite {
                             name,
                             method: None,
