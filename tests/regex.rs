@@ -347,15 +347,15 @@ fn execution_limits_stop_state_work_and_compilation() {
             .kind,
         ErrorKind::Cancelled
     );
-    // No literal prefix, so the matcher does real work at every position
-    // instead of scanning ahead, and the deadline lands mid-match.
+    // Every byte can start a match, keeping the optional branches active
+    // long enough for the deadline to land during the search.
     let script = Engine::new()
         .compile("def run(text: string) -> string?\nRegex.match(\"(?:x?){200}y\",text)\nend")
         .unwrap();
     let error = script
         .call(
             "run",
-            &[Value::bytes(vec![b'b'; 1 << 20])],
+            &[Value::bytes(vec![b'x'; 1 << 20])],
             CallOptions {
                 deadline: Some(std::time::Instant::now() + std::time::Duration::from_millis(5)),
                 limits: Limits {

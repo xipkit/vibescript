@@ -396,7 +396,7 @@ impl Search {
         ctx: &mut CallContext,
         program: View<'_>,
         pc: usize,
-        mut captures: Captures,
+        mut captures: Option<Captures>,
         boundary: Boundary,
     ) -> Result<()> {
         let Boundary {
@@ -404,7 +404,6 @@ impl Search {
             before,
             after,
         } = boundary;
-        let indices = captures.indices_mut();
         push_buffer(
             ctx,
             &mut self.actions,
@@ -414,66 +413,118 @@ impl Search {
         )?;
         while let Some(action) = self.actions.data.pop() {
             ctx.charge(1)?;
-            match action {
-                Action::Restore(slot, value) => *indices.at_mut(slot)? = value,
-                Action::Visit(pc) => {
-                    if *self.visited.at(pc)? == self.epoch {
-                        continue;
+            let pc = match action {
+                Action::Restore(slot, value) => {
+                    if let Some(groups) = &mut captures {
+                        *groups.indices_mut().at_mut(slot)? = value;
                     }
-                    *self.visited.at_mut(pc)? = self.epoch;
-                    let instruction = *program.instructions.at(pc)?;
-                    match instruction.op {
-                        Op::Fail => (),
-                        Op::Split => {
-                            self.actions
-                                .push(ctx, Action::Visit(instruction.alternate))?;
-                            self.actions.push(ctx, Action::Visit(instruction.next))?;
-                        }
-                        Op::Save(slot) => {
-                            if slot < self.slots {
-                                self.actions
-                                    .push(ctx, Action::Restore(slot, *indices.at(slot)?))?;
-                                *indices.at_mut(slot)? = position;
+                    continue;
+                }
+                Action::Visit(pc) => pc,
+            };
+            if *self.visited.at(pc)? == self.epoch {
+                continue;
+            }
+            *self.visited.at_mut(pc)? = self.epoch;
+            let instruction = *program.instructions.at(pc)?;
+            let accepts = match instruction.op {
+                Op::Fail => false,
+                Op::Split => {
+                    self.actions
+                        .push(ctx, Action::Visit(instruction.alternate))?;
+                    self.actions.push(ctx, Action::Visit(instruction.next))?;
+                    continue;
+                }
+                Op::Save(slot) => {
+                    if slot < self.slots {
+                        let prior = match &mut captures {
+                            Some(groups) => {
+                                std::mem::replace(groups.indices_mut().at_mut(slot)?, position)
                             }
-                            self.actions.push(ctx, Action::Visit(instruction.next))?;
-                        }
-                        Op::Assert(assertion) => {
-                            if assertion.matches(position, before, after) {
-                                self.actions.push(ctx, Action::Visit(instruction.next))?;
-                            }
-                        }
-                        _ => {
-                            let saved = if let &[start, end] = &*indices {
-                                ctx.work_bytes(size_of_val(indices))?;
-                                Captures::Span([start, end])
-                            } else {
-                                let mut saved = self.capture_buffer(ctx)?;
-                                saved.data.clear();
-                                saved.extend(ctx, indices)?;
-                                Captures::Groups(saved)
-                            };
-                            push_buffer(
-                                ctx,
-                                &mut self.next,
-                                Thread {
-                                    pc,
-                                    captures: saved,
-                                },
-                                self.reuse_workspace,
-                                |idle| {
-                                    if idle.next.data.capacity() > 0 {
-                                        &mut idle.next
-                                    } else {
-                                        &mut idle.current
-                                    }
-                                },
-                            )?;
-                        }
+                            None => ABSENT,
+                        };
+                        self.actions.push(ctx, Action::Restore(slot, prior))?;
                     }
+                    self.actions.push(ctx, Action::Visit(instruction.next))?;
+                    continue;
+                }
+                Op::Assert(assertion) => {
+                    if assertion.matches(position, before, after) {
+                        self.actions.push(ctx, Action::Visit(instruction.next))?;
+                    }
+                    continue;
+                }
+                Op::Rune(expected, fold) => {
+                    after.is_some_and(|rune| unicode::folded(rune, fold, |point| point == expected))
+                }
+                Op::Class(class) => match after {
+                    Some(rune) => class.matches(ctx, program.parts, rune)?,
+                    None => false,
+                },
+                Op::Any(newline) => after.is_some_and(|rune| newline || rune != '\n' as u32),
+                Op::Match => true,
+            };
+            if !accepts {
+                continue;
+            }
+            let saved = if self.actions.data.is_empty() {
+                match captures.take() {
+                    Some(groups) => groups,
+                    None => self.start_captures(ctx, position)?,
+                }
+            } else {
+                let groups = match &mut captures {
+                    Some(groups) => groups,
+                    None => captures.insert(self.start_captures(ctx, position)?),
+                };
+                if let Captures::Span(span) = groups {
+                    ctx.work_bytes(size_of_val(span))?;
+                    Captures::Span(*span)
+                } else {
+                    let mut saved = self.capture_buffer(ctx)?;
+                    saved.data.clear();
+                    saved.extend(ctx, groups)?;
+                    Captures::Groups(saved)
+                }
+            };
+            push_buffer(
+                ctx,
+                &mut self.next,
+                Thread {
+                    pc,
+                    captures: saved,
+                },
+                self.reuse_workspace,
+                |idle| {
+                    if idle.next.data.capacity() > 0 {
+                        &mut idle.next
+                    } else {
+                        &mut idle.current
+                    }
+                },
+            )?;
+        }
+        if let Some(groups) = captures {
+            self.recycle(ctx, groups)?;
+        }
+        Ok(())
+    }
+
+    /// Until the first accepting instruction, the restore stack describes all
+    /// open saves of a new start. They were all written at the same boundary.
+    fn start_captures(&mut self, ctx: &mut CallContext, position: usize) -> Result<Captures> {
+        let mut captures = self.captures(ctx)?;
+        let indices = captures.indices_mut();
+        *indices.at_mut(0)? = position;
+        if self.slots > 2 {
+            for action in &mut self.actions.data {
+                ctx.charge(1)?;
+                if let Action::Restore(slot, prior) = action {
+                    *prior = std::mem::replace(indices.at_mut(*slot)?, position);
                 }
             }
         }
-        self.recycle(ctx, captures)
+        Ok(captures)
     }
 
     /// Finds the first match at or after `from`, with byte offsets for its captures.
@@ -502,33 +553,44 @@ impl Search {
             Some(previous(text, from)?)
         };
         let mut best = None;
+        let (mut after, mut width) = decode(text, position)?;
         loop {
             ctx.checkpoint()?;
             debug_assert!(!anchored || position == 0 || !self.next.data.is_empty());
-            if best.is_none() && self.next.data.is_empty() && !literal.runes.is_empty() {
-                // With no thread running, a match can only start where the literal does.
-                let Some((start, _)) = literal.scan(ctx, text, position)? else {
-                    return Ok(None);
+            if best.is_none() && self.next.data.is_empty() {
+                let start = if !literal.runes.is_empty() {
+                    let Some((start, _)) = literal.scan(ctx, text, position)? else {
+                        return Ok(None);
+                    };
+                    start
+                } else if let Some(mask) = program.plan.starts {
+                    let start = skip_ascii(ctx, text, position, mask)?;
+                    if start == text.len() {
+                        return Ok(None);
+                    }
+                    start
+                } else {
+                    position
                 };
                 if start != position {
+                    // Rejected threads can have left marks at the old boundary.
+                    self.advance_epoch(ctx)?;
                     position = start;
                     before = Some(previous(text, start)?);
+                    (after, width) = decode(text, position)?;
                 }
             }
-            let (after, width) = if position < text.len() {
-                let (rune, width, _) = scan::rune(text.tail(position)?);
-                (Some(rune as u32), width)
-            } else {
-                (None, 0)
-            };
-            if best.is_none() && (!anchored || position == 0) {
-                let mut captures = self.captures(ctx)?;
-                *captures.indices_mut().at_mut(0)? = position;
+            if best.is_none()
+                && (!anchored || position == 0)
+                && program.plan.starts.is_none_or(|mask| {
+                    after.is_some_and(|rune| rune >= 128 || mask & (1 << rune) != 0)
+                })
+            {
                 self.add(
                     ctx,
                     program,
                     program.start,
-                    captures,
+                    None,
                     Boundary {
                         position,
                         before,
@@ -538,11 +600,7 @@ impl Search {
             }
             std::mem::swap(&mut self.current, &mut self.next);
             self.advance_epoch(ctx)?;
-            let following = if position + width < text.len() {
-                Some(scan::rune(text.tail(position + width)?).0 as u32)
-            } else {
-                None
-            };
+            let following = decode(text, position + width)?;
             let mut current = std::mem::replace(&mut self.current, Buffer::empty());
             let mut matched = false;
             for mut thread in current.data.drain(..) {
@@ -560,29 +618,17 @@ impl Search {
                     matched = true;
                     continue;
                 }
-                let accepts = match (after, instruction.op) {
-                    (Some(rune), Op::Rune(expected, fold)) => {
-                        unicode::folded(rune, fold, |point| point == expected)
-                    }
-                    (Some(rune), Op::Class(class)) => class.matches(ctx, program.parts, rune)?,
-                    (Some(rune), Op::Any(newline)) => newline || rune != '\n' as u32,
-                    _ => false,
-                };
-                if accepts {
-                    self.add(
-                        ctx,
-                        program,
-                        instruction.next,
-                        thread.captures,
-                        Boundary {
-                            position: position + width,
-                            before: after,
-                            after: following,
-                        },
-                    )?;
-                } else {
-                    self.recycle(ctx, thread.captures)?;
-                }
+                self.add(
+                    ctx,
+                    program,
+                    instruction.next,
+                    Some(thread.captures),
+                    Boundary {
+                        position: position + width,
+                        before: after,
+                        after: following.0,
+                    },
+                )?;
             }
             self.current = current;
             if position == text.len() || ((anchored || best.is_some()) && self.next.data.is_empty())
@@ -591,8 +637,40 @@ impl Search {
             }
             position += width;
             before = after;
+            (after, width) = following;
         }
     }
+}
+
+fn decode(text: &[u8], position: usize) -> Access<(Option<u32>, usize)> {
+    if position == text.len() {
+        return Ok((None, 0));
+    }
+    let (rune, width) = scan::code_point(text.tail(position)?);
+    Ok((Some(rune), width))
+}
+
+/// Skips only impossible ASCII starts, stopping before any non-ASCII byte.
+fn skip_ascii(
+    ctx: &mut CallContext,
+    text: &[u8],
+    mut position: usize,
+    mask: u128,
+) -> Result<usize> {
+    for chunk in text.tail(position)?.chunks(CHUNK) {
+        let skipped = chunk
+            .iter()
+            .position(|&b| b >= 128 || mask & (1 << b) != 0)
+            .unwrap_or(chunk.len());
+        if skipped != 0 {
+            ctx.work_bytes(skipped)?;
+            position += skipped;
+        }
+        if skipped < chunk.len() {
+            break;
+        }
+    }
+    Ok(position)
 }
 
 fn previous(bytes: &[u8], position: usize) -> Access<u32> {
@@ -1022,6 +1100,40 @@ mod tests {
     }
 
     #[test]
+    fn prefix_jumps_discard_marks_from_rejected_threads() {
+        let mut ctx = context(None);
+        for pattern in [r"a+b", r"[ac]+b", r"((a)+)b", r"([ac]+)b"] {
+            let program =
+                Program::compile(&mut ctx, Value::bytes(pattern.as_bytes()), "Regex.match")
+                    .unwrap();
+            let view = program.view().unwrap();
+            let mut search = Search::new(&mut ctx, view, true).unwrap();
+            let found = search.find(&mut ctx, view, b"aXaab", 0).unwrap().unwrap();
+            assert_eq!(&found[..2], &[2, 5], "{pattern}");
+        }
+    }
+
+    #[test]
+    fn ascii_filter_skips_in_chunks_and_stops_for_unicode() {
+        let mut ctx = context(None);
+        let program =
+            Program::compile(&mut ctx, Value::bytes(br"(?i)([ks]+)(\d)"), "Regex.match").unwrap();
+        let view = program.view().unwrap();
+        let mut search = Search::new(&mut ctx, view, true).unwrap();
+        let mut text = vec![b' '; 100_000];
+        text.extend_from_slice("KſK7".as_bytes());
+        let before = ctx.stats().steps;
+        let found = search.find(&mut ctx, view, &text, 0).unwrap().unwrap();
+        assert_eq!(&*found, &[100000, 100007, 100000, 100006, 100006, 100007]);
+        assert!(ctx.stats().steps - before < 2000);
+        ctx.options.limits.steps = Some(ctx.stats().steps + 100);
+        assert_eq!(
+            search.find(&mut ctx, view, &text, 0).unwrap_err().kind,
+            ErrorKind::Steps
+        );
+    }
+
+    #[test]
     fn literal_scans_agree_with_the_thread_machine() {
         let mut ctx = context(None);
         let pieces: [&[u8]; 12] = [
@@ -1058,6 +1170,16 @@ mod tests {
             "(?i)\u{17f}\u{212a}",
             "abc|abd",
             "(ab)(c)?",
+            "([ab]|k)([sA]+)?",
+            "(?i)(s|ka)+",
+            "(?i)(?:Ka|ſA|é)",
+            r"(?:a?|\b)+([bk])",
+            r"(?m)^(ab|ka)|[A-Z]+$",
+            r"(?:\A(a)|([Kb]))",
+            r"([a-z]*)|([ka])",
+            r"([^a-z]+)(\p{L}*)",
+            r"((a?)*)b",
+            r"(\x{fffd}|a)+",
         ];
         let mut state = 0x2545_f491_4f6c_dd1du64;
         let mut next = move |bound: usize| {

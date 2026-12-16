@@ -13,6 +13,7 @@ use crate::{
 #[derive(Debug, Default)]
 pub(super) struct Plan {
     pub anchored: bool,
+    pub starts: Option<u128>,
     pub literal: Literal,
 }
 
@@ -58,14 +59,7 @@ impl Plan {
             pc = instruction.next;
         };
         if runes.data.is_empty() {
-            let anchored = anchored(ctx, instructions, pc)?;
-            return Ok((
-                Self {
-                    anchored,
-                    ..Self::default()
-                },
-                None,
-            ));
+            return Ok((first(ctx, instructions, pc)?, None));
         }
         if complete {
             if let Some(save) = last_save {
@@ -105,8 +99,8 @@ impl Plan {
         };
         Ok((
             Self {
-                anchored: false,
                 literal,
+                ..Self::default()
             },
             storage,
         ))
@@ -119,38 +113,68 @@ impl Plan {
     }
 }
 
-/// Proves that every path to a rune or a match passes BeginText first. Other
-/// assertions may fail, so following them unconditionally is conservative.
-fn anchored(ctx: &mut CallContext, instructions: &[Instruction], start: usize) -> Result<bool> {
+/// Follows every non-consuming path to its first rune. A reachable match
+/// permits an empty start. A BeginText path may start with any byte at zero,
+/// but if every path requires it we can disable restarts entirely.
+fn first(ctx: &mut CallContext, instructions: &[Instruction], start: usize) -> Result<Plan> {
     let mut visited = Buffer::<u8>::empty();
     let mut pending = Buffer::empty();
     let mut pc = start;
+    let mut anchored = true;
+    let mut mask = 0u128;
     loop {
-        let next = if visited.data.is_empty() || *visited.at(pc)? == 0 {
-            let instruction = *instructions.at(pc)?;
+        let instruction = *instructions.at(pc)?;
+        if matches!(instruction.op, Op::Split) && visited.data.is_empty() {
+            // Cycles require a split. Straight-line proofs need no marks.
+            visited.ensure(ctx, instructions.len())?;
+            for chunk in instructions.chunks(CHUNK) {
+                ctx.work_bytes(chunk.len())?;
+                visited.data.resize(visited.data.len() + chunk.len(), 0);
+            }
+        }
+        let next = if !visited.data.is_empty() && std::mem::replace(visited.at_mut(pc)?, 1) != 0 {
+            None
+        } else {
             match instruction.op {
-                Op::Fail | Op::Assert(Assertion::BeginText) => None,
+                Op::Fail => None,
+                Op::Assert(Assertion::BeginText) => {
+                    mask = u128::MAX;
+                    None
+                }
                 Op::Split => {
-                    // Cycles require a split. Straight-line proofs need no marks.
-                    if visited.data.is_empty() {
-                        visited.ensure(ctx, instructions.len())?;
-                        for chunk in instructions.chunks(CHUNK) {
-                            ctx.work_bytes(chunk.len())?;
-                            visited.data.resize(visited.data.len() + chunk.len(), 0);
-                        }
-                    }
-                    *visited.at_mut(pc)? = 1;
                     pending.push(ctx, instruction.alternate)?;
                     Some(instruction.next)
                 }
                 Op::Save(_) | Op::Assert(_) => Some(instruction.next),
-                _ => return Ok(false),
+                Op::Match => return Ok(Plan::default()),
+                op => {
+                    anchored = false;
+                    mask |= match op {
+                        Op::Class(class) => class.ascii(),
+                        Op::Rune(rune, fold) => {
+                            let first = canonical(rune, fold);
+                            let mut bits = 1u128.checked_shl(first).unwrap_or(0);
+                            if fold && (65..=90).contains(&first) {
+                                bits |= 1 << (first + 32);
+                            }
+                            bits
+                        }
+                        Op::Any(false) => !(1 << b'\n'),
+                        _ => u128::MAX,
+                    };
+                    None
+                }
             }
-        } else {
-            None
         };
+        if !anchored && mask == u128::MAX {
+            return Ok(Plan::default());
+        }
         let Some(next) = next.or_else(|| pending.data.pop()) else {
-            return Ok(true);
+            return Ok(Plan {
+                anchored,
+                starts: (!anchored).then_some(mask),
+                ..Plan::default()
+            });
         };
         pc = next;
         ctx.charge(1)?;
