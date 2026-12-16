@@ -230,6 +230,13 @@ pub(super) fn run(
                 }
                 push(ctx, stack, value)?;
             }
+            Op::InstanceField(slot) => {
+                let Some(value) = field_element(ctx, program, function, frame, storage, slot)?
+                else {
+                    return Ok(());
+                };
+                push(ctx, stack, value)?;
+            }
             Op::Index(n) => {
                 // Exported values need their depth checked after indexing,
                 // unless the checker proved the result plain.
@@ -911,6 +918,68 @@ fn index_literal(
     };
     *stack.top_mut()? = value;
     Ok(true)
+}
+
+/// Only an immediate integer or an already bound integer in this frame
+/// can be read ahead without running code between the field and the lookup.
+/// The next instruction must consume the receiver without exposing it.
+#[inline(never)]
+fn field_element(
+    ctx: &mut CallContext,
+    program: &Program,
+    function: &Function,
+    frame: &mut Frame,
+    storage: &Storage,
+    slot: u32,
+) -> Result<Option<Value>> {
+    use crate::objects::ArrayElement;
+    let instructions = function.instructions(program)?;
+    let [selector, lookup, ..] = instructions.tail(frame.ip + 1)? else {
+        return Ok(None);
+    };
+    let fetch = match lookup {
+        Op::Index(1) => false,
+        Op::Direct(site, 1) if matches!(site.method, Some(Method::Fetch)) => true,
+        _ => return Ok(None),
+    };
+    if ctx.has_exports && !function.plain_value(program, frame.ip + 2) {
+        return Ok(None);
+    }
+    let operand = match *selector {
+        Op::Constant(n) => program.constants.get(n as usize),
+        Op::Load(n) | Op::LoadOptional(n, ..) => storage
+            .locals
+            .data
+            .get(frame.local_base() + n as usize)
+            .and_then(Option::as_ref),
+        _ => None,
+    };
+    let Some(Value(Kind::Int(index))) = operand else {
+        return Ok(None);
+    };
+    step(ctx, frame)?;
+    let Some(Value(Kind::Instance(instance))) = &frame.receiver else {
+        return Err(instance_context_error());
+    };
+    let Some(element) = crate::objects::slot_element(ctx, instance, slot as usize, *index)? else {
+        return crate::objects::get_slot(ctx, instance, slot as usize).map(Some);
+    };
+    // Charge the selector and lookup at their own source positions.
+    step(ctx, frame)?;
+    if matches!(selector, Op::Constant(_)) {
+        ctx.charge(1)?;
+    }
+    step(ctx, frame)?;
+    if fetch {
+        ctx.charge(1)?;
+    }
+    Ok(Some(match element {
+        ArrayElement::Found(value) => value,
+        ArrayElement::Missing(len) if fetch => {
+            return Err(crate::collections::fetch_bounds(*index, len));
+        }
+        ArrayElement::Missing(_) => Value::nil(),
+    }))
 }
 
 /// Indexes a value other than an instance by the `count` values above it.
