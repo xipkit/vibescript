@@ -318,7 +318,7 @@ fn invoke(
         storage.addresses.apply_top(
             ctx,
             address::Bindings {
-                recover: !storage.handlers.data.is_empty(),
+                recover: handlers::recover(&frames.data, &storage.handlers.data),
                 guard,
                 locals: &mut storage.locals.data,
                 globals: &mut storage.globals.data,

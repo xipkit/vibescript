@@ -285,6 +285,7 @@ impl Execution {
         self.context.enum_rebind = crate::enums::Rebind::default();
         self.run = None;
         self.context.random = None;
+        self.context.entropy = None;
     }
 }
 

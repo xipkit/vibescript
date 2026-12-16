@@ -197,6 +197,11 @@ The [differential tests](../../docs/checker-diff.md), extended to hosts, nested 
   bytes in 10,566 cases. Temporary branch storage raises five peaks by at
   most 48 bytes. Re-recorded 10,351 language, 712 replay and one compatibility
   counter. Stable results, quota outcomes and retained bytes are unchanged.
+- Load named timezones once per process outside any call's quotas, as the
+  local zone is, and share the parsed data. Compared with `09af899d`, 299
+  language and 9 replay cases that name a zone charge about 620 fewer steps
+  (one zone load) and peak 32 bytes lower. Applied those deltas only.
+  Results, quota outcomes and retained bytes are unchanged.
 - Clamp container growth halfway to remaining memory headroom, shrink arrays
   and hashes only below one quarter of capacity, and track `at_max` depth
   counts in `keep_array_range`. Compared with `fc9f0a33`, 78 stable cases

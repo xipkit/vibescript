@@ -145,33 +145,55 @@ fn array_writes_grow_linearly(engine: &Engine) {
              groups["k"][0] << i
            end
            groups.fetch("k").fetch(0).sum"#,
+        "out: array<int> = []\n if n > 0\n for i in 1..n\n out << i\n end\n end\n out.sum",
+        "out: array<int> = []\n case n\n when 0\n nil\n else\n begin\n for i in 1..n\n out << i\n end\n end\n end\n out.sum",
+        "out: array<int> = []\n for _ in 0...1\n for i in 1..n\n out << i\n end\n end\n out.sum",
+        "out: array<int> = []\n 1.times {\n for i in 1..n\n out << i\n end\n }\n out.sum",
+        "init: array<int> = []\n (1..n).reduce(init) { |acc, i| acc << i }.sum",
+        "init: array<int> = []\n (1..n).reduce(init) { |acc: array<int>, i: int| acc << i }.sum",
     ] {
         check_array_growth(engine, body);
     }
+    check_growth(
+        engine,
+        "def build(n: int) -> array<int>\n out: array<int> = []\n for i in 1..n\n out << i\n end\n out\nend\ndef run(n: int) -> int\n begin\n build(n).sum\n rescue\n 0\n end\nend",
+        |n| n * (n + 1) / 2,
+    );
+    check_growth(
+        engine,
+        "def run(n: int) -> int\n (1..n).reduce(\"\") { |s, _| s += \"a\" }.length\nend",
+        |n| n,
+    );
 }
 
 fn check_array_growth(engine: &Engine, body: &str) {
-    let script = engine
-        .compile(&format!("def run(n: int) -> int\n {body}\nend"))
-        .unwrap();
+    check_growth(
+        engine,
+        &format!("def run(n: int) -> int\n {body}\nend"),
+        |n| n * (n + 1) / 2,
+    );
+}
+
+fn check_growth(engine: &Engine, source: &str, expected: impl Fn(i64) -> i64) {
+    let script = engine.compile(source).unwrap();
     let measure = |n: i64| {
         let before = allocations::snapshot();
         let result = script
             .call("run", &[Value::int(n)], CallOptions::default())
             .unwrap();
         let bytes = allocations::snapshot()[1] - before[1];
-        assert_eq!(result.value.as_int(), Some(n * (n + 1) / 2));
+        assert_eq!(result.value.as_int(), Some(expected(n)), "{source}");
         (bytes, result.stats.steps)
     };
     let (bytes, steps) = measure(1024);
     let (twice_bytes, twice_steps) = measure(2048);
     assert!(
         twice_bytes <= 3 * bytes,
-        "{body}: {bytes} -> {twice_bytes} bytes"
+        "{source}: {bytes} -> {twice_bytes} bytes"
     );
     assert!(
         twice_steps <= 3 * steps,
-        "{body}: {steps} -> {twice_steps} steps"
+        "{source}: {steps} -> {twice_steps} steps"
     );
 }
 
