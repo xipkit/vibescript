@@ -41,15 +41,32 @@ impl Output {
     }
 }
 
+struct CloseScan {
+    limit: usize,
+    #[cfg(test)]
+    scanned: usize,
+}
+
+impl CloseScan {
+    fn new(len: usize) -> Self {
+        Self {
+            limit: len,
+            #[cfg(test)]
+            scanned: 0,
+        }
+    }
+}
+
 pub(super) fn render(ctx: &mut CallContext, prepared: &Prepared) -> Result<Value> {
     let mut output = Output {
         bytes: None,
         length: 0,
     };
-    printf(ctx, prepared, &mut output)?;
+    let mut close_scan = CloseScan::new(prepared.pattern.data.len());
+    printf(ctx, prepared, &mut output, &mut close_scan)?;
     output.bytes = Some(Buffer::with_capacity(ctx, output.length)?);
     output.length = 0;
-    printf(ctx, prepared, &mut output)?;
+    printf(ctx, prepared, &mut output, &mut close_scan)?;
     Value::from_bytes(
         ctx,
         output
@@ -58,7 +75,32 @@ pub(super) fn render(ctx: &mut CallContext, prepared: &Prepared) -> Result<Value
     )
 }
 
-fn printf(ctx: &mut CallContext, prepared: &Prepared, output: &mut Output) -> Result<()> {
+#[cfg(test)]
+pub(super) fn render_scanned(ctx: &mut CallContext, prepared: &Prepared) -> Result<(Value, usize)> {
+    let mut output = Output {
+        bytes: None,
+        length: 0,
+    };
+    let mut close_scan = CloseScan::new(prepared.pattern.data.len());
+    printf(ctx, prepared, &mut output, &mut close_scan)?;
+    output.bytes = Some(Buffer::with_capacity(ctx, output.length)?);
+    output.length = 0;
+    printf(ctx, prepared, &mut output, &mut close_scan)?;
+    let value = Value::from_bytes(
+        ctx,
+        output
+            .bytes
+            .ok_or(violation("format rendering must produce bytes"))?,
+    )?;
+    Ok((value, close_scan.scanned))
+}
+
+fn printf(
+    ctx: &mut CallContext,
+    prepared: &Prepared,
+    output: &mut Output,
+    close_scan: &mut CloseScan,
+) -> Result<()> {
     let pattern = &prepared.pattern.data;
     let args = &prepared.arguments.data;
     let mut offset = 0;
@@ -90,6 +132,7 @@ fn printf(ctx: &mut CallContext, prepared: &Prepared, output: &mut Output) -> Re
             args.len(),
             &mut reordered,
             &mut good,
+            close_scan,
         );
         if pattern.get(offset) == Some(&b'*') {
             offset += 1;
@@ -124,6 +167,7 @@ fn printf(ctx: &mut CallContext, prepared: &Prepared, output: &mut Output) -> Re
                 args.len(),
                 &mut reordered,
                 &mut good,
+                close_scan,
             );
             if pattern.get(offset) == Some(&b'*') {
                 offset += 1;
@@ -144,6 +188,7 @@ fn printf(ctx: &mut CallContext, prepared: &Prepared, output: &mut Output) -> Re
                 args.len(),
                 &mut reordered,
                 &mut good,
+                close_scan,
             );
         }
         if offset == pattern.len() {
@@ -190,16 +235,32 @@ fn arg_index(
     length: usize,
     reordered: &mut bool,
     good: &mut bool,
+    close_scan: &mut CloseScan,
 ) -> bool {
     if pattern.get(*offset) != Some(&b'[') {
         return false;
     }
     *reordered = true;
     let start = *offset;
-    let close = (pattern.len() - start >= 3)
-        .then(|| pattern.get(start + 1..)?.iter().position(|b| *b == b']'))
-        .flatten()
-        .map(|n| start + n + 1);
+    let close = if pattern.len() - start >= 3 && start + 1 < close_scan.limit {
+        let found = pattern
+            .get(start + 1..close_scan.limit)
+            .and_then(|rest| {
+                let found = memchr::memchr(b']', rest);
+                #[cfg(test)]
+                {
+                    close_scan.scanned += found.map_or(rest.len(), |n| n + 1);
+                }
+                found
+            })
+            .map(|n| start + n + 1);
+        if found.is_none() {
+            close_scan.limit = start + 1;
+        }
+        found
+    } else {
+        None
+    };
     let Some(close) = close else {
         *offset += 1;
         *good = false;

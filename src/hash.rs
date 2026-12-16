@@ -140,6 +140,14 @@ impl Key<'_> {
     }
 }
 
+/// Result of inserting a key-value pair into a hash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InsertOutcome {
+    Inserted,
+    ReplacedScalar,
+    ReplacedContainer,
+}
+
 #[derive(Debug)]
 pub(crate) struct Hash {
     pub buffer: ContainerBuffer<(Value, Value)>,
@@ -351,6 +359,17 @@ impl Hash {
         self.write(ctx, key, value, None)
     }
 
+    /// Stores a value and reports whether it inserted a new key, overwrote a
+    /// scalar or empty container, or overwrote a non-empty container.
+    pub(crate) fn insert_replacing(
+        &mut self,
+        ctx: &mut CallContext,
+        key: Value,
+        value: Value,
+    ) -> Result<InsertOutcome> {
+        self.insert_with_limit(ctx, Key::Value(key), value, MAX_VALUE_DEPTH, None)
+    }
+
     /// Stores a value, accounting for the original depth of a detached child.
     pub(crate) fn write(
         &mut self,
@@ -359,12 +378,15 @@ impl Hash {
         value: Value,
         detached_depth: Option<usize>,
     ) -> Result<()> {
-        self.insert_with_limit(ctx, Key::Value(key), value, MAX_VALUE_DEPTH, detached_depth)
+        let _ =
+            self.insert_with_limit(ctx, Key::Value(key), value, MAX_VALUE_DEPTH, detached_depth)?;
+        Ok(())
     }
 
     /// Stores a field without counting the internal field table as a value container.
     pub fn insert_field(&mut self, ctx: &mut CallContext, key: Value, value: Value) -> Result<()> {
-        self.insert_with_limit(ctx, Key::Value(key), value, MAX_VALUE_DEPTH + 1, None)
+        let _ = self.insert_with_limit(ctx, Key::Value(key), value, MAX_VALUE_DEPTH + 1, None)?;
+        Ok(())
     }
 
     /// Stores a field by `name`, as [`Self::insert_field`] does, copying the
@@ -375,7 +397,8 @@ impl Hash {
         name: &[u8],
         value: Value,
     ) -> Result<()> {
-        self.insert_with_limit(ctx, Key::Name(name), value, MAX_VALUE_DEPTH + 1, None)
+        let _ = self.insert_with_limit(ctx, Key::Name(name), value, MAX_VALUE_DEPTH + 1, None)?;
+        Ok(())
     }
 
     fn insert_with_limit(
@@ -385,7 +408,7 @@ impl Hash {
         value: Value,
         limit: usize,
         detached_depth: Option<usize>,
-    ) -> Result<()> {
+    ) -> Result<InsertOutcome> {
         ctx.charge(1)?;
         let hash = if self.index.is_some() || self.buffer.data.len() >= INDEX_THRESHOLD - 1 {
             hash_key(ctx, key.bytes()?)?
@@ -444,8 +467,21 @@ impl Hash {
         if depth > limit {
             return ctx.guard(ErrorKind::Recursion, "value nesting too deep");
         }
-        if let Some(i) = existing {
-            self.buffer.at_mut(i)?.1 = value;
+        let outcome = if let Some(i) = existing {
+            let slot = &mut self.buffer.at_mut(i)?.1;
+            let outcome = if matches!(
+                &slot.0,
+                crate::value::Kind::Array(array) if !array.buffer.data.is_empty()
+            ) || matches!(
+                &slot.0,
+                crate::value::Kind::Hash(hash) if !hash.buffer.data.is_empty()
+            ) {
+                InsertOutcome::ReplacedContainer
+            } else {
+                InsertOutcome::ReplacedScalar
+            };
+            *slot = value;
+            outcome
         } else {
             let Some(len) = self.buffer.data.len().checked_add(1) else {
                 return ctx.fail(ErrorKind::Memory, "hash size overflow");
@@ -473,9 +509,10 @@ impl Hash {
                 ))?;
                 *index.buckets.at_mut(slot)? = len - 1;
             }
-        }
+            InsertOutcome::Inserted
+        };
         self.set_depth_count(depth, at_max);
-        Ok(())
+        Ok(outcome)
     }
 
     /// Removes the entries at the distinct positions in `indices` in one
@@ -567,7 +604,7 @@ impl Hash {
         drop(marked);
         if self.buffer.data.is_empty() {
             self.buffer.replace_storage(ctx, Buffer::empty())?;
-        } else if self.buffer.data.len() < self.buffer.data.capacity() / 2 {
+        } else if self.buffer.data.len() < self.buffer.data.capacity() / 4 {
             let mut buffer = Buffer::with_capacity(ctx, self.buffer.data.len())?;
             buffer.extend(ctx, &self.buffer.data)?;
             self.buffer.replace_storage(ctx, buffer)?;
@@ -580,7 +617,7 @@ impl Hash {
         let len = self.buffer.data.len() - 1;
         let mut reusable = self.index.take().filter(|table| {
             len >= INDEX_THRESHOLD
-                && len >= self.buffer.data.capacity() / 2
+                && len >= self.buffer.data.capacity() / 4
                 && index_size(len) == Some(table.buckets.data.len())
         });
         // Move the removed element to the end in bounded chunks, preserving
@@ -602,7 +639,7 @@ impl Hash {
             .ok_or(crate::checked::violation("removed hash entry expected"))?;
         if self.buffer.data.is_empty() {
             self.buffer.replace_storage(ctx, Buffer::empty())?;
-        } else if self.buffer.data.len() < self.buffer.data.capacity() / 2 {
+        } else if self.buffer.data.len() < self.buffer.data.capacity() / 4 {
             let mut buffer = Buffer::with_capacity(ctx, self.buffer.data.len())?;
             buffer.extend(ctx, &self.buffer.data)?;
             self.buffer.replace_storage(ctx, buffer)?;
@@ -1016,6 +1053,54 @@ mod tests {
                 .kind,
             ErrorKind::Recursion
         );
+        assert_eq!(ctx.stats().retained_memory_bytes, 0);
+    }
+
+    #[test]
+    fn shrink_hysteresis_avoids_thrashing_on_alternating_insert_and_delete() {
+        let mut ctx = CallContext::new(CallOptions::default());
+        let mut hash = Hash::empty();
+        let mut keys: Vec<String> = Vec::new();
+        for i in 0..64 {
+            let name = format!("k{i}");
+            let key = ctx.bytes(name.as_bytes()).unwrap();
+            hash.insert(&mut ctx, key, Value::int(i)).unwrap();
+            keys.push(name);
+        }
+        // One more insert doubles buffer capacity from 64 to 128.
+        let extra = ctx.bytes(b"k64").unwrap();
+        hash.insert(&mut ctx, extra, Value::int(64)).unwrap();
+        keys.push("k64".to_owned());
+        assert_eq!(hash.buffer.data.capacity(), 128);
+        let ptr_after_grow = hash.buffer.data.as_ptr();
+
+        // Alternating insert + delete + delete drains from 65 down to 32 with no buffer realloc.
+        let mut next_id = 65i64;
+        while hash.buffer.data.len() > 32 {
+            let name = format!("k{next_id}");
+            let key = ctx.bytes(name.as_bytes()).unwrap();
+            hash.insert(&mut ctx, key, Value::int(next_id)).unwrap();
+            keys.push(name);
+            next_id += 1;
+            for _ in 0..2 {
+                let last = hash.buffer.data.len() - 1;
+                hash.remove(&mut ctx, last).unwrap();
+                keys.pop();
+            }
+            assert_eq!(hash.buffer.data.as_ptr(), ptr_after_grow);
+        }
+        assert_eq!(hash.buffer.data.len(), 32);
+        assert_eq!(hash.buffer.data.capacity(), 128);
+
+        // Dropping to 31 crosses len < cap / 4 (31 < 32) and shrinks storage.
+        hash.remove(&mut ctx, 31).unwrap();
+        keys.pop();
+        assert_eq!(hash.buffer.data.len(), 31);
+        assert_eq!(hash.buffer.data.capacity(), 31);
+        for (i, key) in keys.iter().enumerate() {
+            assert_eq!(hash.find(&mut ctx, key.as_bytes()).unwrap(), Some(i));
+        }
+        drop(hash);
         assert_eq!(ctx.stats().retained_memory_bytes, 0);
     }
 }

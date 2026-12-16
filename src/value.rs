@@ -691,15 +691,23 @@ impl Value {
                 .transpose()?;
             let writable = Arc::get_mut(copy.as_mut().unwrap_or(heap))
                 .ok_or(crate::checked::violation("array must be uniquely owned"))?;
-            let old_capacity = writable.buffer.data.capacity();
+            let mut old_capacity = writable.buffer.data.capacity();
             if capacity > old_capacity {
+                if let Some(limit) = ctx.options.limits.memory_bytes {
+                    let headroom = limit.saturating_sub(ctx.memory_used()) / size_of::<Value>();
+                    if capacity > headroom && old_capacity > original_len {
+                        writable.buffer.shrink_to_exact(ctx);
+                        old_capacity = writable.buffer.data.capacity();
+                    }
+                }
                 let mut target = old_capacity
                     .saturating_mul(2)
                     .clamp(capacity, capacity.saturating_add(remaining));
-                if let Some(limit) = ctx.options.limits.memory_bytes
-                    && target > limit.saturating_sub(ctx.memory_used()) / size_of::<Value>()
-                {
-                    target = capacity;
+                if let Some(limit) = ctx.options.limits.memory_bytes {
+                    let headroom = limit.saturating_sub(ctx.memory_used()) / size_of::<Value>();
+                    if target > headroom {
+                        target = capacity + headroom.saturating_sub(capacity) / 2;
+                    }
                 }
                 writable.buffer.ensure(ctx, target)?;
                 ctx.grown_arrays |= writable.buffer.data.capacity() > capacity;
@@ -729,7 +737,7 @@ impl Value {
             return Ok(Self(Kind::Array(heap)));
         }
         if length == 0
-            || length < heap.buffer.data.capacity() / 2
+            || length < heap.buffer.data.capacity() / 4
             || Arc::get_mut(&mut heap).is_none()
         {
             let mut buffer = Buffer::with_capacity(ctx, length)?;
@@ -739,20 +747,44 @@ impl Value {
         let writable = Arc::get_mut(&mut heap).ok_or(crate::checked::violation(
             "array slice must be uniquely owned",
         ))?;
+        let heap_depth = usize::from(writable.depth);
+        let mut at_max = writable.at_max as usize;
+        let mut needs_rescan = false;
+        let mut remove_depth = |child_depth: usize| {
+            if heap_depth > 1 && child_depth + 1 == heap_depth {
+                if !needs_rescan && can_decrement_depth_count(at_max) {
+                    at_max -= 1;
+                } else {
+                    needs_rescan = true;
+                }
+            }
+        };
         if start != 0 {
             for i in 0..length {
                 ctx.charge(1)?;
-                *writable.buffer.at_mut(i)? = std::mem::take(writable.buffer.at_mut(start + i)?);
+                let moved = std::mem::take(writable.buffer.at_mut(start + i)?);
+                let overwritten = std::mem::replace(writable.buffer.at_mut(i)?, moved);
+                if i < start {
+                    remove_depth(overwritten.depth());
+                }
             }
         }
         while writable.buffer.data.len() > length {
             ctx.charge(1)?;
-            writable.buffer.data.pop();
+            let idx = writable.buffer.data.len() - 1;
+            if let Some(popped) = writable.buffer.data.pop()
+                && (idx < start || idx >= end)
+            {
+                remove_depth(popped.depth());
+            }
         }
-        if writable.depth > 1 {
-            let (depth, at_max) = depth_count(ctx, &writable.buffer.data)?;
-            (writable.depth, writable.at_max) = pack_depth_count(depth, at_max);
+        if needs_rescan {
+            let (depth, count) = depth_count(ctx, &writable.buffer.data)?;
+            (writable.depth, writable.at_max) = pack_depth_count(depth, count);
+        } else if heap_depth > 1 {
+            (writable.depth, writable.at_max) = pack_depth_count(heap_depth, at_max);
         }
+        ctx.grown_arrays |= length < writable.buffer.data.capacity() / 2;
         Ok(Self(Kind::Array(heap)))
     }
     pub(crate) fn delete_hash(self, ctx: &mut CallContext, key: &Value) -> Result<(Self, Self)> {
@@ -990,6 +1022,149 @@ mod tests {
             drop(items);
             assert_eq!(ctx.stats().retained_memory_bytes, 0);
         }
+    }
+
+    #[test]
+    fn array_growth_clamps_headroom_to_exact_quota_edge() {
+        for (budget_slots, extra_bytes) in
+            [(250usize, 0usize), (251, 0), (251, size_of::<Value>() - 1)]
+        {
+            let mut ctx = CallContext::new(CallOptions::default());
+            let initial = vec![Value::int(1); 100];
+            let mut items = ctx.array(&initial).unwrap();
+            let limit =
+                Heap::<Value>::header_bytes() + budget_slots * size_of::<Value>() + extra_bytes;
+            ctx.options.limits.memory_bytes = Some(limit);
+
+            let max_exact_len = budget_slots.div_ceil(2);
+            let mut retained = ctx.stats().retained_memory_bytes;
+            let mut resizes = 0usize;
+            while items.as_array().unwrap().len() < max_exact_len {
+                items.extend_array(&mut ctx, &[Value::int(2)]).unwrap();
+                let next_retained = ctx.stats().retained_memory_bytes;
+                if next_retained != retained {
+                    resizes += 1;
+                    retained = next_retained;
+                }
+            }
+            assert_eq!(resizes, 1);
+            assert_eq!(
+                retained,
+                Heap::<Value>::header_bytes() + max_exact_len * size_of::<Value>()
+            );
+            assert_eq!(items.as_array().unwrap().len(), max_exact_len);
+            assert!(ctx.stats().peak_memory_bytes <= limit);
+
+            // The next push crosses the exact quota edge and must fail with Memory.
+            let retained_before = ctx.stats().retained_memory_bytes;
+            let err = items.extend_array(&mut ctx, &[Value::int(3)]).unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Memory);
+            assert_eq!(items.as_array().unwrap().len(), max_exact_len);
+            assert_eq!(ctx.stats().retained_memory_bytes, retained_before);
+            drop(items);
+            assert_eq!(ctx.stats().retained_memory_bytes, 0);
+        }
+
+        // push_loop still caps speculative growth by remaining iterations under a limit.
+        let mut ctx = CallContext::new(CallOptions::default());
+        let initial = vec![Value::int(1); 100];
+        let items = ctx.array(&initial).unwrap();
+        ctx.options.limits.memory_bytes =
+            Some(Heap::<Value>::header_bytes() + 260 * size_of::<Value>());
+        let items = items.push_loop(&mut ctx, &[Value::int(2)], 4).unwrap();
+        let Kind::Array(heap) = &items.0 else {
+            panic!("expected array");
+        };
+        assert_eq!(heap.buffer.data.len(), 101);
+        assert_eq!(heap.buffer.data.capacity(), 105);
+        drop(items);
+        assert_eq!(ctx.stats().retained_memory_bytes, 0);
+    }
+
+    #[test]
+    fn array_growth_reclaims_speculative_slack_for_larger_appends() {
+        // 100-slot array under 250-slot budget: 1-slot push grows with slack to 125;
+        // a follow-up 26-slot or exact-edge 48-slot append (101 + 149 = 250) must
+        // succeed by reclaiming slack first, while 49 slots (101 + 150 = 251) fails.
+        for (second_len, should_succeed) in [(26usize, true), (48, true), (49, false)] {
+            let mut ctx = CallContext::new(CallOptions::default());
+            let initial = vec![Value::int(1); 100];
+            let mut items = ctx.array(&initial).unwrap();
+            let limit = Heap::<Value>::header_bytes() + 250 * size_of::<Value>();
+            ctx.options.limits.memory_bytes = Some(limit);
+
+            items.extend_array(&mut ctx, &[Value::int(2)]).unwrap();
+            assert_eq!(items.as_array().unwrap().len(), 101);
+            assert_eq!(
+                ctx.stats().retained_memory_bytes,
+                Heap::<Value>::header_bytes() + 125 * size_of::<Value>()
+            );
+
+            let extra = vec![Value::int(3); second_len];
+            let result = items.extend_array(&mut ctx, &extra);
+            if should_succeed {
+                result.unwrap();
+                assert_eq!(items.as_array().unwrap().len(), 101 + second_len);
+                assert!(ctx.stats().peak_memory_bytes <= limit);
+            } else {
+                assert_eq!(result.unwrap_err().kind, ErrorKind::Memory);
+                assert_eq!(items.as_array().unwrap().len(), 101);
+                assert!(ctx.stats().peak_memory_bytes <= limit);
+            }
+            drop(items);
+            assert_eq!(ctx.stats().retained_memory_bytes, 0);
+        }
+    }
+
+    #[test]
+    fn array_shrink_hysteresis_avoids_thrashing_and_trims_on_return() {
+        let mut ctx = CallContext::new(CallOptions::default());
+        let initial: Vec<Value> = (0..64).map(Value::int).collect();
+        let mut items = ctx.array(&initial).unwrap();
+        items = items.push(&mut ctx, &[Value::int(64)]).unwrap();
+        let cap_after_grow = match &items.0 {
+            Kind::Array(heap) => heap.buffer.data.capacity(),
+            _ => panic!("expected array"),
+        };
+        assert_eq!(cap_after_grow, 128);
+        let ptr_after_grow = items.as_array().unwrap().as_ptr();
+
+        // Alternating push + pop + pop drains from 65 down to 32 without reallocating.
+        while items.as_array().unwrap().len() > 32 {
+            items = items.push(&mut ctx, &[Value::int(0)]).unwrap();
+            let len = items.as_array().unwrap().len();
+            items = items.keep_array_range(&mut ctx, 0, len - 1).unwrap();
+            let len = items.as_array().unwrap().len();
+            items = items.keep_array_range(&mut ctx, 0, len - 1).unwrap();
+            assert_eq!(items.as_array().unwrap().as_ptr(), ptr_after_grow);
+        }
+        assert_eq!(items.as_array().unwrap().len(), 32);
+
+        // One more pop crosses len < cap / 4 (31 < 32) and shrinks to exact length.
+        items = items.keep_array_range(&mut ctx, 0, 31).unwrap();
+        let Kind::Array(heap) = &items.0 else {
+            panic!("expected array");
+        };
+        assert_eq!(heap.buffer.data.len(), 31);
+        assert_eq!(heap.buffer.data.capacity(), 31);
+        drop(items);
+        assert_eq!(ctx.stats().retained_memory_bytes, 0);
+
+        // An exact-sized array popped into [cap/4, cap/2) marks grown_arrays so
+        // completion cleanup trims it back to exact length.
+        let mut ctx = CallContext::new(CallOptions::default());
+        let initial: Vec<Value> = (0..16).map(Value::int).collect();
+        let mut items = ctx.array(&initial).unwrap();
+        assert!(!ctx.grown_arrays);
+        items = items.keep_array_range(&mut ctx, 0, 6).unwrap();
+        assert!(ctx.grown_arrays);
+        items.shrink_grown_buffers(&ctx);
+        assert_eq!(
+            ctx.stats().retained_memory_bytes,
+            Heap::<Value>::header_bytes() + 6 * size_of::<Value>()
+        );
+        drop(items);
+        assert_eq!(ctx.stats().retained_memory_bytes, 0);
     }
 
     #[test]
