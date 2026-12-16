@@ -180,7 +180,7 @@ jobs:
       # test_fuzz_checker.py is left to fuzz.yml, which already runs it.
       - name: Test compare, golden and footprint scripts
         working-directory: scripts
-        run: python3 -m unittest test_compare test_golden test_footprint test_xipkit_bench
+        run: python3 -m unittest test_compare test_golden test_footprint test_xipkit_bench test_wasi_tools
 
   wasi:
     name: WASI

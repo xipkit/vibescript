@@ -24,4 +24,4 @@ python3 scripts/golden.py --observations .cache/check-golden/simd.jsonl
 python3 scripts/golden.py --no-build --observations .cache/check-golden/portable.jsonl
 python3 scripts/check-golden-counters .cache/check-golden/simd.jsonl .cache/check-golden/portable.jsonl
 # test_fuzz_checker.py is left to fuzz.yml, which already runs it.
-(cd scripts && python3 -m unittest test_compare test_golden test_footprint test_xipkit_bench)
+(cd scripts && python3 -m unittest test_compare test_golden test_footprint test_xipkit_bench test_wasi_tools)
