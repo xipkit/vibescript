@@ -6,10 +6,12 @@ use super::calendar;
 use crate::checked::{Access, Checked, convert, violation};
 use crate::{
     CallContext, CallOptions, Error, ErrorKind, Limits, Result, Value,
+    actor::Actor,
     budget::{Buffer, Charge},
     value::{Bytes, Kind},
 };
 use std::{
+    collections::BTreeMap,
     fs::File,
     io,
     mem::size_of,
@@ -57,6 +59,50 @@ static LOCAL_TZ: OnceLock<Option<std::ffi::OsString>> = OnceLock::new();
 /// It is built outside any call's quotas; each resolution charges its own
 /// handle on the shared data to the resolving call.
 static LOCAL: OnceLock<Arc<Zone>> = OnceLock::new();
+/// Zones resolved by name, loaded and kept like [`LOCAL`]. A `None` entry
+/// records a name that no source holds.
+static NAMED: Actor<Named> = Actor::new(Named::new());
+/// Bounds on what [`NAMED`] keeps. Past them a name loads in the resolving
+/// call, under its quotas, as every name did before the cache.
+const NAMED_ENTRIES: usize = 1024;
+const NAMED_BYTES: usize = 4 << 20;
+/// The map's own storage for an entry, beyond its name and zone.
+const NAMED_ENTRY_BYTES: usize = 64;
+
+struct Named {
+    zones: BTreeMap<Box<[u8]>, Option<Arc<Zone>>>,
+    bytes: usize,
+}
+
+impl Named {
+    const fn new() -> Self {
+        Self {
+            zones: BTreeMap::new(),
+            bytes: 0,
+        }
+    }
+
+    /// The bytes an entry for `name` may still use, or `None` when the cache
+    /// is full.
+    fn room(&self, name: &[u8]) -> Option<usize> {
+        let overhead = name.len().saturating_add(NAMED_ENTRY_BYTES);
+        let room = NAMED_BYTES.checked_sub(self.bytes)?.checked_sub(overhead)?;
+        (self.zones.len() < NAMED_ENTRIES).then_some(room)
+    }
+
+    /// Keeps `zone` under `name` if it fits, and returns the entry for the
+    /// name: an earlier one when another call loaded it first.
+    fn insert(&mut self, name: &[u8], zone: Option<Arc<Zone>>, size: usize) -> Option<Arc<Zone>> {
+        if let Some(kept) = self.zones.get(name) {
+            return kept.clone();
+        }
+        if self.room(name).is_some_and(|room| size <= room) {
+            self.bytes += size + name.len() + NAMED_ENTRY_BYTES;
+            self.zones.insert(name.into(), zone.clone());
+        }
+        zone
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 struct Tzif {
@@ -649,9 +695,64 @@ impl Zone {
         if matches!(bytes.first(), Some(b'/' | b'\\')) {
             return Err(unknown());
         }
-        Self::search(ctx, bytes, true, &mut false)?
-            .map(Some)
-            .ok_or_else(unknown)
+        Self::named(ctx, bytes)?.map(Some).ok_or_else(unknown)
+    }
+
+    /// Resolves a zone by name. As with [`Self::local`], a zone is loaded
+    /// once per process outside any call's quotas and kept, and each
+    /// resolution charges `ctx` for its own handle on the shared data, so
+    /// it costs the same in every call. A name no source holds is kept as
+    /// absent; one whose source exists but yields no zone is tried again
+    /// next time. Once the cache is full, or a zone would not fit in what
+    /// it has left, the name loads in `ctx` under its quotas instead.
+    fn named(ctx: &mut CallContext, name: &[u8]) -> Result<Option<Arc<Self>>> {
+        Self::named_in(&NAMED, ctx, name)
+    }
+
+    fn named_in(
+        cache: &Actor<Named>,
+        ctx: &mut CallContext,
+        name: &[u8],
+    ) -> Result<Option<Arc<Self>>> {
+        ctx.checkpoint()?;
+        let (kept, room) = cache.with(|named| (named.zones.get(name).cloned(), named.room(name)));
+        if let Some(kept) = kept {
+            return kept.map(|zone| Self::share(ctx, &zone)).transpose();
+        }
+        let Some(room) = room else {
+            return Self::search(ctx, name, true, &mut false);
+        };
+        let mut host = CallContext::new(CallOptions {
+            limits: Limits {
+                steps: None,
+                memory_bytes: Some(room),
+                ..Limits::default()
+            },
+            cancellation: ctx.options.cancellation.clone(),
+            deadline: ctx.options.deadline,
+            ..CallOptions::default()
+        });
+        let mut unreadable = false;
+        let zone = match Self::search(&mut host, name, true, &mut unreadable) {
+            Ok(zone) => zone,
+            Err(error) if error.kind == ErrorKind::Memory => {
+                drop(host);
+                return Self::search(ctx, name, true, &mut false);
+            }
+            Err(error) => {
+                // An unmetered load stops only for this call's cancellation or
+                // deadline, or a failed host operation; latch it here as well.
+                ctx.checkpoint()?;
+                return ctx.fail(error.kind, error.message);
+            }
+        };
+        let zone = if zone.is_some() || !unreadable {
+            let size = host.stats().retained_memory_bytes;
+            cache.with(|named| named.insert(name, zone, size))
+        } else {
+            zone
+        };
+        zone.map(|zone| Self::share(ctx, &zone)).transpose()
     }
 
     pub fn lookup(&self, ctx: &mut CallContext, seconds: i64) -> Result<Offset<'_>> {
@@ -852,6 +953,169 @@ mod tests {
         );
         assert!(Zone::bundled(&mut ctx, b"Not/AZone").unwrap().is_none());
         assert_eq!(ctx.stats().retained_memory_bytes, 0);
+    }
+
+    fn named(name: &str) -> Value {
+        Value::bytes(name.as_bytes().to_vec())
+    }
+
+    #[test]
+    fn named_zones_load_once_and_charge_every_resolution() {
+        let name = named("Pacific/Chatham");
+        let mut first = CallContext::new(CallOptions::default());
+        let a = Zone::parse(&mut first, &name).unwrap().unwrap();
+        let charged = first.stats().retained_memory_bytes;
+        let steps = first.stats().steps;
+        assert!(charged > a.bytes.as_bytes().unwrap().len(), "{charged}");
+        let b = Zone::parse(&mut first, &name).unwrap().unwrap();
+        assert_eq!(first.stats().retained_memory_bytes, 2 * charged);
+        assert_eq!(first.stats().steps, 2 * steps);
+        let mut second = CallContext::new(CallOptions::default());
+        let c = Zone::parse(&mut second, &name).unwrap().unwrap();
+        // Loading is host work, so the first resolution costs what later ones do.
+        assert_eq!(second.stats().steps, steps);
+        assert_eq!(second.stats().retained_memory_bytes, charged);
+        let kept = NAMED.with(|named| named.zones.get(b"Pacific/Chatham".as_slice()).cloned());
+        let kept = kept.unwrap().unwrap();
+        assert!(
+            [&a, &b, &c]
+                .iter()
+                .all(|zone| storage(zone) == storage(&kept))
+        );
+        let offset = c.lookup(&mut second, 1_719_792_000).unwrap();
+        assert_eq!((offset.name, offset.seconds), (b"+1245".as_slice(), 45900));
+        drop((a, b));
+        assert_eq!(first.stats().retained_memory_bytes, 0);
+        drop(c);
+        assert_eq!(second.stats().retained_memory_bytes, 0);
+    }
+
+    #[test]
+    fn named_zone_resolution_observes_quotas_cancellation_and_deadlines() {
+        let name = named("Asia/Kathmandu");
+        let mut setup = CallContext::new(CallOptions::default());
+        let zone = Zone::parse(&mut setup, &name).unwrap().unwrap();
+        let charged = setup.stats().retained_memory_bytes;
+        let mut small = CallContext::new(local_options(Limits {
+            memory_bytes: Some(charged - 1),
+            ..Limits::default()
+        }));
+        assert_eq!(
+            Zone::parse(&mut small, &name).unwrap_err().kind,
+            ErrorKind::Memory
+        );
+        assert_eq!(small.stats().retained_memory_bytes, 0);
+        assert_eq!(small.charge(0).unwrap_err().kind, ErrorKind::Memory);
+        let mut exact = CallContext::new(local_options(Limits {
+            memory_bytes: Some(charged),
+            ..Limits::default()
+        }));
+        let fitted = Zone::parse(&mut exact, &name).unwrap().unwrap();
+        assert_eq!(storage(&fitted), storage(&zone));
+        let options = CallOptions::default();
+        options.cancellation.cancel();
+        let mut cancelled = CallContext::new(options);
+        assert_eq!(
+            Zone::named(&mut cancelled, b"Asia/Kolkata")
+                .unwrap_err()
+                .kind,
+            ErrorKind::Cancelled
+        );
+        let mut late = CallContext::new(CallOptions {
+            deadline: Some(std::time::Instant::now()),
+            ..CallOptions::default()
+        });
+        assert_eq!(
+            Zone::named(&mut late, b"Asia/Kolkata").unwrap_err().kind,
+            ErrorKind::Deadline
+        );
+        assert_eq!(cancelled.stats().retained_memory_bytes, 0);
+        assert_eq!(late.stats().retained_memory_bytes, 0);
+    }
+
+    #[test]
+    fn named_zones_keep_absent_names_and_load_in_the_call_once_full() {
+        let cache = Actor::new(Named::new());
+        let mut ctx = CallContext::new(CallOptions::default());
+        assert!(
+            Zone::named_in(&cache, &mut ctx, b"Not/AZone")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            Zone::named_in(&cache, &mut ctx, b"Europe/Paris")
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(cache.with(|named| named.zones.len()), 2);
+        assert!(cache.with(|named| named.zones[b"Not/AZone".as_slice()].is_none()));
+        assert_eq!(ctx.stats().steps, 0);
+        assert_eq!(ctx.stats().retained_memory_bytes, 0);
+
+        // With too little room left for the zone, the call loads it under
+        // its own quotas and the cache stays as it was.
+        cache.with(|named| named.bytes = NAMED_BYTES - NAMED_ENTRY_BYTES - 111);
+        let zone = Zone::named_in(&cache, &mut ctx, b"Europe/Rome")
+            .unwrap()
+            .unwrap();
+        assert!(ctx.stats().steps > 0);
+        assert_eq!(cache.with(|named| named.zones.len()), 2);
+        let offset = zone.lookup(&mut ctx, 1_719_792_000).unwrap();
+        assert_eq!((offset.name, offset.seconds), (b"CEST".as_slice(), 7200));
+        drop(zone);
+
+        // A full cache sends every new name to the call, quotas included.
+        cache.with(|named| {
+            named.bytes = 0;
+            for index in 0..NAMED_ENTRIES {
+                named
+                    .zones
+                    .insert(format!("Filler/{index}").as_bytes().into(), None);
+            }
+        });
+        let mut tight = CallContext::new(local_options(Limits {
+            steps: Some(8),
+            ..Limits::default()
+        }));
+        assert_eq!(
+            Zone::named_in(&cache, &mut tight, b"Europe/Rome")
+                .unwrap_err()
+                .kind,
+            ErrorKind::Steps
+        );
+        assert!(
+            Zone::named_in(&cache, &mut ctx, b"Europe/Rome")
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(cache.with(|named| named.zones.len()), NAMED_ENTRIES + 2);
+        assert!(
+            Zone::named_in(&cache, &mut ctx, b"Europe/Paris")
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn named_zone_insertion_keeps_the_first_zone_and_its_bounds() {
+        let mut named = Named::new();
+        let mut ctx = CallContext::new(CallOptions::default());
+        let first = Zone::fixed(&mut ctx, b"A", 60).unwrap();
+        let second = Zone::fixed(&mut ctx, b"B", 120).unwrap();
+        let kept = named.insert(b"Zone", Some(first.clone()), 100).unwrap();
+        assert!(Arc::ptr_eq(&kept, &first));
+        let kept = named.insert(b"Zone", Some(second.clone()), 100).unwrap();
+        assert!(Arc::ptr_eq(&kept, &first));
+        assert_eq!(named.bytes, 100 + 4 + NAMED_ENTRY_BYTES);
+        let room = named.room(b"Big").unwrap();
+        let unkept = named
+            .insert(b"Big", Some(second.clone()), room + 1)
+            .unwrap();
+        assert!(Arc::ptr_eq(&unkept, &second));
+        assert!(!named.zones.contains_key(b"Big".as_slice()));
+        named.insert(b"Big", Some(second), room);
+        assert_eq!(named.bytes, NAMED_BYTES);
+        assert_eq!(named.room(b""), None);
     }
 
     /// Writes `field` over the bytes at `start`.
