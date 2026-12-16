@@ -817,3 +817,53 @@ end
         .collect::<Vec<_>>();
     assert_eq!(values, vec!["oldxold", "oldxold", "fresh", "fresh"]);
 }
+
+#[test]
+fn concat_assignment_handles_unproven_union_and_preserves_target_on_failure() {
+    let source = r##"
+class Box
+  getter text: string
+  def initialize(text: string)
+    @text = text
+  end
+  def concat(s: string) -> Box
+    if s == "boom"
+      raise "box-boom"
+    end
+    Box.new(@text + s)
+  end
+end
+def boom_arg -> string
+  raise "arg-boom"
+end
+def run(use_box: bool) -> array<any>
+  x = if use_box
+    Box.new("hi")
+  else
+    "hi"
+  end
+  x = x.concat("!")
+  err = begin
+    x = x.concat(boom_arg)
+    "none"
+  rescue RuntimeError
+    if x.is_type?(:string)
+      x
+    else
+      x.as(Box).text
+    end
+  end
+  [err, if x.is_type?(:string); x; else; x.as(Box).text; end]
+end
+"##;
+    let script = Engine::new().compile(source).unwrap();
+    for use_box in [false, true] {
+        let out = script
+            .call("run", &[Value::boolean(use_box)], CallOptions::default())
+            .unwrap();
+        let encoded = stringify_json(&out.value, CallOptions::default()).unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_slice(encoded.value.as_bytes().unwrap()).unwrap();
+        assert_eq!(parsed, serde_json::json!(["hi!", "hi!"]));
+    }
+}

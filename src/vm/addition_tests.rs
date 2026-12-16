@@ -582,4 +582,119 @@ end
         .expect("expected ConcatStore opcode for b = b.concat(...)");
     assert!(concat_slot >= 5_000, "unexpected slot {concat_slot}");
     assert_eq!(program.members.get(concat_slot as usize), Some("concat"));
+
+    // Proven string receivers must not emit Op::PrepareMember on ConcatStore, so
+    // an iteration takes one fewer step than an unproven union holding a string.
+    let string_script = Engine::new()
+        .compile(
+            r#"
+class Box
+  def concat(s: string) -> Box
+    self
+  end
+end
+def grow_proven(n: int) -> string
+  s = "a"
+  i = 0
+  while i < n
+    s = s.concat("b")
+    i += 1
+  end
+  s
+end
+def grow_union(flag: bool, n: int) -> Box | string
+  s = if flag
+    Box.new
+  else
+    "a"
+  end
+  i = 0
+  while i < n
+    s = s.concat("b")
+    i += 1
+  end
+  s
+end
+"#,
+        )
+        .unwrap();
+    let proven_16 = string_script
+        .call("grow_proven", &[Value::int(16)], CallOptions::default())
+        .unwrap();
+    let proven_128 = string_script
+        .call("grow_proven", &[Value::int(128)], CallOptions::default())
+        .unwrap();
+    let union_16 = string_script
+        .call(
+            "grow_union",
+            &[Value::boolean(false), Value::int(16)],
+            CallOptions::default(),
+        )
+        .unwrap();
+    let union_128 = string_script
+        .call(
+            "grow_union",
+            &[Value::boolean(false), Value::int(128)],
+            CallOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(proven_128.value.as_bytes().unwrap().len(), 129);
+    assert_eq!(union_128.value.as_bytes().unwrap().len(), 129);
+    assert_eq!(
+        (union_128.stats.steps - union_16.stats.steps)
+            - (proven_128.stats.steps - proven_16.stats.steps),
+        112
+    );
+
+    // An unproven hash missing `concat` must reject in Op::PrepareMember before
+    // evaluating arguments, leaving the binding and side effects untouched.
+    let hash_source = r#"
+def run -> array<any>
+  log = []
+  x = { a: 1 }
+  caught = begin
+    x = x.concat(begin
+      log << "arg-evaluated"
+      raise "arg-boom"
+    end)
+    "unexpected"
+  rescue RuntimeError => e
+    e.message
+  end
+  [caught, x, log]
+end
+"#;
+    let shell = Engine::new().compile("nil").unwrap();
+    let crate::ScriptInner {
+        code,
+        loader,
+        strict_effects,
+        random_source,
+        output_writer,
+        error_writer,
+    } = Arc::try_unwrap(shell.inner).ok().unwrap();
+    let mut code = Arc::try_unwrap(code).ok().unwrap();
+    code.program = crate::bytecode::compile(hash_source, Vec::new(), &()).unwrap();
+    let hash_script = crate::Script {
+        inner: Arc::new(crate::ScriptInner {
+            code: Arc::new(code),
+            loader,
+            strict_effects,
+            random_source,
+            output_writer,
+            error_writer,
+        }),
+    };
+    let hash_out = hash_script
+        .call("run", &[], CallOptions::default())
+        .unwrap();
+    let encoded = crate::stringify_json(&hash_out.value, CallOptions::default()).unwrap();
+    let parsed: serde_json::Value =
+        serde_json::from_slice(encoded.value.as_bytes().unwrap()).unwrap();
+    let items = parsed.as_array().unwrap();
+    let message = items[0].as_str().unwrap();
+    assert!(message.contains("concat"), "unexpected error: {message}");
+    assert_ne!(message, "arg-boom");
+    assert_eq!(items[1], serde_json::json!({ "a": 1 }));
+    assert_eq!(items[2], serde_json::json!([]));
 }

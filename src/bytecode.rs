@@ -2962,8 +2962,20 @@ impl<'a, 'x> Compiling<'a, 'x> {
                     && matches!(&recv.node, Node::Var(var) if var == name)
                     && !expanded(args, self.c().work)?
                 {
+                    let direct =
+                        self.c().facts.base(rhs) == Some(crate::members::direct::Base::String);
                     let slots = self.begin_assignment_rhs(binding_target, &[rhs])?;
                     self.expr(recv).await?;
+                    let site = {
+                        let mut c = self.c();
+                        let auto = *form == CallForm::Auto;
+                        let site = c.call_site("concat", auto)?;
+                        if *form != CallForm::Auto && !direct {
+                            let prepare = c.emit(Op::PrepareMember(site, Preparation::Read));
+                            *c.instructions.locations.at_mut(prepare)? = rhs.offset;
+                        }
+                        site
+                    };
                     for arg in args {
                         self.expr(&arg.value).await?;
                     }
@@ -2971,14 +2983,12 @@ impl<'a, 'x> Compiling<'a, 'x> {
                     if slots != 0 {
                         c.emit(Op::BypassEnd(narrow(slots)?));
                     }
-                    let auto = *form == CallForm::Auto;
-                    let site = c.call_site("concat", auto)?;
                     debug_assert!(site.method.is_none() && site.iteration.is_none() && !site.scope);
                     let store = c.emit(Op::ConcatStore(
                         narrow(slot)?,
                         site.name,
                         narrow(args.len())?,
-                        auto,
+                        site.auto,
                     ));
                     *c.instructions.locations.at_mut(store)? = rhs.offset;
                     return Ok(());
