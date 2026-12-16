@@ -93,7 +93,7 @@ impl Sample {
         ctx.charge(1)?;
         match &value.0 {
             Kind::Array(array) => {
-                let values = &array.buffer.data;
+                let values = array.as_slice();
                 hasher.write_u8(14);
                 hasher.write_usize(values.len());
                 if levels > 0 && !values.is_empty() {
@@ -887,11 +887,10 @@ mod tests {
         match (&a.0, &b.0) {
             (Kind::Float(x), Kind::Float(y)) => x.to_bits() == y.to_bits(),
             (Kind::Array(x), Kind::Array(y)) => {
-                x.buffer.data.len() == y.buffer.data.len()
-                    && x.buffer
-                        .data
+                x.len() == y.len()
+                    && x.as_slice()
                         .iter()
-                        .zip(&y.buffer.data)
+                        .zip(y.as_slice())
                         .all(|(x, y)| identical(x, y))
             }
             (Kind::Hash(x), Kind::Hash(y)) => {

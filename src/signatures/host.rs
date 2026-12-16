@@ -471,7 +471,7 @@ impl Inference {
         }
         let start = self.work;
         let ty = match &value.0 {
-            Kind::Array(array) => self.array(&array.buffer.data, depth)?,
+            Kind::Array(array) => self.array(array.as_slice(), depth)?,
             Kind::Hash(hash) => self.hash(&hash.buffer.data, depth)?,
             _ => return None,
         };

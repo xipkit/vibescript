@@ -196,7 +196,7 @@ fn is_pure_template_value(root: &Value) -> bool {
                 if !seen.insert((std::sync::Arc::as_ptr(array) as usize, in_object)) {
                     continue;
                 }
-                for item in &array.buffer.data {
+                for item in array.as_slice() {
                     pending.push((item, in_object));
                 }
             }

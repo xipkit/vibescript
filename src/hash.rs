@@ -755,7 +755,7 @@ impl Hash {
             let slot = &mut self.buffer.at_mut(i)?.1;
             let outcome = if matches!(
                 &slot.0,
-                crate::value::Kind::Array(array) if !array.buffer.data.is_empty()
+                crate::value::Kind::Array(array) if !array.is_empty()
             ) || matches!(
                 &slot.0,
                 crate::value::Kind::Hash(hash) if !hash.buffer.data.is_empty()

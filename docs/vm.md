@@ -197,6 +197,15 @@ Whenever an append reserves spare slots, it enables the same cleanup walk
 as for strings. The walk trims uniquely owned arrays when the temporary
 reservation fits, including arrays nested in a returned value.
 
+Uniquely owned array mutators also avoid full copies and O(N) left shifts:
+`Array#fill` mutates in place over only `start..end` and updates `depth` and
+`at_max` incrementally; `Array#insert` delegates end-inserts to the geometric
+push path, reuses front slack when prepending, and shifts in place when spare
+capacity is available; and `Heap<Value>` carries a `head: usize` offset (72
+bytes on 64-bit targets, 88-byte header reservation) so `Array#shift` drops
+removed elements immediately and advances `head` in O(1), compacting in place
+only when appends exhaust tail capacity or during completion cleanup.
+
 ## Copy-on-write string appends
 
 String concatenation (`+` and `AddStore`) reuses its left operand's buffer in

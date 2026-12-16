@@ -321,7 +321,7 @@ impl LoopState {
         }
         ctx.charge(1)?;
         let value = match &self.source.0 {
-            Kind::Array(h) => h.buffer.at(to_usize(self.position))?.clone(),
+            Kind::Array(h) => h.at(to_usize(self.position))?.clone(),
             Kind::Hash(h) => {
                 let (key, value) = h.buffer.at(to_usize(self.position))?;
                 ctx.array(&[key.clone(), value.clone()])?
@@ -3065,7 +3065,7 @@ impl Run {
                     let source = if iterable { stack.pop()? } else { Value::nil() };
                     let length = if iterable {
                         match &source.0 {
-                            Kind::Array(h) => h.buffer.data.len() as i128,
+                            Kind::Array(h) => h.len() as i128,
                             Kind::Hash(h) => h.buffer.data.len() as i128,
                             Kind::Range(r) => r.length()?,
                             _ => {

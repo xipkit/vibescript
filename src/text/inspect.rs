@@ -173,7 +173,7 @@ fn walk(ctx: &mut CallContext, value: &Value, out: &mut Output, limit: usize) ->
             match &value.0 {
                 Kind::Array(array) => {
                     out.append(ctx, b"[")?;
-                    stack.push(ctx, Frame::new(Entries::Array(&array.buffer.data), None))?;
+                    stack.push(ctx, Frame::new(Entries::Array(array.as_slice()), None))?;
                 }
                 Kind::Hash(hash) => {
                     out.append(ctx, b"{")?;

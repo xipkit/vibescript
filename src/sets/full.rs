@@ -63,11 +63,8 @@ impl<'a> Frame<'a> {
         let (children, shared) = match &value.0 {
             Kind::Array(array) => {
                 hasher.write_u8(14);
-                hasher.write_usize(array.buffer.data.len());
-                (
-                    Children::Array(array.buffer.data.as_slice()),
-                    shared_address(array),
-                )
+                hasher.write_usize(array.len());
+                (Children::Array(array.as_slice()), shared_address(array))
             }
             Kind::Hash(hash) => {
                 hasher.write_u8(15);

@@ -32,7 +32,8 @@ impl Element for Value {
 
 #[derive(Debug)]
 pub(crate) struct Heap<T: Element> {
-    pub buffer: ContainerBuffer<T>,
+    buffer: ContainerBuffer<T>,
+    head: usize,
     depth: u16,
     /// How many elements sit at `depth - 1`, so overwriting one of them
     /// with a shallower value only rescans for a new maximum when the last
@@ -42,7 +43,7 @@ pub(crate) struct Heap<T: Element> {
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(size_of::<Heap<Value>>() == 64);
+const _: () = assert!(size_of::<Heap<Value>>() == 72);
 
 const _: () = assert!(MAX_VALUE_DEPTH < u16::MAX as usize);
 
@@ -81,7 +82,8 @@ pub(crate) fn grow_depth_count(
 
 impl<T: Element> Drop for Heap<T> {
     fn drop(&mut self) {
-        if usize::from(self.depth) > destroy::SHALLOW && !self.buffer.data.is_empty() {
+        if usize::from(self.depth) > destroy::SHALLOW && !self.is_empty() {
+            self.head = 0;
             T::destroy(std::mem::replace(
                 &mut self.buffer,
                 ContainerBuffer::empty(),
@@ -93,6 +95,88 @@ impl<T: Element> Drop for Heap<T> {
 impl<T: Element> Heap<T> {
     pub(crate) fn header_bytes() -> usize {
         size_of::<Self>() + 2 * size_of::<usize>()
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[T] {
+        self.buffer.data.get(self.head..).unwrap_or(&[])
+    }
+
+    #[inline]
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [T] {
+        self.buffer.data.get_mut(self.head..).unwrap_or(&mut [])
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.buffer.data.len().saturating_sub(self.head)
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, index: usize) -> Option<&T> {
+        self.as_slice().get(index)
+    }
+
+    #[inline]
+    #[track_caller]
+    pub(crate) fn at(&self, index: usize) -> crate::checked::Access<&T> {
+        self.as_slice().at(index)
+    }
+
+    #[inline]
+    #[track_caller]
+    pub(crate) fn at_mut(&mut self, index: usize) -> crate::checked::Access<&mut T> {
+        self.as_mut_slice().at_mut(index)
+    }
+
+    #[inline]
+    #[track_caller]
+    pub(crate) fn span(&self, start: usize, end: usize) -> crate::checked::Access<&[T]> {
+        self.as_slice().span(start, end)
+    }
+
+    #[inline]
+    #[track_caller]
+    pub(crate) fn tail(&self, start: usize) -> crate::checked::Access<&[T]> {
+        self.as_slice().tail(start)
+    }
+
+    #[inline]
+    pub(crate) fn owned_by(&self, ctx: &CallContext) -> bool {
+        self.buffer.owned_by(ctx)
+    }
+
+    fn compact_head(&mut self, ctx: &mut CallContext) -> Result<()> {
+        if self.head == 0 {
+            return Ok(());
+        }
+        ctx.work_bytes(self.buffer.data.len().saturating_mul(size_of::<T>()))?;
+        let head = self.head.min(self.buffer.data.len());
+        self.buffer.data.drain(..head);
+        self.head = 0;
+        Ok(())
+    }
+
+    fn shrink_to_exact(&mut self, ctx: &CallContext) {
+        if self.head > 0 {
+            let head = self.head.min(self.buffer.data.len());
+            self.buffer.data.drain(..head);
+            self.head = 0;
+        }
+        self.buffer.shrink_to_exact(ctx);
+    }
+
+    pub(super) fn pop_for_drop(&mut self) -> Option<T> {
+        if self.buffer.data.len() > self.head {
+            self.buffer.data.pop()
+        } else {
+            None
+        }
     }
 
     pub fn new(
@@ -109,6 +193,7 @@ impl<T: Element> Heap<T> {
         let (depth, at_max) = pack_depth_count(depth, at_max);
         Ok(Arc::new(Self {
             buffer,
+            head: 0,
             depth,
             at_max,
             drop_parent: None,
@@ -118,6 +203,7 @@ impl<T: Element> Heap<T> {
         let (depth, at_max) = pack_depth_count(depth, at_max);
         Arc::new(Self {
             buffer: ContainerBuffer::untracked(data),
+            head: 0,
             depth,
             at_max,
             drop_parent: None,
@@ -128,7 +214,7 @@ impl<T: Element> Heap<T> {
 impl<T: Element + Clone> Heap<T> {
     fn copy_with_capacity(&self, ctx: &mut CallContext, capacity: usize) -> Result<Arc<Self>> {
         let mut buffer = Buffer::with_capacity(ctx, capacity)?;
-        buffer.extend(ctx, &self.buffer.data)?;
+        buffer.extend(ctx, self.as_slice())?;
         Self::new(ctx, buffer, usize::from(self.depth), self.at_max as usize)
     }
 }
@@ -160,7 +246,7 @@ impl Heap<Value> {
     ) -> Result<(usize, usize)> {
         let mut walked = 1;
         let mut count = 0;
-        for (i, item) in self.buffer.data.iter().enumerate() {
+        for (i, item) in self.as_slice().iter().enumerate() {
             ctx.charge(1)?;
             if i != skip {
                 let child = item.depth() + 1;
@@ -206,7 +292,7 @@ impl Heap<Value> {
             }
             (depth, at_max)
         };
-        *self.buffer.at_mut(slot)? = value;
+        *self.at_mut(slot)? = value;
         (self.depth, self.at_max) = pack_depth_count(depth, at_max);
         Ok(())
     }
@@ -508,7 +594,7 @@ impl Value {
     /// Returns the elements of an array.
     pub fn as_array(&self) -> Option<&[Value]> {
         if let Kind::Array(h) = &self.0 {
-            Some(&h.buffer.data)
+            Some(h.as_slice())
         } else {
             None
         }
@@ -615,9 +701,9 @@ impl Value {
                 Kind::Array(array) => {
                     let heap = Arc::get_mut(array)?;
                     if ctx.grown_arrays {
-                        heap.buffer.shrink_to_exact(ctx);
+                        heap.shrink_to_exact(ctx);
                     }
-                    Some(Frame::Array(heap.buffer.data.iter_mut()))
+                    Some(Frame::Array(heap.as_mut_slice().iter_mut()))
                 }
                 Kind::Hash(hash) => Arc::get_mut(hash).map(|table| Frame::Hash {
                     iter: table.buffer.data.iter_mut(),
@@ -769,20 +855,77 @@ impl Value {
             return ctx.guard(ErrorKind::Recursion, "value nesting too deep");
         }
         if !values.is_empty() {
-            let original_len = heap.buffer.data.len();
-            let Some(capacity) = original_len.checked_add(values.len()) else {
-                return ctx.fail(ErrorKind::Memory, "array size overflow");
-            };
-            let mut copy = (Arc::get_mut(heap).is_none())
-                .then(|| heap.copy_with_capacity(ctx, capacity))
-                .transpose()?;
-            let writable = Arc::get_mut(copy.as_mut().unwrap_or(heap))
-                .ok_or(crate::checked::violation("array must be uniquely owned"))?;
-            let mut old_capacity = writable.buffer.data.capacity();
-            if capacity > old_capacity {
+            let raw_len = heap.buffer.data.len();
+            if let Some(writable) = Arc::get_mut(heap)
+                && raw_len
+                    .checked_add(values.len())
+                    .is_some_and(|needed| needed <= writable.buffer.data.capacity())
+            {
+                if let Err(error) = writable.buffer.extend(ctx, values) {
+                    writable.buffer.data.truncate(raw_len);
+                    return Err(error);
+                }
+                (writable.depth, writable.at_max) = pack_depth_count(depth, at_max);
+                return Ok(());
+            }
+            Self::push_capacity_slow(heap, ctx, values, remaining, depth, at_max)?;
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_capacity_slow(
+        heap: &mut Arc<Heap<Value>>,
+        ctx: &mut CallContext,
+        values: &[Value],
+        remaining: usize,
+        depth: usize,
+        at_max: usize,
+    ) -> Result<()> {
+        let original_len = heap.len();
+        let Some(capacity) = original_len.checked_add(values.len()) else {
+            return ctx.fail(ErrorKind::Memory, "array size overflow");
+        };
+        let mut copy = (Arc::get_mut(heap).is_none())
+            .then(|| heap.copy_with_capacity(ctx, capacity))
+            .transpose()?;
+        let writable = Arc::get_mut(copy.as_mut().unwrap_or(heap))
+            .ok_or(crate::checked::violation("array must be uniquely owned"))?;
+        let mut old_capacity = writable.buffer.data.capacity();
+        if writable
+            .buffer
+            .data
+            .len()
+            .checked_add(values.len())
+            .is_none_or(|needed| needed > old_capacity)
+        {
+            if writable.head > 0 && capacity <= old_capacity {
+                let mut should_compact = writable.head >= original_len
+                    || writable.head >= old_capacity / 2
+                    || old_capacity >= capacity.saturating_add(remaining);
+                if !should_compact && let Some(limit) = ctx.options.limits.memory_bytes {
+                    let headroom = limit.saturating_sub(ctx.memory_used()) / size_of::<Value>();
+                    let grown = old_capacity
+                        .saturating_mul(2)
+                        .clamp(capacity, capacity.saturating_add(remaining));
+                    should_compact = grown > headroom;
+                }
+                if should_compact {
+                    writable.compact_head(ctx)?;
+                }
+            }
+            if writable
+                .buffer
+                .data
+                .len()
+                .checked_add(values.len())
+                .is_none_or(|needed| needed > old_capacity)
+            {
                 if let Some(limit) = ctx.options.limits.memory_bytes {
                     let headroom = limit.saturating_sub(ctx.memory_used()) / size_of::<Value>();
                     if capacity > headroom && old_capacity > original_len {
+                        writable.compact_head(ctx)?;
                         writable.buffer.shrink_to_exact(ctx);
                         old_capacity = writable.buffer.data.capacity();
                     }
@@ -796,20 +939,263 @@ impl Value {
                         target = capacity + headroom.saturating_sub(capacity) / 2;
                     }
                 }
-                writable.buffer.ensure(ctx, target)?;
-                ctx.grown_arrays |= writable.buffer.data.capacity() > capacity;
+                if writable.head > 0 {
+                    if target <= old_capacity {
+                        writable.compact_head(ctx)?;
+                    } else {
+                        let mut out = Buffer::with_capacity(ctx, target)?;
+                        out.extend(ctx, writable.as_slice())?;
+                        writable.buffer.replace_storage(ctx, out)?;
+                        writable.head = 0;
+                        ctx.grown_arrays |= writable.buffer.data.capacity() > capacity;
+                    }
+                } else {
+                    writable.buffer.ensure(ctx, target)?;
+                    ctx.grown_arrays |= writable.buffer.data.capacity() > capacity;
+                }
             }
-            if let Err(error) = writable.buffer.extend(ctx, values) {
-                writable.buffer.data.truncate(original_len);
-                return Err(error);
-            }
-            (writable.depth, writable.at_max) = pack_depth_count(depth, at_max);
-            if let Some(copy) = copy {
-                *heap = copy;
-            }
+        }
+        let raw_before_extend = writable.buffer.data.len();
+        if let Err(error) = writable.buffer.extend(ctx, values) {
+            writable.buffer.data.truncate(raw_before_extend);
+            return Err(error);
+        }
+        (writable.depth, writable.at_max) = pack_depth_count(depth, at_max);
+        if let Some(copy) = copy {
+            *heap = copy;
         }
         Ok(())
     }
+
+    pub(crate) fn insert_array(
+        &mut self,
+        ctx: &mut CallContext,
+        at: usize,
+        values: &[Value],
+    ) -> Result<()> {
+        if values.is_empty() {
+            return Ok(());
+        }
+        let len = {
+            let Kind::Array(heap) = &self.0 else {
+                return Err(Error::new(ErrorKind::Type, "expected array"));
+            };
+            heap.len()
+        };
+        if at == len {
+            return self.push_capacity(ctx, values, usize::MAX);
+        }
+        let Kind::Array(heap) = &mut self.0 else {
+            return Err(Error::new(ErrorKind::Type, "expected array"));
+        };
+        let mut depth = usize::from(heap.depth);
+        let mut at_max = heap.at_max as usize;
+        for value in values {
+            ctx.charge(1)?;
+            let child = value.depth() + 1;
+            if child > depth {
+                depth = child;
+                at_max = 1;
+            } else if child == depth && depth > 1 {
+                at_max += 1;
+            }
+        }
+        if depth > ctx.depth_limit() {
+            return ctx.guard(ErrorKind::Recursion, "value nesting too deep");
+        }
+        let Some(new_len) = len.checked_add(values.len()) else {
+            return ctx.fail(ErrorKind::Memory, "array size overflow");
+        };
+        if Arc::get_mut(heap).is_none() {
+            let mut out = Buffer::with_capacity(ctx, new_len)?;
+            out.extend(ctx, heap.span(0, at)?)?;
+            out.extend(ctx, values)?;
+            out.extend(ctx, heap.tail(at)?)?;
+            *heap = Heap::new(ctx, out, depth, at_max)?;
+            return Ok(());
+        }
+        let writable =
+            Arc::get_mut(heap).ok_or(crate::checked::violation("array must be uniquely owned"))?;
+        if at == 0 && writable.head >= values.len() {
+            ctx.work_bytes(std::mem::size_of_val(values))?;
+            let new_head = writable.head - values.len();
+            for (slot, value) in writable
+                .buffer
+                .data
+                .span_mut(new_head, writable.head)?
+                .iter_mut()
+                .zip(values)
+            {
+                *slot = value.clone();
+            }
+            writable.head = new_head;
+            (writable.depth, writable.at_max) = pack_depth_count(depth, at_max);
+            return Ok(());
+        }
+        let mut old_capacity = writable.buffer.data.capacity();
+        let needs_grow = if writable
+            .buffer
+            .data
+            .len()
+            .checked_add(values.len())
+            .is_none_or(|needed| needed > old_capacity)
+        {
+            if writable.head > 0 && new_len <= old_capacity {
+                writable.compact_head(ctx)?;
+                false
+            } else {
+                true
+            }
+        } else {
+            false
+        };
+        if needs_grow {
+            if let Some(limit) = ctx.options.limits.memory_bytes {
+                let headroom = limit.saturating_sub(ctx.memory_used()) / size_of::<Value>();
+                if new_len > headroom && old_capacity > len {
+                    writable.compact_head(ctx)?;
+                    writable.buffer.shrink_to_exact(ctx);
+                    old_capacity = writable.buffer.data.capacity();
+                }
+            }
+            let mut target = old_capacity.saturating_mul(2).max(new_len);
+            if let Some(limit) = ctx.options.limits.memory_bytes {
+                let headroom = limit.saturating_sub(ctx.memory_used()) / size_of::<Value>();
+                if target > headroom {
+                    target = new_len + headroom.saturating_sub(new_len) / 2;
+                }
+            }
+            let mut out = Buffer::with_capacity(ctx, target)?;
+            out.extend(ctx, writable.span(0, at)?)?;
+            out.extend(ctx, values)?;
+            out.extend(ctx, writable.tail(at)?)?;
+            writable.buffer.replace_storage(ctx, out)?;
+            writable.head = 0;
+            ctx.grown_arrays |= writable.buffer.data.capacity() > new_len;
+        } else {
+            let tail_len = len - at;
+            ctx.charge_each(tail_len as u64)?;
+            let raw_before_extend = writable.buffer.data.len();
+            if let Err(error) = writable.buffer.extend(ctx, values) {
+                writable.buffer.data.truncate(raw_before_extend);
+                return Err(error);
+            }
+            writable
+                .as_mut_slice()
+                .span_mut(at, new_len)?
+                .rotate_right(values.len());
+        }
+        (writable.depth, writable.at_max) = pack_depth_count(depth, at_max);
+        Ok(())
+    }
+
+    pub(crate) fn fill_array(
+        &mut self,
+        ctx: &mut CallContext,
+        start: usize,
+        end: usize,
+        value: &Value,
+    ) -> Result<()> {
+        let Kind::Array(heap) = &mut self.0 else {
+            return Err(Error::new(ErrorKind::Type, "expected array"));
+        };
+        let len = heap.len();
+        if start == end {
+            return Ok(());
+        }
+        let new = value.depth() + 1;
+        if new > ctx.depth_limit() {
+            return ctx.guard(ErrorKind::Recursion, "value nesting too deep");
+        }
+        let fill_len = end - start;
+        let full = start == 0 && end == len;
+        let heap_depth = usize::from(heap.depth);
+        let (new_depth, new_at_max) = if full {
+            (new, if new > 1 { len } else { 0 })
+        } else if new > heap_depth {
+            (new, fill_len)
+        } else if new == heap_depth {
+            let mut at_max = heap.at_max as usize;
+            if heap_depth > 1 {
+                for item in heap.span(start, end)? {
+                    if item.depth() + 1 < heap_depth {
+                        at_max = at_max.saturating_add(1);
+                    }
+                }
+            }
+            (heap_depth, at_max)
+        } else {
+            let mut at_max = heap.at_max as usize;
+            let mut needs_rescan = false;
+            for item in heap.span(start, end)? {
+                if item.depth() + 1 == heap_depth {
+                    if !needs_rescan && can_decrement_depth_count(at_max) {
+                        at_max -= 1;
+                    } else {
+                        needs_rescan = true;
+                    }
+                }
+            }
+            if needs_rescan {
+                let mut walked = 1;
+                let mut count = 0;
+                for item in heap.span(0, start)?.iter().chain(heap.span(end, len)?) {
+                    ctx.charge(1)?;
+                    let child = item.depth() + 1;
+                    if child > walked {
+                        walked = child;
+                        count = 1;
+                    } else if child == walked && walked > 1 {
+                        count += 1;
+                    }
+                }
+                let depth = walked.max(new);
+                let count = if depth == walked {
+                    count
+                        + if new == walked && walked > 1 {
+                            fill_len
+                        } else {
+                            0
+                        }
+                } else {
+                    fill_len
+                };
+                (depth, count)
+            } else {
+                (heap_depth, at_max)
+            }
+        };
+        if Arc::get_mut(heap).is_none() || (ctx.preserve_on_depth_drop() && new_depth < heap_depth)
+        {
+            let mut out = Buffer::with_capacity(ctx, len)?;
+            out.extend(ctx, heap.span(0, start)?)?;
+            let chunk = crate::budget::CHUNK / size_of::<Value>();
+            let mut remaining = fill_len;
+            while remaining > 0 {
+                let count = remaining.min(chunk);
+                ctx.charge_each(count as u64)?;
+                for _ in 0..count {
+                    out.data.push(value.clone());
+                }
+                remaining -= count;
+            }
+            out.extend(ctx, heap.span(end, len)?)?;
+            let updated = Self(Kind::Array(Heap::new(ctx, out, new_depth, new_at_max)?));
+            ctx.replace_value(self, updated);
+            return Ok(());
+        }
+        // Charge all fill work before writing so quota/cancellation failures leave
+        // the array untouched for rollback-safe mutations.
+        ctx.charge_each(fill_len as u64)?;
+        let writable =
+            Arc::get_mut(heap).ok_or(crate::checked::violation("array must be uniquely owned"))?;
+        for slot in writable.as_mut_slice().span_mut(start, end)? {
+            *slot = value.clone();
+        }
+        (writable.depth, writable.at_max) = pack_depth_count(new_depth, new_at_max);
+        Ok(())
+    }
+
     pub(crate) fn keep_array_range(
         &mut self,
         ctx: &mut CallContext,
@@ -819,18 +1205,18 @@ impl Value {
         let Kind::Array(heap) = &mut self.0 else {
             return Err(crate::checked::internal("array slicing requires an array"));
         };
+        let len = heap.len();
         let length = end - start;
-        if start == 0 && end == heap.buffer.data.len() {
+        if start == 0 && end == len {
             return Ok(());
         }
         if length == 0 || length < heap.buffer.data.capacity() / 4 || Arc::get_mut(heap).is_none() {
             let mut buffer = Buffer::with_capacity(ctx, length)?;
-            buffer.extend(ctx, heap.buffer.span(start, end)?)?;
+            buffer.extend(ctx, heap.span(start, end)?)?;
             let updated = Self::from_array(ctx, buffer)?;
             ctx.replace_value(self, updated);
             return Ok(());
         }
-        let len = heap.buffer.data.len();
         let heap_depth = usize::from(heap.depth);
         let mut at_max = heap.at_max as usize;
         let mut needs_rescan = false;
@@ -843,28 +1229,23 @@ impl Value {
                 }
             }
         };
-        for item in heap.buffer.span(0, start)? {
+        for item in heap.span(0, start)? {
             remove_depth(item.depth());
         }
-        for item in heap.buffer.span(end, len)? {
+        for item in heap.span(end, len)? {
             remove_depth(item.depth());
-        }
-        if start != 0 {
-            for _ in 0..length {
-                ctx.charge(1)?;
-            }
         }
         for _ in 0..(len - length) {
             ctx.charge(1)?;
         }
         let (new_depth, new_at_max) = if needs_rescan {
-            depth_count(ctx, heap.buffer.span(start, end)?)?
+            depth_count(ctx, heap.span(start, end)?)?
         } else {
             (heap_depth, at_max)
         };
         if ctx.preserve_on_depth_drop() && new_depth < heap_depth {
             let mut buffer = Buffer::with_capacity(ctx, length)?;
-            buffer.extend(ctx, heap.buffer.span(start, end)?)?;
+            buffer.extend(ctx, heap.span(start, end)?)?;
             let updated = Self::from_array(ctx, buffer)?;
             ctx.replace_value(self, updated);
             return Ok(());
@@ -872,14 +1253,18 @@ impl Value {
         let writable = Arc::get_mut(heap).ok_or(crate::checked::violation(
             "array slice must be uniquely owned",
         ))?;
-        writable.buffer.data.truncate(end);
         if start != 0 {
-            writable.buffer.data.drain(..start);
+            let old_head = writable.head;
+            for slot in writable.buffer.data.span_mut(old_head, old_head + start)? {
+                *slot = Value::nil();
+            }
+            writable.head = old_head + start;
         }
+        writable.buffer.data.truncate(writable.head + length);
         if needs_rescan || heap_depth > 1 {
             (writable.depth, writable.at_max) = pack_depth_count(new_depth, new_at_max);
         }
-        ctx.grown_arrays |= length < writable.buffer.data.capacity() / 2;
+        ctx.grown_arrays |= writable.head > 0 || length < writable.buffer.data.capacity() / 2;
         Ok(())
     }
     pub(crate) fn delete_hash(&mut self, ctx: &mut CallContext, key: &Value) -> Result<Self> {
@@ -905,7 +1290,7 @@ impl Value {
         let Kind::Array(heap) = &mut self.0 else {
             return Err(Error::new(ErrorKind::Type, "expected array"));
         };
-        let old = detached_depth.unwrap_or(heap.buffer.at(index)?.depth()) + 1;
+        let old = detached_depth.unwrap_or(heap.at(index)?.depth()) + 1;
         let new = value.depth() + 1;
         let heap_depth = usize::from(heap.depth);
         let mut depth = heap_depth.max(new);
@@ -937,10 +1322,10 @@ impl Value {
         if depth > ctx.depth_limit() {
             return ctx.guard(ErrorKind::Recursion, "value nesting too deep");
         }
-        let len = heap.buffer.data.len();
+        let len = heap.len();
         if Arc::get_mut(heap).is_none() || (ctx.preserve_on_depth_drop() && depth < heap_depth) {
             let mut buffer = Buffer::with_capacity(ctx, len)?;
-            buffer.extend(ctx, &heap.buffer.data)?;
+            buffer.extend(ctx, heap.as_slice())?;
             *buffer.at_mut(index)? = value;
             let updated = Self(Kind::Array(Heap::new(ctx, buffer, depth, at_max)?));
             ctx.replace_value(self, updated);
@@ -948,7 +1333,7 @@ impl Value {
         }
         let writable =
             Arc::get_mut(heap).ok_or(crate::checked::violation("array must be uniquely owned"))?;
-        *writable.buffer.at_mut(index)? = value;
+        *writable.at_mut(index)? = value;
         (writable.depth, writable.at_max) = pack_depth_count(depth, at_max);
         Ok(())
     }
@@ -967,14 +1352,14 @@ impl Value {
         let Some(writable) = Arc::get_mut(heap) else {
             return Ok(Err(left));
         };
-        let len = writable.buffer.data.len();
+        let len = writable.len();
         let Some(index) = crate::ops::normalized(raw, len) else {
             return Ok(Err(left));
         };
         if index >= len {
             return Ok(Err(left));
         }
-        let slot = writable.buffer.at_mut(index)?;
+        let slot = writable.at_mut(index)?;
         let (old_depth, new_depth) =
             match crate::ops::add_slot(ctx, slot, left, right, Some(ctx.depth_limit()))? {
                 Ok(depths) => depths,
@@ -1309,6 +1694,170 @@ mod tests {
             ctx.stats().retained_memory_bytes,
             Heap::<Value>::header_bytes() + 6 * size_of::<Value>()
         );
+        drop(items);
+        assert_eq!(ctx.stats().retained_memory_bytes, 0);
+    }
+
+    #[test]
+    fn array_shift_uses_head_offset_drops_immediately_and_compacts_in_place() {
+        // Shifted elements are dropped immediately and head advances in O(1) steps.
+        let mut ctx = CallContext::new(CallOptions::default());
+        let nested: Vec<Value> = (0..16)
+            .map(|i| ctx.array(&vec![Value::int(i); 32]).unwrap())
+            .collect();
+        let mut items = ctx.array(&nested).unwrap();
+        drop(nested);
+        let retained_before = ctx.stats().retained_memory_bytes;
+        let child_bytes = Heap::<Value>::header_bytes() + 32 * size_of::<Value>();
+        let steps_before = ctx.stats().steps;
+        items.keep_array_range(&mut ctx, 1, 16).unwrap();
+        assert_eq!(ctx.stats().steps - steps_before, 1);
+        assert_eq!(
+            ctx.stats().retained_memory_bytes,
+            retained_before - child_bytes
+        );
+        let Kind::Array(heap) = &items.0 else {
+            panic!("expected array")
+        };
+        assert_eq!(heap.head, 1);
+        assert_eq!(heap.len(), 15);
+        assert!(ctx.grown_arrays);
+
+        // Completion cleanup compacts head back to 0 and trims capacity to exact len.
+        items.shrink_grown_buffers(&ctx);
+        let Kind::Array(heap) = &items.0 else {
+            panic!("expected array")
+        };
+        assert_eq!(heap.head, 0);
+        assert_eq!(heap.buffer.data.capacity(), 15);
+        drop(items);
+        assert_eq!(ctx.stats().retained_memory_bytes, 0);
+
+        // Steady-state FIFO queue (push + shift) compacts in-place without reallocating
+        // once capacity >= 2 * len.
+        let mut ctx = CallContext::new(CallOptions::default());
+        let initial: Vec<Value> = (0..64).map(Value::int).collect();
+        let mut queue = ctx.array(&initial).unwrap();
+        queue = queue.push(&mut ctx, &[Value::int(64)]).unwrap();
+        let cap = match &queue.0 {
+            Kind::Array(heap) => heap.buffer.data.capacity(),
+            _ => panic!("expected array"),
+        };
+        assert_eq!(cap, 128);
+        // Drain to 40 elements (still >= cap/4 = 32), then run 500 push+shift cycles.
+        queue.keep_array_range(&mut ctx, 25, 65).unwrap();
+        let retained_steady = ctx.stats().retained_memory_bytes;
+        let base_ptr = match &queue.0 {
+            Kind::Array(heap) => heap.buffer.data.as_ptr(),
+            _ => panic!("expected array"),
+        };
+        for i in 0..500_i64 {
+            queue = queue.push(&mut ctx, &[Value::int(100 + i)]).unwrap();
+            let len = queue.as_array().unwrap().len();
+            queue.keep_array_range(&mut ctx, 1, len).unwrap();
+            let Kind::Array(heap) = &queue.0 else {
+                panic!("expected array")
+            };
+            assert_eq!(heap.buffer.data.as_ptr(), base_ptr);
+            assert_eq!(ctx.stats().retained_memory_bytes, retained_steady);
+        }
+        assert_eq!(queue.as_array().unwrap().len(), 40);
+        assert_eq!(
+            queue.as_array().unwrap().first().unwrap().as_int(),
+            Some(560)
+        );
+        assert_eq!(
+            queue.as_array().unwrap().last().unwrap().as_int(),
+            Some(599)
+        );
+        drop(queue);
+        assert_eq!(ctx.stats().retained_memory_bytes, 0);
+
+        // Under zero remaining memory quota headroom, push into an array with head > 0
+        // and new_len <= capacity compacts in-place instead of failing with Memory.
+        let mut ctx = CallContext::new(CallOptions::default());
+        let initial: Vec<Value> = (0..32).map(Value::int).collect();
+        let mut items = ctx.array(&initial).unwrap();
+        items.keep_array_range(&mut ctx, 4, 32).unwrap();
+        let exact_used = ctx.stats().retained_memory_bytes;
+        ctx.options.limits.memory_bytes = Some(exact_used);
+        items = items
+            .push(&mut ctx, &[Value::int(99), Value::int(100)])
+            .unwrap();
+        let Kind::Array(heap) = &items.0 else {
+            panic!("expected array")
+        };
+        assert_eq!(heap.head, 0);
+        assert_eq!(heap.len(), 30);
+        assert_eq!(ctx.stats().retained_memory_bytes, exact_used);
+        drop(items);
+        assert_eq!(ctx.stats().retained_memory_bytes, 0);
+    }
+
+    #[test]
+    fn array_insert_reuses_capacity_and_front_head_slack() {
+        // End-insert grows geometrically and matches push behavior.
+        let mut ctx = CallContext::new(CallOptions::default());
+        let mut items = Value::from_array(&mut ctx, Buffer::empty()).unwrap();
+        let mut resizes = 0usize;
+        let mut cap = 0usize;
+        for i in 0..512_i64 {
+            let len = items.as_array().unwrap().len();
+            items.insert_array(&mut ctx, len, &[Value::int(i)]).unwrap();
+            let next_cap = match &items.0 {
+                Kind::Array(heap) => heap.buffer.data.capacity(),
+                _ => panic!("expected array"),
+            };
+            if next_cap != cap {
+                resizes += 1;
+                cap = next_cap;
+            }
+        }
+        assert!(resizes <= 12, "resizes={resizes}");
+        assert_eq!(items.as_array().unwrap().len(), 512);
+
+        // Middle insert with spare capacity shifts in place without reallocating.
+        let base_ptr = match &items.0 {
+            Kind::Array(heap) => heap.buffer.data.as_ptr(),
+            _ => panic!("expected array"),
+        };
+        // Pop a few elements to guarantee spare capacity.
+        items.keep_array_range(&mut ctx, 0, 500).unwrap();
+        items
+            .insert_array(&mut ctx, 250, &[Value::int(-1), Value::int(-2)])
+            .unwrap();
+        let Kind::Array(heap) = &items.0 else {
+            panic!("expected array")
+        };
+        assert_eq!(heap.buffer.data.as_ptr(), base_ptr);
+        assert_eq!(heap.as_slice()[249].as_int(), Some(249));
+        assert_eq!(heap.as_slice()[250].as_int(), Some(-1));
+        assert_eq!(heap.as_slice()[251].as_int(), Some(-2));
+        assert_eq!(heap.as_slice()[252].as_int(), Some(250));
+
+        // Prepend after shift reuses front head slack in O(values.len()) without shifting.
+        items.keep_array_range(&mut ctx, 5, 502).unwrap();
+        let Kind::Array(heap) = &items.0 else {
+            panic!("expected array")
+        };
+        assert_eq!(heap.head, 5);
+        let steps_before = ctx.stats().steps;
+        items
+            .insert_array(&mut ctx, 0, &[Value::int(1000), Value::int(1001)])
+            .unwrap();
+        assert!(
+            ctx.stats().steps - steps_before <= 4,
+            "steps={}",
+            ctx.stats().steps - steps_before
+        );
+        let Kind::Array(heap) = &items.0 else {
+            panic!("expected array")
+        };
+        assert_eq!(heap.head, 3);
+        assert_eq!(heap.buffer.data.as_ptr(), base_ptr);
+        assert_eq!(heap.as_slice()[0].as_int(), Some(1000));
+        assert_eq!(heap.as_slice()[1].as_int(), Some(1001));
+        assert_eq!(heap.as_slice()[2].as_int(), Some(5));
         drop(items);
         assert_eq!(ctx.stats().retained_memory_bytes, 0);
     }

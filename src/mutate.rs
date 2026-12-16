@@ -51,13 +51,13 @@ pub(crate) fn call(
                     return Ok(receiver.clone());
                 }
                 let at = if index < 0 {
-                    index + array.buffer.data.len() as i128 + 1
+                    index + array.len() as i128 + 1
                 } else {
                     index
                 };
                 // Inserting past the end would pad the gap with nil, which
                 // the array's element type may exclude (ADR-008).
-                if at < 0 || at > array.buffer.data.len() as i128 {
+                if at < 0 || at > array.len() as i128 {
                     return Err(argument(&format!(
                         "array.insert index {index} out of range"
                     )));
@@ -67,20 +67,8 @@ pub(crate) fn call(
             if values.is_empty() {
                 return Ok(receiver.clone());
             }
-            let source = &array.buffer.data;
-            let length = size(ctx, at.max(source.len()) as i128 + values.len() as i128)?;
-            let mut out = Buffer::with_capacity(ctx, length)?;
-            let (before, after) = source.split_at_checked(at).unwrap_or((source, &[]));
-            out.extend(ctx, before)?;
-            while out.data.len() < at {
-                ctx.charge(1)?;
-                out.data.push(Value::nil());
-            }
-            out.extend(ctx, values)?;
-            out.extend(ctx, after)?;
-            let result = Value::from_array(ctx, out)?;
-            ctx.replace_value(receiver, result.clone());
-            Ok(result)
+            receiver.insert_array(ctx, at, values)?;
+            Ok(receiver.clone())
         }
         (Kind::Array(_), Clear) => {
             if !args.is_empty() {
@@ -106,10 +94,10 @@ pub(crate) fn call(
             };
             let mut out = Buffer::empty();
             let mut removed = None;
-            for (i, item) in array.buffer.data.iter().enumerate() {
+            for (i, item) in array.as_slice().iter().enumerate() {
                 if ops::equal(ctx, item, wanted, 0)? {
                     if removed.is_none() {
-                        out.extend(ctx, array.buffer.span(0, i)?)?;
+                        out.extend(ctx, array.span(0, i)?)?;
                     }
                     removed = Some(item.clone());
                 } else if removed.is_some() {
@@ -154,24 +142,12 @@ pub(crate) fn call(
             let Some((value, selectors)) = args.split_first() else {
                 return Err(argument("array.fill requires a value or a block"));
             };
-            let source = &array.buffer.data;
-            let (start, end, length) = fill_span(ctx, selectors, source.len())?;
-            if start == end && length == source.len() {
+            let (start, end, length) = fill_span(ctx, selectors, array.len())?;
+            if start == end && length == array.len() {
                 return Ok(receiver.clone());
             }
-            let mut out = Buffer::empty();
-            for i in 0..length {
-                ctx.charge(1)?;
-                let next = if i >= start && i < end {
-                    value.clone()
-                } else {
-                    source.get(i).cloned().unwrap_or_default()
-                };
-                out.push(ctx, next)?;
-            }
-            let value = Value::from_array(ctx, out)?;
-            ctx.replace_value(receiver, value.clone());
-            Ok(value)
+            receiver.fill_array(ctx, start, end, value)?;
+            Ok(receiver.clone())
         }
         _ => Err(Error::new(ErrorKind::Type, "unsupported mutating method")),
     }

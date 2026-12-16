@@ -104,7 +104,7 @@ fn open<'a>(
                 Mode::Debug => ("Value(Array([", "]))"),
             };
             f.write_str(prefix)?;
-            frames.push(Frame::new(Items::Array(heap.buffer.data.iter()), close));
+            frames.push(Frame::new(Items::Array(heap.as_slice().iter()), close));
             Ok(())
         }
         (Kind::Hash(hash), _) => {

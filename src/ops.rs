@@ -775,9 +775,9 @@ fn equal_step<'a>(
             bytes::bytes_equal(ctx, a.data(), b.data())?
         }
         (Kind::Array(a), Kind::Array(b)) => {
-            if a.buffer.data.len() != b.buffer.data.len() {
+            if a.len() != b.len() {
                 false
-            } else if a.buffer.data.is_empty() {
+            } else if a.is_empty() {
                 true
             } else {
                 let shared = shared_pair(a, b);
@@ -785,8 +785,8 @@ fn equal_step<'a>(
                     return Ok(EqualStep::Same);
                 }
                 return Ok(EqualStep::Enter(EqualFrame::Array {
-                    a: &a.buffer.data,
-                    b: &b.buffer.data,
+                    a: a.as_slice(),
+                    b: b.as_slice(),
                     index: 0,
                     shared,
                 }));
@@ -847,10 +847,8 @@ pub(crate) fn index(ctx: &mut CallContext, value: &Value, index: &Value) -> Resu
     }
     match &value.0 {
         Kind::Array(h) => {
-            let n = normalized(index_selector(index)?, h.buffer.data.len());
-            Ok(n.and_then(|n| h.buffer.data.get(n))
-                .cloned()
-                .unwrap_or_default())
+            let n = normalized(index_selector(index)?, h.len());
+            Ok(n.and_then(|n| h.get(n)).cloned().unwrap_or_default())
         }
         Kind::Hash(h) => {
             if let Some(value) = crate::regex::matches::index(ctx, h, index)? {
@@ -950,9 +948,9 @@ pub(crate) fn write_index(
 ) -> Result<()> {
     match &root.0 {
         Kind::Array(h) => {
-            let n = normalized(index_selector(&key)?, h.buffer.data.len())
+            let len = h.len();
+            let n = normalized(index_selector(&key)?, len)
                 .ok_or_else(|| Error::new(ErrorKind::Argument, "array index out of bounds"))?;
-            let len = h.buffer.data.len();
             if n >= len {
                 return Err(Error::new(ErrorKind::Argument, "array index out of bounds"));
             }
@@ -1057,7 +1055,7 @@ pub(crate) fn method(
             member_arity(&value, name, args)?;
             Ok(Value::boolean(match &value.0 {
                 Kind::Bytes(h) => h.data().is_empty(),
-                Kind::Array(h) => h.buffer.data.is_empty(),
+                Kind::Array(h) => h.is_empty(),
                 Kind::Hash(h) => h.buffer.data.is_empty(),
                 _ => return Err(type_error()),
             }))
@@ -1102,7 +1100,7 @@ pub(crate) fn method(
             member_arity(&value, name, args)?;
             let n = match &value.0 {
                 Kind::Bytes(h) => runes(ctx, h.data())?.0,
-                Kind::Array(h) => h.buffer.data.len(),
+                Kind::Array(h) => h.len(),
                 Kind::Hash(h) => h.buffer.data.len(),
                 _ => return Err(type_error()),
             };

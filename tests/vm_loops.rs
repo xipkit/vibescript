@@ -689,3 +689,165 @@ fn nested_pop_and_push_pop_hysteresis_stay_linear_in_steps() {
     // Without shrink hysteresis, 511 iterations copy O(N^2) elements (>150k steps).
     assert!(out.stats.steps < 30_000, "steps={}", out.stats.steps);
 }
+
+#[test]
+fn array_fill_insert_and_shift_stay_linear_and_preserve_aliases() {
+    // 1-element Array#fill loop stays O(N) in steps and peak memory.
+    let fill_script = Engine::new()
+        .compile(
+            "def run -> int\n\
+               a = (0...1024).to_a\n\
+               for i in 0...1024\n\
+                 a.fill(i * 2, i, 1)\n\
+               end\n\
+               a.fetch(1023)\n\
+             end",
+        )
+        .unwrap();
+    let out = fill_script
+        .call("run", &[], CallOptions::default())
+        .unwrap();
+    assert_eq!(out.value.as_int(), Some(2046));
+    // Before VIBE-290 this took >2M steps for N=1024.
+    assert!(out.stats.steps < 60_000, "fill steps={}", out.stats.steps);
+
+    // Array#insert(-1, i) delegates to push_capacity and stays O(N).
+    let insert_script = Engine::new()
+        .compile(
+            "def run -> int\n\
+               a: array<int> = []\n\
+               for i in 0...1024\n\
+                 a.insert(-1, i)\n\
+               end\n\
+               a.length\n\
+             end",
+        )
+        .unwrap();
+    let out = insert_script
+        .call("run", &[], CallOptions::default())
+        .unwrap();
+    assert_eq!(out.value.as_int(), Some(1024));
+    // Before VIBE-290 this took >650k steps for N=1024.
+    assert!(out.stats.steps < 60_000, "insert steps={}", out.stats.steps);
+
+    // Array#shift FIFO draining and steady-state queue both stay O(N).
+    let shift_script = Engine::new()
+        .compile(
+            "def run -> int\n\
+               q = (0...1024).to_a\n\
+               s = 0\n\
+               while q.length > 0\n\
+                 v = q.shift\n\
+                 if v != nil; s += v; end\n\
+               end\n\
+               s\n\
+             end",
+        )
+        .unwrap();
+    let out = shift_script
+        .call("run", &[], CallOptions::default())
+        .unwrap();
+    assert_eq!(out.value.as_int(), Some(1024 * 1023 / 2));
+    // Before VIBE-290 this took >550k steps for N=1024.
+    assert!(out.stats.steps < 80_000, "shift steps={}", out.stats.steps);
+
+    // Shifted array with head > 0 works across indexing, iteration, equality,
+    // ordering, formatting, JSON, nested writes, fill, insert, prepend, delete,
+    // and trims back to exact retained bytes on return.
+    let consumers = Engine::new()
+        .compile(
+            "def run -> array<any>\n\
+               a = [10, 20, 30, 40, 50, 60, 70, 80]\n\
+               a.shift\n\
+               a.shift\n\
+               b = a\n\
+               a.fill(99, 1, 2)\n\
+               a.insert(1, 35)\n\
+               a.prepend(25)\n\
+               sum = 0\n\
+               for x in a; sum += x; end\n\
+               rev: array<int> = []\n\
+               a.reverse_each { |x| rev << x }\n\
+               [\n\
+                 b,\n\
+                 a,\n\
+                 a == [25, 30, 35, 99, 99, 60, 70, 80],\n\
+                 b.uniq == [30, 40, 50, 60, 70, 80],\n\
+                 a.fetch(0),\n\
+                 a.values_at(0, -1),\n\
+                 sum,\n\
+                 rev,\n\
+                 JSON.stringify(b),\n\
+                 b.to_s,\n\
+                 b.inspect\n\
+               ]\n\
+             end",
+        )
+        .unwrap();
+    let out = consumers.call("run", &[], CallOptions::default()).unwrap();
+    let items = out.value.as_array().unwrap();
+    assert_eq!(
+        items[0]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_int)
+            .collect::<Vec<_>>(),
+        vec![30, 40, 50, 60, 70, 80]
+    );
+    assert_eq!(
+        items[1]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_int)
+            .collect::<Vec<_>>(),
+        vec![25, 30, 35, 99, 99, 60, 70, 80]
+    );
+    assert_eq!(items[2].type_name(), "bool");
+    assert!(items[2].truthy());
+    assert_eq!(items[3].type_name(), "bool");
+    assert!(items[3].truthy());
+    assert_eq!(items[4].as_int(), Some(25));
+    assert_eq!(
+        items[5]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_int)
+            .collect::<Vec<_>>(),
+        vec![25, 80]
+    );
+    assert_eq!(
+        items[6].as_int(),
+        Some(25 + 30 + 35 + 99 + 99 + 60 + 70 + 80)
+    );
+    assert_eq!(
+        items[7]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_int)
+            .collect::<Vec<_>>(),
+        vec![80, 70, 60, 99, 99, 35, 30, 25]
+    );
+    assert_eq!(items[8].as_bytes().unwrap(), b"[30,40,50,60,70,80]");
+    assert_eq!(items[9].as_bytes().unwrap(), b"[30, 40, 50, 60, 70, 80]");
+    assert_eq!(items[10].as_bytes().unwrap(), b"[30, 40, 50, 60, 70, 80]");
+
+    // Returned shifted array trims to exact retained bytes (head compacted to 0).
+    let shifted_ret = Engine::new()
+        .compile("def run -> array<int>\na = [1, 2, 3, 4, 5, 6, 7, 8]\na.shift\na.shift\na\nend")
+        .unwrap()
+        .call("run", &[], CallOptions::default())
+        .unwrap();
+    let exact_ret = Engine::new()
+        .compile("def run -> array<int>\n[3, 4, 5, 6, 7, 8]\nend")
+        .unwrap()
+        .call("run", &[], CallOptions::default())
+        .unwrap();
+    assert_eq!(
+        shifted_ret.stats.retained_memory_bytes,
+        exact_ret.stats.retained_memory_bytes
+    );
+}

@@ -230,14 +230,13 @@ pub(crate) fn template_names(work: &dyn Work, host: HostName<'_>, value: &Value)
             }
             Kind::Array(array) if seen.insert(Arc::as_ptr(array) as usize) => {
                 if array
-                    .buffer
-                    .data
+                    .as_slice()
                     .iter()
                     .any(|item| matches!(item.0, Kind::Function(_)))
                 {
                     return Err(host.exported_member(b"[]"));
                 }
-                pending.extend(&array.buffer.data);
+                pending.extend(array.as_slice());
             }
             _ => (),
         }

@@ -97,11 +97,11 @@ pub(crate) fn lookup<'a>(
                 return Err(argument("array.fetch index must be integer"));
             }
             let n = if n < 0 {
-                h.buffer.data.len() as i128 + i128::from(n)
+                h.len() as i128 + i128::from(n)
             } else {
                 i128::from(n)
             };
-            Ok(usize::try_from(n).ok().and_then(|n| h.buffer.data.get(n)))
+            Ok(usize::try_from(n).ok().and_then(|n| h.get(n)))
         }
         Kind::Hash(h) => h
             .find_bytes(ctx, key.hash_key_storage(site)?)?
@@ -131,7 +131,7 @@ pub(crate) fn fetch(ctx: &mut CallContext, value: &Value, args: &[Value]) -> Res
     if let Kind::Array(array) = &value.0 {
         // The lookup accepted the index, so it converts.
         let index = integer(key)?;
-        let length = array.buffer.data.len() as i128;
+        let length = array.len() as i128;
         return Err(argument(&format!(
             "array.fetch index {index} outside of array bounds: {}...{length}",
             -length
@@ -201,7 +201,7 @@ pub(crate) fn method(
             for selector in args {
                 ctx.charge(1)?;
                 if let (Kind::Array(array), Kind::Range(range)) = (&value.0, &selector.0) {
-                    values_at_range(ctx, &array.buffer.data, range, &mut out)?;
+                    values_at_range(ctx, array.as_slice(), range, &mut out)?;
                 } else {
                     let selected = lookup(
                         ctx,

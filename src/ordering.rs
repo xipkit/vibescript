@@ -119,10 +119,8 @@ impl Compare {
                 if Arc::ptr_eq(a, b) {
                     return Ok(Step::Done(Some(Ordering::Equal)));
                 }
-                if a.buffer.data.is_empty() || b.buffer.data.is_empty() {
-                    return Ok(Step::Done(Some(
-                        a.buffer.data.len().cmp(&b.buffer.data.len()),
-                    )));
+                if a.is_empty() || b.is_empty() {
+                    return Ok(Step::Done(Some(a.len().cmp(&b.len()))));
                 }
                 let shared = ops::shared_pair(a, b);
                 // A remembered order stands in for its walk only where that
@@ -134,10 +132,10 @@ impl Compare {
                 }
                 return Ok(Step::Enter(Frame {
                     shared,
-                    a: &a.buffer.data,
-                    b: &b.buffer.data,
+                    a: a.as_slice(),
+                    b: b.as_slice(),
                     index: 0,
-                    order: Some(a.buffer.data.len().cmp(&b.buffer.data.len())),
+                    order: Some(a.len().cmp(&b.len())),
                 }));
             }
             (Kind::Nil, Kind::Nil) => Some(Ordering::Equal),

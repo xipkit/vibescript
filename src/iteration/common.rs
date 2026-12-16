@@ -109,7 +109,7 @@ impl Driver {
                 if method == Reduce {
                     accumulator = args.first().cloned();
                 }
-                array.buffer.data.len() as i128
+                array.len() as i128
             }
             Kind::Range(range)
                 if matches!(method, Each | Map | Select | Reject | Reduce | Step) =>
@@ -220,7 +220,7 @@ impl Driver {
             let index = self.position;
             self.position += 1;
             let value = match &self.receiver.0 {
-                Kind::Array(array) => array.buffer.at(to_usize(index))?.clone(),
+                Kind::Array(array) => array.at(to_usize(index))?.clone(),
                 _ => Value::int(convert(
                     i128::from(self.start) + index * i128::from(self.stride),
                 )?),
