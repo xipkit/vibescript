@@ -1178,7 +1178,7 @@ pub(crate) fn compile_parsed(
     program.shared_slots = HashMap::new();
     program.members = members.finish();
     program.types = types.finish();
-    loops::discarded(&mut program)?;
+    loops::discarded(&mut program, work)?;
     let plain_bits_end = program.bits.len();
     program.prove_instance_variables(work)?;
     if facts.keep_type_checks {
