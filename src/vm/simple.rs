@@ -1011,8 +1011,8 @@ fn update(
             namespaces: &mut storage.namespaces.data,
         },
         |ctx, receiver| match members::direct::update(ctx, site.method, name, receiver, args) {
-            Ok(result) => result,
-            Err(_) => Err(crate::checked::internal(
+            Some(result) => result,
+            None => Err(crate::checked::internal(
                 "the simple loop updates only arrays it serves",
             )),
         },
@@ -1039,8 +1039,8 @@ fn append_loop_tail(
             namespaces: &mut storage.namespaces.data,
         },
         |ctx, receiver| {
-            let result = receiver.push_loop(ctx, args, remaining)?;
-            Ok((result.clone(), result))
+            receiver.push_loop(ctx, args, remaining)?;
+            Ok(receiver.clone())
         },
     )
 }

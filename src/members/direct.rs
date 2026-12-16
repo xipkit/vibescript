@@ -91,17 +91,17 @@ pub(crate) fn update(
     ctx: &mut CallContext,
     method: Option<Method>,
     name: &str,
-    receiver: Value,
+    receiver: &mut Value,
     args: &[Value],
-) -> std::result::Result<Result<(Value, Value)>, Value> {
+) -> Option<Result<Value>> {
     use Method::*;
     match method {
         Some(method @ (Push | Pop | Shift | Prepend | Insert))
             if matches!(receiver.0, Kind::Array(_)) =>
         {
-            Ok(crate::mutate::call(ctx, method, name, receiver, args))
+            Some(crate::mutate::call(ctx, method, name, receiver, args))
         }
-        _ => Err(receiver),
+        _ => None,
     }
 }
 
@@ -186,15 +186,15 @@ mod tests {
             scope: false,
         };
         if !crate::iteration::method(name) {
-            return crate::members::call(ctx, site, name, receiver.clone(), args)
-                .map(|(_, value)| value);
+            let mut receiver = receiver.clone();
+            return crate::members::call(ctx, site, name, &mut receiver, args);
         }
         assert!(crate::iteration::start(ctx, name, receiver, args, &[], None)?.is_none());
         // The arguments' own storage belongs to the calling instructions.
         let mut arguments = crate::arguments::Arguments::empty();
         arguments.positional = crate::budget::Buffer::untracked(args.to_vec());
-        crate::members::call_keywords(ctx, site, name, receiver.clone(), &arguments)
-            .map(|(_, value)| value)
+        let mut receiver = receiver.clone();
+        crate::members::call_keywords(ctx, site, name, &mut receiver, &arguments)
     }
 
     #[test]
@@ -320,10 +320,10 @@ mod tests {
             vec![Value::int(9), Value::int(4)],
             vec![Value::bytes("x")],
         ];
-        let describe = |ctx: &CallContext, result: Result<(Value, Value)>| {
+        let describe = |ctx: &CallContext, updated: Value, result: Result<Value>| {
             outcome(
                 ctx,
-                result.map(|(updated, result)| Value::array(vec![updated, result])),
+                result.map(|result| Value::array(vec![updated, result])),
             )
         };
         for receiver in &arrays {
@@ -336,8 +336,9 @@ mod tests {
             ] {
                 for args in &arguments {
                     let mut direct = context();
-                    let Ok(result) =
-                        update(&mut direct, Some(method), name, receiver.clone(), args)
+                    let mut direct_receiver = receiver.clone();
+                    let Some(result) =
+                        update(&mut direct, Some(method), name, &mut direct_receiver, args)
                     else {
                         panic!("{name} on an array is served");
                     };
@@ -349,28 +350,22 @@ mod tests {
                         scope: false,
                     };
                     let mut dynamic = context();
+                    let mut dynamic_receiver = receiver.clone();
                     let expected =
-                        crate::members::call(&mut dynamic, site, name, receiver.clone(), args);
+                        crate::members::call(&mut dynamic, site, name, &mut dynamic_receiver, args);
                     assert_eq!(
-                        describe(&direct, result),
-                        describe(&dynamic, expected),
+                        describe(&direct, direct_receiver, result),
+                        describe(&dynamic, dynamic_receiver, expected),
                         "{name} on {receiver:?} with {args:?}"
                     );
                 }
             }
         }
         let mut ctx = context();
-        assert!(update(&mut ctx, Some(Method::Push), "push", Value::bytes("a"), &[]).is_err());
-        assert!(
-            update(
-                &mut ctx,
-                Some(Method::Clear),
-                "clear",
-                Value::array(vec![]),
-                &[]
-            )
-            .is_err()
-        );
+        let mut bytes = Value::bytes("a");
+        assert!(update(&mut ctx, Some(Method::Push), "push", &mut bytes, &[]).is_none());
+        let mut empty = Value::array(vec![]);
+        assert!(update(&mut ctx, Some(Method::Clear), "clear", &mut empty, &[]).is_none());
     }
 
     fn drain_iteration(

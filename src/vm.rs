@@ -2362,13 +2362,13 @@ impl Run {
                         |ctx, receiver| {
                             let args = std::slice::from_ref(&value);
                             if let Some(remaining) = remaining {
-                                let result = receiver.push_loop(ctx, args, remaining)?;
-                                return Ok((result.clone(), result));
+                                receiver.push_loop(ctx, args, remaining)?;
+                                return Ok(receiver.clone());
                             }
                             match members::direct::update(ctx, site.method, "push", receiver, args)
                             {
-                                Ok(result) => result,
-                                Err(receiver) => members::call(ctx, site, "push", receiver, args),
+                                Some(result) => result,
+                                None => members::call(ctx, site, "push", receiver, args),
                             }
                         },
                     )?;
@@ -2533,7 +2533,8 @@ impl Run {
                         )?;
                         storage.addresses.push(ctx, address)?;
                     } else {
-                        let (_, value) = members::call(ctx, site, name, receiver_value, &[])?;
+                        let mut receiver_value = receiver_value;
+                        let value = members::call(ctx, site, name, &mut receiver_value, &[])?;
                         storage.addresses.push(ctx, Address::new(None, value))?;
                     }
                 }
@@ -2659,8 +2660,8 @@ impl Run {
                         storage.addresses.index_top(ctx, &[key])?;
                     } else {
                         if !crate::bytecode::mutating_member(name) {
-                            let receiver = storage.addresses.pop_value()?;
-                            let (_, value) = members::call(ctx, site, name, receiver, &[])?;
+                            let mut receiver = storage.addresses.pop_value()?;
+                            let value = members::call(ctx, site, name, &mut receiver, &[])?;
                             storage.addresses.push(ctx, Address::new(None, value))?;
                             continue;
                         }
@@ -2751,8 +2752,8 @@ impl Run {
                             }
                         }
                         let address = storage.addresses.top()?;
-                        let (_, value) =
-                            members::call(ctx, site, name, address.value.clone(), &[])?;
+                        let mut receiver = address.value.clone();
+                        let value = members::call(ctx, site, name, &mut receiver, &[])?;
                         stack.push(ctx, value)?;
                     }
                 }
@@ -3016,8 +3017,8 @@ impl Run {
                             let name = program.members.at(site.name as usize)?;
                             let args = stack.tail(base)?;
                             match members::direct::update(ctx, site.method, name, receiver, args) {
-                                Ok(result) => result,
-                                Err(receiver) => members::call(ctx, site, name, receiver, args),
+                                Some(result) => result,
+                                None => members::call(ctx, site, name, receiver, args),
                             }
                         },
                     )?;
@@ -3823,7 +3824,7 @@ fn method(
     (namespace, caller_instance): (Option<usize>, bool),
 ) -> Result<()> {
     let base = stack.data.len() - n - 1;
-    let root = std::mem::take(stack.at_mut(base)?);
+    let mut root = std::mem::take(stack.at_mut(base)?);
     if let Some(method) =
         capabilities::member(ctx, site, program.members.at(site.name as usize)?, &root)?
     {
@@ -3909,11 +3910,11 @@ fn method(
             }
         }
     }
-    let (_, value) = members::call(
+    let value = members::call(
         ctx,
         site,
         program.members.at(site.name as usize)?,
-        root,
+        &mut root,
         stack.tail(base + 1)?,
     )?;
     stack.data.truncate(base);
@@ -4287,8 +4288,17 @@ fn add_local(
     a: Value,
     b: Value,
 ) -> Result<Value> {
+    let pending = storage.addresses.len();
+    let targets_slot = storage.addresses.has_local_root(slot);
     let local = storage.locals.at_mut(slot)?;
-    if let Some(current) = local
+    let compatible = match (&a.0, &b.0) {
+        (Kind::Array(_), Kind::Array(_)) => true,
+        (Kind::Bytes(_), Kind::Bytes(_)) => true,
+        _ => pending == 0,
+    };
+    if !targets_slot
+        && compatible
+        && let Some(current) = local
         && match (&current.0, &a.0) {
             (Kind::Array(current), Kind::Array(left)) => Arc::ptr_eq(current, left),
             (Kind::Bytes(current), Kind::Bytes(left)) => {
@@ -4297,9 +4307,11 @@ fn add_local(
             _ => false,
         }
     {
+        for _ in 0..pending {
+            ctx.charge(1)?;
+        }
         drop(a);
         ops::add(ctx, current, &b)?;
-        storage.addresses.refresh(ctx, slot, current, &[])?;
         return Ok(current.clone());
     }
     let value = ops::binary(ctx, "+", a, b)?;
@@ -4961,7 +4973,7 @@ fn implicit_read(
                     text,
                 ));
             }
-            let receiver = if let Some(value) = self_value {
+            let mut receiver = if let Some(value) = self_value {
                 value
             } else {
                 namespaces::value(program, ctx, storage, module)?
@@ -4973,7 +4985,7 @@ fn implicit_read(
                 auto: true,
                 scope: false,
             };
-            let (_, value) = members::call(ctx, site, text, receiver, &[])?;
+            let value = members::call(ctx, site, text, &mut receiver, &[])?;
             stack.push(ctx, value)
         }
     }

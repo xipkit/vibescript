@@ -559,7 +559,7 @@ mod at_max_tests {
                     } else {
                         None
                     };
-                    value = value
+                    value
                         .set_array_index(&mut ctx, index, deep(depth), previous)
                         .unwrap();
                     slots[index] = depth;
@@ -591,14 +591,12 @@ mod at_max_tests {
                     if let Some(old) = slots.iter().position(|(k, _)| {
                         k.require_bytes().unwrap() == key.require_bytes().unwrap()
                     }) {
-                        value = value
-                            .clone()
+                        value
                             .set_hash_index(&mut ctx, key.clone(), deep(depth), None)
                             .unwrap();
                         slots[old].1 = depth;
                     } else {
-                        value = value
-                            .clone()
+                        value
                             .set_hash_index(&mut ctx, key.clone(), deep(depth), None)
                             .unwrap();
                         slots.push((key, depth));
@@ -612,7 +610,7 @@ mod at_max_tests {
                     } else {
                         None
                     };
-                    value = value
+                    value
                         .set_hash_index(&mut ctx, key.clone(), deep(depth), previous)
                         .unwrap();
                     slots[pick].1 = depth;
@@ -646,13 +644,13 @@ mod at_max_tests {
                     // Single or multi-element pop (start == 0).
                     let remove = 1 + (crate::numeric::hash_word(rng.next()) % slots.len().min(4));
                     let end = slots.len() - remove;
-                    value = value.keep_array_range(&mut ctx, 0, end).unwrap();
+                    value.keep_array_range(&mut ctx, 0, end).unwrap();
                     slots.truncate(end);
                 } else if op == 3 {
                     // Single or multi-element shift (end == len).
                     let remove = 1 + (crate::numeric::hash_word(rng.next()) % slots.len().min(4));
                     let len = slots.len();
-                    value = value.keep_array_range(&mut ctx, remove, len).unwrap();
+                    value.keep_array_range(&mut ctx, remove, len).unwrap();
                     slots.drain(0..remove);
                 } else {
                     // Arbitrary sub-range (exercises both start <= length and start > length).
@@ -660,7 +658,7 @@ mod at_max_tests {
                     let a = crate::numeric::hash_word(rng.next()) % (len + 1);
                     let b = crate::numeric::hash_word(rng.next()) % (len + 1);
                     let (start, end) = if a <= b { (a, b) } else { (b, a) };
-                    value = value.keep_array_range(&mut ctx, start, end).unwrap();
+                    value.keep_array_range(&mut ctx, start, end).unwrap();
                     slots = slots[start..end].to_vec();
                 }
                 let Kind::Array(heap) = &value.0 else {
@@ -687,14 +685,14 @@ mod at_max_tests {
         assert_eq!((heap.depth, heap.at_max), (4, 1));
 
         // Pop the unique depth-3 tail: must rescan and find depth-2 at index 1.
-        value = value.keep_array_range(&mut ctx, 0, 199).unwrap();
+        value.keep_array_range(&mut ctx, 0, 199).unwrap();
         let Kind::Array(heap) = &value.0 else {
             panic!("expected array")
         };
         assert_eq!((heap.depth, heap.at_max), (3, 1));
 
         // Shift off elements[0..2] (scalar + unique depth-2): must rescan to 197 depth-1 items.
-        value = value.keep_array_range(&mut ctx, 2, 199).unwrap();
+        value.keep_array_range(&mut ctx, 2, 199).unwrap();
         let Kind::Array(heap) = &value.0 else {
             panic!("expected array")
         };
@@ -704,7 +702,7 @@ mod at_max_tests {
         let before = ctx.stats().steps;
         for _ in 0..100 {
             let len = value.as_array().unwrap().len();
-            value = value.keep_array_range(&mut ctx, 0, len - 1).unwrap();
+            value.keep_array_range(&mut ctx, 0, len - 1).unwrap();
         }
         assert_eq!(ctx.stats().steps - before, 100);
         let Kind::Array(heap) = &value.0 else {
