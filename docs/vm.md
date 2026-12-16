@@ -170,8 +170,14 @@ recovery state and other live references still force copy-on-write.
 
 Unique arrays grow geometrically. For a final `out << item` in a discarded
 `for` loop, growth stops at the required length plus one slot per remaining
-iteration. If doubling exceeds the remaining memory budget, the VM requests
-only the required capacity. Skips and early exits can leave spare slots.
+iteration. If doubling exceeds the remaining memory budget, growth steps
+halfway from the required length to the available headroom (falling back to
+exact capacity once headroom reaches the required length), avoiding +1-slot
+reallocation collapse without consuming the entire remaining quota. Uniquely
+owned arrays and hashes shrink only once their length drops below one quarter
+of capacity, avoiding grow/shrink thrashing on alternating pushes and pops;
+arrays that drop below half capacity without shrinking also enable the
+completion cleanup walk. Skips and early exits can leave spare slots.
 Whenever an append reserves spare slots, it enables the same cleanup walk
 as for strings. The walk trims uniquely owned arrays when the temporary
 reservation fits, including arrays nested in a returned value.
@@ -184,9 +190,10 @@ current call (`Arc::get_mut` succeeds, `shared` is uninitialized, and the
 call owns its charge). In-place string append uses amortized doubling
 (`new_len.max(old_cap * 2)`) so repeated `s += ...` loops avoid O(N²)
 reallocation volume while one-shot concatenations continue to allocate exact
-capacity. Growth clamps to exact `new_len` whenever doubling would exceed the
-call's remaining memory headroom, so a program that fits under exact growth
-does not fail under amortized growth.
+capacity. Whenever doubling would exceed the call's remaining memory headroom,
+growth steps halfway from `new_len` to the available headroom (falling back to
+exact `new_len` at the quota edge), avoiding +1-byte reallocation collapse
+while still failing at the same memory boundary as exact growth.
 
 Calls that grow a string past exact capacity record a flag on `CallContext` and
 shrink uniquely-owned over-provisioned strings back to exact capacity on call

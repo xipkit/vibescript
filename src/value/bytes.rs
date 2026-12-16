@@ -472,7 +472,7 @@ impl Bytes {
             if let Some(limit) = ctx.options.limits.memory_bytes {
                 let headroom = limit.saturating_sub(ctx.memory_used());
                 if target > headroom {
-                    target = new_len;
+                    target = new_len + headroom.saturating_sub(new_len) / 2;
                 }
             }
             let mut storage = ctx.reserve(target)?;
@@ -933,6 +933,59 @@ mod tests {
         assert_eq!(
             ctx.stats().retained_memory_bytes,
             36 + Bytes::header_bytes()
+        );
+        drop(bytes);
+        assert_eq!(ctx.stats().retained_memory_bytes, 0);
+    }
+
+    #[test]
+    fn in_place_append_clamps_headroom_to_exact_quota_edge() {
+        for budget in [250usize, 251] {
+            let mut ctx = CallContext::new(Default::default());
+            let mut buf = Buffer::with_capacity(&mut ctx, 100).unwrap();
+            buf.extend(&mut ctx, &[b'a'; 100]).unwrap();
+            let mut bytes = Bytes::new(&mut ctx, buf).unwrap();
+            let limit = Bytes::header_bytes() + budget;
+            ctx.options.limits.memory_bytes = Some(limit);
+
+            let max_exact_len = budget.div_ceil(2);
+            let mut ptr = bytes.data().as_ptr();
+            let mut reallocs = 0usize;
+            while bytes.data().len() < max_exact_len {
+                assert!(bytes.try_append_in_place(&mut ctx, b"x").unwrap());
+                let next_ptr = bytes.data().as_ptr();
+                if next_ptr != ptr {
+                    reallocs += 1;
+                    ptr = next_ptr;
+                }
+            }
+            // Halfway clamp grows once straight to the exact-growth ceiling.
+            assert_eq!(reallocs, 1);
+            assert_eq!(bytes.data().len(), max_exact_len);
+            assert!(ctx.stats().peak_memory_bytes <= limit);
+
+            // One more byte exceeds the quota and must fail cleanly without losing data.
+            let retained_before = ctx.stats().retained_memory_bytes;
+            let err = bytes.try_append_in_place(&mut ctx, b"y").unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Memory);
+            assert_eq!(bytes.data().len(), max_exact_len);
+            assert_eq!(ctx.stats().retained_memory_bytes, retained_before);
+            drop(bytes);
+            assert_eq!(ctx.stats().retained_memory_bytes, 0);
+        }
+
+        // Stopping mid-way still leaves headroom for shrink_to_exact on completion.
+        let mut ctx = CallContext::new(Default::default());
+        let mut buf = Buffer::with_capacity(&mut ctx, 100).unwrap();
+        buf.extend(&mut ctx, &[b'a'; 100]).unwrap();
+        let mut bytes = Bytes::new(&mut ctx, buf).unwrap();
+        ctx.options.limits.memory_bytes = Some(Bytes::header_bytes() + 260);
+        assert!(bytes.try_append_in_place(&mut ctx, b"z").unwrap());
+        assert!(ctx.has_grown_buffers());
+        bytes.shrink_to_exact(&ctx);
+        assert_eq!(
+            ctx.stats().retained_memory_bytes,
+            101 + Bytes::header_bytes()
         );
         drop(bytes);
         assert_eq!(ctx.stats().retained_memory_bytes, 0);
