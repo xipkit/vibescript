@@ -63,6 +63,43 @@ struct Boundary {
     after: Option<u32>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reuse {
+    Private,
+    Exact,
+    Larger,
+}
+
+impl Reuse {
+    fn fits(self, capacity: usize, needed: usize) -> bool {
+        capacity == needed || (self == Self::Larger && capacity > needed)
+    }
+
+    /// Only pin oversized buffers if the remaining quota can cover a fresh
+    /// search. Otherwise leave the excess on the context for reclamation.
+    fn shared(ctx: &CallContext, instructions: usize, slots: usize) -> Self {
+        let Some(limit) = ctx.options.limits.memory_bytes else {
+            return Self::Larger;
+        };
+        // At most one thread per instruction in each queue, plus the best
+        // match and the path being expanded. Each visit can leave one action
+        // pending. Doubling may charge the old and new capacities together.
+        let n = (instructions + 1).max(Buffer::<Thread>::initial_capacity());
+        let mut bytes = instructions * size_of::<u32>()
+            + 3 * n * (size_of::<Action>() + 2 * size_of::<Thread>());
+        if slots > 2 {
+            let groups = 2 * n;
+            let per_group = slots * size_of::<usize>() + 3 * size_of::<Buffer<usize>>();
+            bytes = bytes.saturating_add(groups.saturating_mul(per_group));
+        }
+        if bytes <= limit.saturating_sub(ctx.memory_used()) {
+            Self::Larger
+        } else {
+            Self::Exact
+        }
+    }
+}
+
 pub(crate) struct Search {
     current: Buffer<Thread>,
     next: Buffer<Thread>,
@@ -71,7 +108,7 @@ pub(crate) struct Search {
     pool: Buffer<Buffer<usize>>,
     epoch: u32,
     slots: usize,
-    reuse_workspace: bool,
+    reuse: Reuse,
 }
 
 /// Leave unused queues available for quota reclamation until the first push.
@@ -79,13 +116,13 @@ fn push_buffer<T>(
     ctx: &mut CallContext,
     buffer: &mut Buffer<T>,
     value: T,
-    reuse: bool,
+    reuse: Reuse,
     select: impl FnOnce(&mut Search) -> &mut Buffer<T>,
 ) -> Result<()> {
-    if reuse
+    if reuse != Reuse::Private
         && buffer.data.capacity() == 0
         && let Some(idle) = ctx.regex_search.as_mut().map(select)
-        && idle.data.capacity() >= Buffer::<T>::initial_capacity()
+        && reuse.fits(idle.data.capacity(), Buffer::<T>::initial_capacity())
     {
         debug_assert!(idle.data.is_empty());
         std::mem::swap(buffer, idle);
@@ -189,7 +226,7 @@ impl Literal {
 }
 
 impl Search {
-    fn empty() -> Self {
+    fn empty(program: View<'_>, captures: bool) -> Self {
         Self {
             current: Buffer::empty(),
             next: Buffer::empty(),
@@ -197,15 +234,15 @@ impl Search {
             actions: Buffer::empty(),
             pool: Buffer::empty(),
             epoch: 1,
-            slots: 2,
-            reuse_workspace: false,
+            slots: if captures { 2 * program.names.len() } else { 2 },
+            reuse: Reuse::Private,
         }
     }
 
     /// Prepares independent search state for a program.
     pub(super) fn new(ctx: &mut CallContext, program: View<'_>, captures: bool) -> Result<Self> {
-        let mut search = Self::empty();
-        search.prepare(ctx, program, captures)?;
+        let mut search = Self::empty(program, captures);
+        search.prepare(ctx, program)?;
         Ok(search)
     }
 
@@ -218,10 +255,10 @@ impl Search {
         from: usize,
         finish: impl FnOnce(&mut CallContext, Option<&[usize]>) -> Result<R>,
     ) -> Result<R> {
-        let mut search = Self::empty();
-        search.reuse_workspace = true;
+        let mut search = Self::empty(program, captures);
+        search.reuse = Reuse::shared(ctx, program.instructions.len(), search.slots);
         let found = search
-            .prepare(ctx, program, captures)
+            .prepare(ctx, program)
             .and_then(|()| search.find(ctx, program, text, from));
         let found = match found {
             Ok(found) => found,
@@ -261,17 +298,18 @@ impl Search {
         ctx.regex_search = Some(self);
     }
 
-    fn prepare(&mut self, ctx: &mut CallContext, program: View<'_>, captures: bool) -> Result<()> {
+    fn prepare(&mut self, ctx: &mut CallContext, program: View<'_>) -> Result<()> {
         ctx.checkpoint()?;
-        self.slots = if captures { 2 * program.names.len() } else { 2 };
         if program.plan.literal.complete {
             return Ok(());
         }
         // Marks belong to the epoch, not the program. Keep the entire high-water
         // range initialized so wraparound clears even the currently unused tail.
-        if self.reuse_workspace
+        if self.reuse != Reuse::Private
             && let Some(idle) = &mut ctx.regex_search
-            && idle.visited.data.len() >= program.instructions.len()
+            && self
+                .reuse
+                .fits(idle.visited.data.len(), program.instructions.len())
         {
             std::mem::swap(&mut self.visited, &mut idle.visited);
             self.epoch = idle.epoch;
@@ -352,7 +390,7 @@ impl Search {
     fn idle_pool<'a>(&self, ctx: &'a mut CallContext) -> Option<&'a mut Buffer<Buffer<usize>>> {
         ctx.regex_search
             .as_mut()
-            .filter(|_| self.reuse_workspace)
+            .filter(|_| self.reuse != Reuse::Private)
             .map(|idle| &mut idle.pool)
     }
 
@@ -364,13 +402,16 @@ impl Search {
             && pool
                 .data
                 .last()
-                .is_some_and(|groups| groups.data.capacity() >= self.slots)
+                .is_some_and(|groups| self.reuse.fits(groups.data.capacity(), self.slots))
             && let Some(groups) = pool.data.pop()
         {
             ctx.checkpoint()?;
             return Ok(groups);
         }
-        if ctx.regex_captures.data.capacity() >= self.slots {
+        if self
+            .reuse
+            .fits(ctx.regex_captures.data.capacity(), self.slots)
+        {
             return Ok(std::mem::replace(&mut ctx.regex_captures, Buffer::empty()));
         }
         Ok(Buffer::empty())
@@ -409,7 +450,7 @@ impl Search {
             ctx,
             &mut self.actions,
             Action::Visit(pc),
-            self.reuse_workspace,
+            self.reuse,
             |idle| &mut idle.actions,
         )?;
         while let Some(action) = self.actions.data.pop() {
@@ -495,7 +536,7 @@ impl Search {
                     pc,
                     captures: saved,
                 },
-                self.reuse_workspace,
+                self.reuse,
                 |idle| {
                     if idle.next.data.capacity() > 0 {
                         &mut idle.next
@@ -814,6 +855,30 @@ mod tests {
             0
         );
         run(&mut ctx, &large, false);
+    }
+
+    #[test]
+    fn oversized_marks_leave_room_for_captures_in_a_smaller_program() {
+        let mut compiler = context(None);
+        let large =
+            Program::compile(&mut compiler, Value::bytes(br"\A[ab]{1000}"), "Regex.match").unwrap();
+        let small =
+            Program::compile(&mut compiler, Value::bytes(b"(a?){8}"), "Regex.match").unwrap();
+        let run = |ctx: &mut CallContext, program: &Program, hit| {
+            Search::one(ctx, program.view().unwrap(), true, b"a", 0, |_, found| {
+                assert_eq!(found.is_some(), hit);
+                Ok(())
+            })
+            .unwrap();
+        };
+        let mut separate = context(None);
+        run(&mut separate, &large, false);
+        separate.regex_search = None;
+        run(&mut separate, &small, true);
+        let mut reused = context(None);
+        reused.options.limits.memory_bytes = Some(separate.stats().peak_memory_bytes);
+        run(&mut reused, &large, false);
+        run(&mut reused, &small, true);
     }
 
     #[test]
