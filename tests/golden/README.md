@@ -184,6 +184,13 @@ The [differential tests](../../docs/checker-diff.md), extended to hosts, nested 
 
 ## Counter log
 
+- Reuse compiled search plans, skip impossible ASCII starts and build scan
+  and substitution results in one pass when quotas allow. Against `45e15a89`,
+  17,104 cases take fewer steps and 3,928 take more. Peak bytes fall in
+  6,164 cases and rise in 6,314. Retained bytes fall in 18 and rise in eight.
+  Applied the measured deltas to eight conformance, 18,192 language, four
+  compatibility and 3,346 replay counters. Stable results agree and 24 replay
+  calls now fit their step quotas. Kept all recorded observations.
 - Collect regex alternatives before indexing distinct branches and merging
   character classes. Compared with `fc9f0a33`, 302 cases use fewer steps and
   283 use up to 32 more for short lists. A smaller group record lowers peak
