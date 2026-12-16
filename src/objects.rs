@@ -16,6 +16,7 @@ mod fields;
 use fields::Fields;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+const MIN_GC_THRESHOLD: usize = 32;
 
 pub(crate) struct Heap {
     owner: Arc<Memory>,
@@ -45,7 +46,7 @@ struct Data {
     entries: Buffer<Entry>,
     classes: Buffer<Arc<Namespace>>,
     imports: Buffer<(u64, Arc<Identity>)>,
-    allocations: usize,
+    next_gc: usize,
     pending: Buffer<usize>,
     /// Container frames for garbage-collection marking. Capacity is reserved
     /// when fields are written so marking never allocates, including during
@@ -321,7 +322,7 @@ fn local(ctx: &mut CallContext) -> Result<Arc<Heap>> {
             entries: Buffer::empty(),
             classes: Buffer::empty(),
             imports: Buffer::empty(),
-            allocations: 0,
+            next_gc: MIN_GC_THRESHOLD,
             pending: Buffer::empty(),
             scratch: Buffer::empty(),
         }),
@@ -365,7 +366,7 @@ fn new_scoped(
     nominal_scope: Option<u64>,
 ) -> Result<Arc<Instance>> {
     let heap = local(ctx)?;
-    if heap.read(|data| Ok(data.allocations >= 32))? {
+    if heap.read(|data| Ok(data.entries.data.len() >= data.next_gc))? {
         collect(ctx, &heap, false)?;
     }
     let imported = (class.environment.is_some() || ctx.snapshot_namespaces.is_some())
@@ -432,7 +433,6 @@ fn new_scoped(
         });
         let fields = Fields::new(internal.class());
         data.entries.push(ctx, Entry { internal, fields })?;
-        data.allocations += 1;
         Ok(external)
     })
 }
@@ -1089,7 +1089,13 @@ fn reclaim(data: &mut Data, tick: &mut impl FnMut() -> Result<()>) -> Result<usi
     data.imports
         .data
         .retain(|(_, to)| to.slot.load(Ordering::Relaxed) != usize::MAX);
-    data.allocations = 0;
+    // Amortize the next full scan over as many new entries as survived this one.
+    data.next_gc = data
+        .entries
+        .data
+        .len()
+        .saturating_mul(2)
+        .max(MIN_GC_THRESHOLD);
     Ok(depth)
 }
 
