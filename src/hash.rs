@@ -3,7 +3,7 @@ use crate::{
     CallContext, ErrorKind, Result, Value,
     budget::{Buffer, CHUNK, Charge, ContainerBuffer, MAX_VALUE_DEPTH},
     bytes::bytes_equal,
-    value::{Bytes, can_decrement_depth_count, grow_depth_count, pack_depth_count},
+    value::{Bytes, Summary, can_decrement_depth_count, grow_depth_count, pack_depth_count},
 };
 use std::{collections::hash_map::DefaultHasher, hash::Hasher, mem::size_of, sync::Arc};
 
@@ -188,7 +188,7 @@ pub(crate) struct Hash {
     /// a shallower value only rescans for a new maximum when the last one
     /// leaves.
     pub(crate) at_max: u32,
-    pub object: bool,
+    summary: Summary,
     pub tag: Tag,
     pub(crate) drop_parent: Option<Value>,
 }
@@ -211,24 +211,59 @@ impl Drop for Hash {
 }
 
 impl Hash {
+    pub(crate) fn summary(&self) -> Summary {
+        self.summary
+    }
+
+    pub(crate) fn is_object(&self) -> bool {
+        self.summary.is_object()
+    }
+
+    /// Changes member lookup without inheriting another hash's contents.
+    pub(crate) fn set_object(&mut self, object: bool) {
+        self.summary.set_object(object);
+    }
+
+    /// Replaces an entry while the caller manages depth on a detached path.
+    pub(crate) fn replace_child(
+        &mut self,
+        slot: usize,
+        value: Value,
+    ) -> crate::checked::Access<()> {
+        let summary = self.summary.including(&value);
+        self.buffer.at_mut(slot)?.1 = value;
+        self.summary = summary;
+        Ok(())
+    }
+
+    /// Starts a record after the parser has reserved space and checked depth.
+    pub(crate) fn push_first(&mut self, key: Value, value: Value) {
+        debug_assert!(self.buffer.data.is_empty());
+        let depth = value.depth() + 1;
+        self.summary = self.summary.including(&value);
+        self.buffer.data.push((key, value));
+        self.set_depth_count(depth, usize::from(depth > 1));
+    }
+
     pub fn empty() -> Self {
         Self {
             buffer: ContainerBuffer::empty(),
             index: None,
             depth: 1,
             at_max: 0,
-            object: false,
+            summary: Summary::PLAIN,
             tag: Tag::None,
             drop_parent: None,
         }
     }
 
     pub fn untracked(data: Vec<(Value, Value)>, depth: usize) -> Self {
-        let at_max = data
-            .iter()
-            .filter(|(_, v)| v.depth() + 1 == depth && depth > 1)
-            .count();
         let mut hash = Self::empty();
+        let mut at_max = 0;
+        for (_, value) in &data {
+            hash.summary = hash.summary.including(value);
+            at_max += usize::from(depth > 1 && value.depth() + 1 == depth);
+        }
         hash.buffer = ContainerBuffer::untracked(data);
         hash.set_depth_count(depth, at_max);
         hash
@@ -241,7 +276,8 @@ impl Hash {
     pub fn from_entries(ctx: &mut CallContext, buffer: Buffer<(Value, Value)>) -> Result<Self> {
         let mut hash = Self::empty();
         hash.buffer = buffer.into_container();
-        let (depth, at_max) = values_depth(ctx, &hash.buffer.data, None, true)?;
+        let (depth, at_max, summary) = values_depth(ctx, &hash.buffer.data, None, true)?;
+        hash.summary = summary;
         hash.set_depth_count(depth, at_max);
         Self::check_depth(ctx, depth)?;
         hash.ensure_index(ctx, hash.buffer.data.len())?;
@@ -255,8 +291,10 @@ impl Hash {
         buffer: Buffer<(Value, Value)>,
         depth: usize,
         at_max: usize,
+        summary: Summary,
     ) -> Result<Self> {
         let mut hash = Self::empty();
+        hash.summary = summary;
         hash.buffer = buffer.into_container();
         hash.set_depth_count(depth, at_max);
         Self::check_depth(ctx, depth)?;
@@ -289,7 +327,7 @@ impl Hash {
                 index: hash.index.clone(),
                 depth: hash.depth,
                 at_max: hash.at_max,
-                object: hash.object,
+                summary: hash.summary,
                 tag: hash.tag,
                 drop_parent: None,
             }
@@ -460,6 +498,7 @@ impl Hash {
         {
             let mut buffer = Buffer::with_capacity(ctx, hash.buffer.data.len())?;
             buffer.extend(ctx, &hash.buffer.data)?;
+            let summary = hash.summary.including(&value);
             buffer.at_mut(i)?.1 = value;
             let (packed_depth, packed_at_max) = pack_depth_count(depth, at_max);
             let replacement = Self {
@@ -467,7 +506,7 @@ impl Hash {
                 index: hash.index.clone(),
                 depth: packed_depth,
                 at_max: packed_at_max,
-                object: hash.object,
+                summary,
                 tag: hash.tag,
                 drop_parent: None,
             }
@@ -537,6 +576,7 @@ impl Hash {
         skip: usize,
     ) -> Result<(usize, usize)> {
         values_depth(ctx, &self.buffer.data, Some(skip), true)
+            .map(|(depth, count, _)| (depth, count))
     }
 
     pub(crate) fn write_detached(
@@ -570,7 +610,7 @@ impl Hash {
             }
             (depth, at_max)
         };
-        self.buffer.at_mut(slot)?.1 = value;
+        self.replace_child(slot, value)?;
         self.set_depth_count(depth, at_max);
         Ok(())
     }
@@ -646,6 +686,7 @@ impl Hash {
                 Err(left) => return Ok(Err(left)),
             };
         let updated = slot.clone();
+        self.summary = self.summary.including(&updated);
         if new_depth > old_depth {
             let (depth, at_max) = grow_depth_count(
                 usize::from(self.depth),
@@ -721,7 +762,7 @@ impl Hash {
             if can_decrement_depth_count(at_max) {
                 at_max -= 1;
             } else {
-                let (walked, count) = values_depth(ctx, &self.buffer.data, existing, true)?;
+                let (walked, count, _) = values_depth(ctx, &self.buffer.data, existing, true)?;
                 depth = walked.max(new_depth);
                 at_max = if depth == walked {
                     count + usize::from(new_depth == walked && walked > 1)
@@ -751,6 +792,7 @@ impl Hash {
         depth: usize,
         at_max: usize,
     ) -> Result<InsertOutcome> {
+        let summary = self.summary.including(&value);
         let outcome = if let Some(i) = existing {
             let slot = &mut self.buffer.at_mut(i)?.1;
             let outcome = if matches!(
@@ -795,6 +837,7 @@ impl Hash {
             }
             InsertOutcome::Inserted
         };
+        self.summary = summary;
         self.set_depth_count(depth, at_max);
         Ok(outcome)
     }
@@ -830,7 +873,7 @@ impl Hash {
                 index: plan.new_index.take(),
                 depth: packed_depth,
                 at_max: packed_at_max,
-                object: hash.object,
+                summary: hash.summary,
                 tag: hash.tag,
                 drop_parent: None,
             }
@@ -984,7 +1027,7 @@ impl Hash {
                 index: plan.replacement_index.take(),
                 depth: packed_depth,
                 at_max: packed_at_max,
-                object: hash.object,
+                summary: hash.summary,
                 tag: hash.tag,
                 drop_parent: None,
             }
@@ -1022,7 +1065,8 @@ impl Hash {
             if can_decrement_depth_count(self.at_max as usize) {
                 Some((usize::from(self.depth), self.at_max as usize - 1))
             } else {
-                Some(values_depth(ctx, &self.buffer.data, Some(index), false)?)
+                let (depth, count, _) = values_depth(ctx, &self.buffer.data, Some(index), false)?;
+                Some((depth, count))
             }
         } else {
             None
@@ -1254,7 +1298,8 @@ fn values_depth(
     entries: &[(Value, Value)],
     except: Option<usize>,
     charge_except: bool,
-) -> Result<(usize, usize)> {
+) -> Result<(usize, usize, Summary)> {
+    let mut summary = Summary::PLAIN;
     let mut depth = 1;
     let mut at_max = 0;
     for (i, (_, value)) in entries.iter().enumerate() {
@@ -1265,6 +1310,7 @@ fn values_depth(
         if skipped {
             continue;
         }
+        summary = summary.including(value);
         let child = value.depth() + 1;
         if child > depth {
             depth = child;
@@ -1273,7 +1319,7 @@ fn values_depth(
             at_max += 1;
         }
     }
-    Ok((depth, at_max))
+    Ok((depth, at_max, summary))
 }
 
 #[cfg(test)]
@@ -1559,7 +1605,7 @@ mod tests {
             let key = ctx.bytes(k.as_bytes()).unwrap();
             small_buf.data.push((key, v));
         }
-        let small = Hash::from_distinct(&mut ctx, small_buf, 3, 1).unwrap();
+        let small = Hash::from_distinct(&mut ctx, small_buf, 3, 1, Summary::PLAIN).unwrap();
         assert!(small.index.is_none());
         assert_eq!(small.depth, 3);
         assert_eq!(small.at_max, 1);
@@ -1573,7 +1619,7 @@ mod tests {
                 .unwrap();
             large_buf.data.push((key, Value::int(to_i64(i))));
         }
-        let large = Hash::from_distinct(&mut ctx, large_buf, 1, 0).unwrap();
+        let large = Hash::from_distinct(&mut ctx, large_buf, 1, 0, Summary::PLAIN).unwrap();
         assert!(large.index.is_some());
         for i in 0..(INDEX_THRESHOLD + 4) {
             let key = format!("long_shared_key_{i:02}");
@@ -1585,7 +1631,7 @@ mod tests {
         let key = ctx.bytes(b"deep").unwrap();
         deep_buf.data.push((key, Value::nil()));
         assert_eq!(
-            Hash::from_distinct(&mut ctx, deep_buf, MAX_VALUE_DEPTH + 1, 1)
+            Hash::from_distinct(&mut ctx, deep_buf, MAX_VALUE_DEPTH + 1, 1, Summary::PLAIN)
                 .unwrap_err()
                 .kind,
             ErrorKind::Recursion

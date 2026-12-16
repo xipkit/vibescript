@@ -164,7 +164,7 @@ fn is_pure_template_value(root: &Value) -> bool {
         return false;
     }
     let root_in_object =
-        matches!(&root.0, Kind::Host(_)) || matches!(&root.0, Kind::Hash(hash) if hash.object);
+        matches!(&root.0, Kind::Host(_)) || matches!(&root.0, Kind::Hash(hash) if hash.is_object());
     let mut pending = vec![(root, root_in_object)];
     let mut seen = std::collections::BTreeSet::new();
     while let Some((value, in_object)) = pending.pop() {
@@ -178,7 +178,7 @@ fn is_pure_template_value(root: &Value) -> bool {
                 if hash.tag != crate::hash::Tag::None {
                     return false;
                 }
-                let child_in_object = in_object || hash.object;
+                let child_in_object = in_object || hash.is_object();
                 if !seen.insert((std::sync::Arc::as_ptr(hash) as usize, child_in_object)) {
                     continue;
                 }

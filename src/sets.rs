@@ -109,7 +109,7 @@ impl Sample {
             Kind::Hash(hash) => {
                 let entries = &hash.buffer.data;
                 hasher.write_u8(15);
-                hasher.write_u8(u8::from(hash.object));
+                hasher.write_u8(u8::from(hash.is_object()));
                 hasher.write_usize(entries.len());
                 if levels > 0 && !entries.is_empty() && entries.len() <= leaves {
                     // Equal hashes may differ in insertion order. Give every entry
@@ -894,7 +894,7 @@ mod tests {
                         .all(|(x, y)| identical(x, y))
             }
             (Kind::Hash(x), Kind::Hash(y)) => {
-                x.object == y.object
+                x.is_object() == y.is_object()
                     && x.buffer.data.len() == y.buffer.data.len()
                     && x.buffer
                         .data

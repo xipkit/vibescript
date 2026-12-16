@@ -262,7 +262,7 @@ impl SavedError {
             let key = ctx.bytes(key.as_bytes())?;
             hash.insert(ctx, key, value)?;
         }
-        hash.object = true;
+        hash.set_object(true);
         hash.tag = crate::hash::Tag::Error;
         Ok(Value(Kind::Hash(hash.into_arc(ctx)?)))
     }

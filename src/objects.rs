@@ -135,7 +135,7 @@ impl<'a> MapFrame<'a> {
             }
             (Kind::Hash(hash), Some(Mapped::Hash(buffer))) => {
                 let mut mapped = Hash::from_entries(ctx, buffer)?;
-                mapped.object = hash.object;
+                mapped.set_object(hash.is_object());
                 mapped.tag = hash.tag;
                 Value::from_hash(ctx, mapped).map(Some)
             }
@@ -564,6 +564,9 @@ impl Data {
     ) -> Result<Option<Value>> {
         ctx.charge(1)?;
         nesting(ctx, value.depth())?;
+        if value.summary().no_instances() {
+            return Ok(None);
+        }
         if !matches!(value.0, Kind::Array(_) | Kind::Hash(_)) {
             return self.leaf(ctx, heap, value, internal);
         }
@@ -592,6 +595,9 @@ impl Data {
             let index = frame.position;
             frame.position += 1;
             ctx.charge(1)?;
+            if child.summary().no_instances() {
+                continue;
+            }
             if matches!(child.0, Kind::Array(_) | Kind::Hash(_)) {
                 frames.push(ctx, MapFrame::new(child))?;
             } else if let Some(mapped) = self.leaf(ctx, heap, child, internal)? {
@@ -642,7 +648,7 @@ impl Data {
             if is_object_leaf(input) {
                 return Ok(true);
             }
-            if !matches!(input.0, Kind::Array(_) | Kind::Hash(_)) {
+            if input.summary().no_instances() {
                 continue;
             }
             self.scratch.data.clear();
@@ -665,7 +671,7 @@ fn is_object_leaf(value: &Value) -> bool {
 }
 
 fn value_may_contain_objects(value: &Value) -> bool {
-    matches!(value.0, Kind::Array(_) | Kind::Hash(_)) || is_object_leaf(value)
+    !value.summary().no_instances()
 }
 
 fn walk_has_objects(
@@ -1523,7 +1529,7 @@ fn mark_value(
                 mark_instance(environment, pending);
             }
         }
-        Kind::Array(_) | Kind::Hash(_) => return Ok(true),
+        Kind::Array(_) | Kind::Hash(_) => return Ok(!value.summary().no_instances()),
         _ => (),
     }
     Ok(false)

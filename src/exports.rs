@@ -165,8 +165,12 @@ fn visit(ctx: &mut CallContext, value: &Value, depth: usize) -> Result<bool> {
     match &value.0 {
         Kind::Host(method) => Err(method.value_error()),
         Kind::Function(function) => Err(function.value_error()),
-        Kind::Array(_) => Ok(true),
-        Kind::Hash(hash) => Ok(!hash.object),
+        Kind::Hash(hash) if hash.is_object() => Ok(false),
+        // An over-deep subtree still needs ordered traversal: whichever
+        // comes first, a callable or the depth limit, determines the error.
+        Kind::Array(_) | Kind::Hash(_) => {
+            Ok(!value.summary().no_callables() || value.depth() > MAX_VALUE_DEPTH - depth)
+        }
         _ => Ok(false),
     }
 }

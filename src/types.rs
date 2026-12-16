@@ -708,7 +708,7 @@ fn finish_hash(
         ));
     };
     let mut hash = Hash::from_entries(ctx, output)?;
-    hash.object = source.object;
+    hash.set_object(source.is_object());
     Ok(Some((Value::from_hash(ctx, hash)?, true)))
 }
 

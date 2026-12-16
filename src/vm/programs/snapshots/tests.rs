@@ -167,3 +167,28 @@ fn vm_snapshot_limits_are_exact_latched_and_release_partial_state() {
         assert_eq!(result.unwrap_err().kind, kind, "{limit:?}");
     }
 }
+
+#[test]
+fn snapshot_and_export_work_for_plain_data_is_independent_of_width() {
+    let script = Engine::new().compile("nil").unwrap();
+    let mut execution =
+        crate::vm::Execution::new(&script, "__main__", &[], &[], CallOptions::default()).unwrap();
+    let ctx = &mut execution.context;
+    let storage = &execution.run.as_mut().unwrap().storage;
+    ctx.has_exports = true;
+    let mut measure = |width| {
+        let array = Value::array(vec![Value::int(7); width]);
+        let hash = Value::hash(vec![(b"items".to_vec(), array)]);
+        let original = ctx.import(&hash).unwrap();
+        let before = ctx.stats();
+        crate::exports::check(ctx, &original).unwrap();
+        let copy = super::snapshot(ctx, storage, &original).unwrap();
+        assert!(crate::address::same_storage(&copy, &original));
+        assert_eq!(
+            ctx.stats().retained_memory_bytes,
+            before.retained_memory_bytes
+        );
+        ctx.stats().steps - before.steps
+    };
+    assert_eq!(measure(1), measure(4096));
+}

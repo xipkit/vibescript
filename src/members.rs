@@ -454,7 +454,7 @@ pub(crate) fn exported(
         return Ok(true);
     }
     if let Kind::Hash(hash) = &receiver.0
-        && hash.object
+        && hash.is_object()
     {
         return Ok(hash.find(ctx, name.as_bytes())?.is_some());
     }
@@ -470,7 +470,7 @@ pub(crate) fn prepare(
     if let Kind::Hash(hash) = &receiver.0 {
         if !site.scope
             && (names::universal(name) || names::available(receiver, name))
-            && (!hash.object || hash.find(ctx, name.as_bytes())?.is_none())
+            && (!hash.is_object() || hash.find(ctx, name.as_bytes())?.is_none())
         {
             return Ok(None);
         }
@@ -494,7 +494,7 @@ pub(crate) fn field(
     if let Kind::Offset(offset) = &receiver.0 {
         return Err(offset.value_error());
     }
-    if site.scope && !matches!(&receiver.0, Kind::Hash(hash) if hash.object) {
+    if site.scope && !matches!(&receiver.0, Kind::Hash(hash) if hash.is_object()) {
         return Err(Error::new(ErrorKind::Type, SCOPED_ONLY));
     }
     if let Kind::Builtin(builtin) = receiver.0 {
@@ -507,7 +507,7 @@ pub(crate) fn field(
         ));
     }
     if let Kind::Hash(hash) = &receiver.0
-        && (hash.object || !hash_builtin(name))
+        && (hash.is_object() || !hash_builtin(name))
     {
         if let Some(index) = hash.find(ctx, name.as_bytes())? {
             if !site.scope && names::universal(name) && !callable(&hash.buffer.at(index)?.1) {

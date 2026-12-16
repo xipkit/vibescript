@@ -177,7 +177,7 @@ fn walk(ctx: &mut CallContext, value: &Value, out: &mut Output, limit: usize) ->
                 }
                 Kind::Hash(hash) => {
                     out.append(ctx, b"{")?;
-                    let order = if hash.object && !out.sizing() {
+                    let order = if hash.is_object() && !out.sizing() {
                         Some(object_order(ctx, hash)?)
                     } else {
                         None
@@ -440,7 +440,7 @@ mod tests {
     fn object_fields_sort_and_temporary_ordering_storage_is_accounted() {
         let mut ctx = CallContext::new(CallOptions::default());
         let mut hash = Hash::empty();
-        hash.object = true;
+        hash.set_object(true);
         for index in (0..64).rev() {
             let key = ctx.bytes(format!("k{index:02}").as_bytes()).unwrap();
             hash.insert(&mut ctx, key, Value::nil()).unwrap();

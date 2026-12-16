@@ -15,7 +15,7 @@ and maps to an independent, unassigned follow-up card (`VIBE-284` through
 
 | Card | Bottleneck | Measured cliff (`cases.json`, M4 SIMD) | Mechanism |
 | --- | --- | --- | --- |
-| `VIBE-284` | Missing container summary flags (`Heap`/`Hash` padding) | `ivar` read **112×** slower (`10.34` vs `0.092 ms`), `array<Node>` read **76.3 MB**; `array<any>` push with bound cap **101×** slower (`25.87` vs `0.257 ms`); host call on immutable array **71×** slower / **760×** allocs (`18.18 ms`, `98.9 MB`) | `objects::Data::map`, `exports::check`, and `programs::snapshot_values` walk/copy whole containers on every access |
+| `VIBE-284` | Missing container summaries | `ivar` read **112×** slower (`10.34` vs `0.092 ms`), `array<Node>` read **76.3 MB**; `array<any>` push with bound cap **101×** slower (`25.87` vs `0.257 ms`); host call on immutable array **71×** slower / **760×** allocs (`18.18 ms`, `98.9 MB`) | `objects::Data::map`, `exports::check`, and `programs::snapshot_values` walk/copy whole containers on every access |
 | `VIBE-285` | Copy-on-write refcount killers (`rescue`, `reduce`, `loops::discarded`) | `begin..rescue` **74×** slower (`18.97` vs `0.257 ms`); `reduce` **77×** slower (`19.91 ms`); `if`/nested loop **76–78×** slower (`19.45–20.11 ms`); all **1,009×** alloc bytes (`134.6 MB` vs `133 KB`) | Extra `Arc` ref stays live via global `recover`, `Op::BlockArg` stack slot, or `LoopState::last` |
 | `VIBE-286` | Non-local compound `+=`, `String#concat`, self-interpolation | `h["buf"] += "a"`, `@s += "a"`, `s.concat("a")` **1,055×** alloc bytes (`34.15 MB` vs `32.4 KB`); `s = "#{s}a"` **3,126×** (`101.2 MB`) | `Op::AddStore` only covers untyped non-file locals; other targets keep refcount ≥ 2 or bypass `try_append_in_place` |
 | `VIBE-287` | `TypeKind::Named` marks user classes `unproven()` | `peek(xs: array<Node>, i)` **151×** slower / **177×** steps (`34.49 ms` / `8.72M` vs `0.229 ms` / `49.2k`) | Re-validates all N elements in `types::visit` on every call/return/write; disables CoW on `@items << node` and fast scalar class calls |
@@ -58,11 +58,10 @@ Several findings directly explain the largest remaining non-model hotspots in th
 
 ### 1. Container summary flags (`VIBE-284`)
 
-`Heap<Value>` ([src/value.rs](../../src/value.rs)) and `Hash`
-([src/hash.rs](../../src/hash.rs)) store `depth: u16` and `at_max: u16` with
-free padding bytes, but carry no summary bits for whether a container
-transitively contains class instances, callables, or mutable values. Three hot
-runtime checks therefore perform unconditional full-container walks:
+At the audit revision, arrays and hashes tracked nesting depth and the number
+of deepest children. They lacked a summary of class instances, callables and
+mutable state in their descendants. Three runtime checks walked entire
+containers on every access.
 
 - **`objects::Data::map`** ([src/objects.rs:520-567](../../src/objects.rs#L520-L567)):
   runs on every ivar read (`get_slot`), address read (`address_slot`), and ivar
@@ -84,9 +83,29 @@ runtime checks therefore perform unconditional full-container walks:
   array to `host.next(arr)` 500 times takes `18.18 ms` and requests `98.86 MB`
   versus `0.257 ms` / `130 KB` for a scalar (**71×** slower, **760×** bytes).
 
-Packing a single `flags: u8` (`HAS_OBJECTS | HAS_CALLABLE | HAS_MUTABLE`) into
-existing padding on `Heap<Value>` and `Hash` makes all three O(1) for plain
-immutable data (and lets GC `mark_references` skip primitive containers in O(1)).
+#### VIBE-284 results
+
+The [summary](../../src/value/summary.rs) uses a byte of array padding and
+shares the hash object byte. Both headers remain 72 bytes on Apple M4.
+Writers combine child summaries during depth accounting. Removing an element
+can leave a conservative summary until the next rebuild. Only immutable
+subtrees already charged to the current call can share snapshot storage.
+
+Against `4746ff56`, the step counts below include the script and its setup.
+All 62 [runtime cases](cases.json) and [class_stack](../xipkit/program/class_stack.vibe)
+produced matching result digests.
+
+| Case | Steps before | Steps after | Requested bytes before | Requested bytes after |
+| --- | ---: | ---: | ---: | ---: |
+| `ivar-array-int-read-2048` | 4,227,115 | 30,763 | 200,456 | 69,320 |
+| `ivar-array-int-push-2048` | 2,120,744 | 22,568 | 201,888 | 70,688 |
+| `any-array-push-with-cap-4096` | 8,444,058 | 49,306 | 203,489 | 137,937 |
+| `host-call-array-500x4096` | 9,250,349 | 33,349 | 98,897,257 | 261,257 |
+| `program/class_stack` | 730,259 | 57,859 | 345,960 | 240,936 |
+
+`ivar-array-node-read-1024` still requires 2,417,898 steps and 76,329,568
+requested bytes. Reading the whole array promotes each instance to an
+external GC root. VIBE-304 tracks promoting just the selected element.
 
 ### 2. Copy-on-write killers (`VIBE-285`, `VIBE-286`)
 

@@ -793,7 +793,7 @@ fn equal_step<'a>(
             }
         }
         (Kind::Hash(a), Kind::Hash(b)) => {
-            if a.object != b.object || a.buffer.data.len() != b.buffer.data.len() {
+            if a.is_object() != b.is_object() || a.buffer.data.len() != b.buffer.data.len() {
                 false
             } else if a.buffer.data.is_empty() {
                 true

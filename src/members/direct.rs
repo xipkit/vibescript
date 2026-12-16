@@ -56,7 +56,7 @@ pub(crate) fn accepts(method: Method, receiver: &Value, count: usize) -> bool {
     let base = match &receiver.0 {
         Kind::Bytes(_) => Base::String,
         Kind::Array(_) => Base::Array,
-        Kind::Hash(hash) if !hash.object && hash.tag == Tag::None => Base::Hash,
+        Kind::Hash(hash) if !hash.is_object() && hash.tag == Tag::None => Base::Hash,
         Kind::Int(_) => Base::Int,
         Kind::Float(_) => Base::Float,
         _ => return false,
@@ -130,7 +130,7 @@ pub(crate) fn start_block(
         | Kind::Big(_)
         | Kind::Bytes(_)
         | Kind::Regex(_) => true,
-        Kind::Hash(hash) => !hash.object && !hash.tag.protected() && !ctx.has_exports,
+        Kind::Hash(hash) => !hash.is_object() && !hash.tag.protected() && !ctx.has_exports,
         _ => false,
     };
     if !direct_receiver {

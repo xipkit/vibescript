@@ -923,3 +923,30 @@ fn discarded_assignment_keeps_both_interruption_boundaries() {
         }
     }
 }
+
+#[test]
+fn both_hash_literal_builders_propagate_function_environments() {
+    let script = Engine::new().compile("def run -> int\n  1\nend").unwrap();
+    let mut ctx = CallContext::new(CallOptions::default());
+    let environment = crate::objects::environment(&mut ctx).unwrap();
+    let function =
+        crate::exports::Function::new(&mut ctx, script.inner.code.clone(), environment, 0).unwrap();
+    for distinct in [true, false] {
+        let mut stack = Buffer::empty();
+        stack.push(&mut ctx, Value::bytes("f")).unwrap();
+        stack
+            .push(
+                &mut ctx,
+                Value::array(vec![Value(Kind::Function(function.clone()))]),
+            )
+            .unwrap();
+        build_hash(&mut ctx, &mut stack, 1, distinct).unwrap();
+        let hash = &stack.data[0];
+        assert!(!hash.summary().no_instances());
+        assert!(!hash.summary().immutable());
+        assert_eq!(
+            crate::exports::check(&mut ctx, hash).unwrap_err().kind,
+            ErrorKind::Type
+        );
+    }
+}

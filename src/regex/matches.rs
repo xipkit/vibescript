@@ -323,7 +323,7 @@ pub(super) fn data(
         entries.data.push((name.clone(), value));
     }
     let mut hash = Hash::from_entries(ctx, entries)?;
-    hash.object = true;
+    hash.set_object(true);
     hash.tag = crate::hash::Tag::Match;
     Value::from_hash(ctx, hash)
 }
@@ -399,7 +399,7 @@ pub(super) fn fetch(
 }
 
 pub(crate) fn index(ctx: &mut CallContext, hash: &Hash, index: &Value) -> Result<Option<Value>> {
-    if !hash.object {
+    if !hash.is_object() {
         return Ok(None);
     }
     let Some(whole) = hash.find(ctx, b"to_s")? else {

@@ -286,7 +286,7 @@ fn check_alias(
             return Ok(true);
         }
         // Heap storage rewrites function environments while preserving their identity.
-        if a.object && b.object {
+        if a.is_object() && b.is_object() {
             for (_, entry) in &b.buffer.data {
                 ctx.charge(1)?;
                 if matches!(entry.0, Kind::Function(_)) {
@@ -441,7 +441,7 @@ pub(super) fn start(
     ctx.scoped_sources = true;
     let (owner, _) = programs::load(ctx, storage, &code, Some(&environment))?;
     let mut exports = Hash::empty();
-    exports.object = true;
+    exports.set_object(true);
     for (name, target) in &code.exports {
         ctx.charge(1)?;
         let value = match *target {

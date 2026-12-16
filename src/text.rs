@@ -103,7 +103,7 @@ fn walk(ctx: &mut CallContext, value: &Value, out: &mut Buffer<u8>, limit: usize
                         .ok_or(violation("protected hash must contain to_s"))?;
                     out.extend(ctx, h.buffer.data.at(index)?.1.require_bytes()?)?;
                 }
-                Kind::Hash(h) if h.object => out.extend(ctx, b"<object>")?,
+                Kind::Hash(h) if h.is_object() => out.extend(ctx, b"<object>")?,
                 Kind::Hash(h) => {
                     out.push(ctx, b'{')?;
                     stack.push(ctx, Frame::new(Entries::Hash(&h.buffer.data), ()))?;
@@ -312,7 +312,7 @@ mod tests {
         let mut ctx = CallContext::new(CallOptions::default());
         let mut hash = crate::hash::Hash::empty();
         hash.tag = crate::hash::Tag::Match;
-        hash.object = true;
+        hash.set_object(true);
         let value = Value::from_hash(&mut ctx, hash).unwrap();
         assert_eq!(
             display(&mut ctx, &value).unwrap_err().kind,
