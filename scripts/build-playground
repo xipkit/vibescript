@@ -9,9 +9,9 @@ from pathlib import Path
 import shutil
 import subprocess
 
-ROOT = Path(__file__).resolve().parents[1]
+from wasi_tools import ROOT, TOOLCHAIN
+
 TARGET = "wasm32-wasip1"
-TOOLCHAIN = ROOT / ".cache/toolchains/rust-1.98.1-wasi/install"
 
 
 def main():
