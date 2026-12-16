@@ -1000,7 +1000,7 @@ fn update(
     name: &str,
     args: &[Value],
 ) -> Result<Value> {
-    storage.addresses.apply_top(
+    storage.addresses.apply_top_with(
         ctx,
         address::Bindings {
             recover,
@@ -1010,6 +1010,7 @@ fn update(
             bindings: &mut storage.bindings.buffer.data,
             namespaces: &mut storage.namespaces.data,
         },
+        args,
         |ctx, receiver| match members::direct::update(ctx, site.method, name, receiver, args) {
             Some(result) => result,
             None => Err(crate::checked::internal(
@@ -1028,7 +1029,7 @@ fn append_loop_tail(
     args: &[Value],
 ) -> Result<Value> {
     let remaining = storage.loops.top()?.remaining();
-    storage.addresses.apply_top(
+    storage.addresses.apply_top_with(
         ctx,
         address::Bindings {
             recover,
@@ -1038,6 +1039,7 @@ fn append_loop_tail(
             bindings: &mut storage.bindings.buffer.data,
             namespaces: &mut storage.namespaces.data,
         },
+        args,
         |ctx, receiver| {
             receiver.push_loop(ctx, args, remaining)?;
             Ok(receiver.clone())

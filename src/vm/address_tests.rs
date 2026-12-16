@@ -416,10 +416,9 @@ Holder.new
                     namespaces,
                 },
                 |_ctx, val| {
-                    let expected_refs = if *name == "local0" { 1 } else { 2 };
                     assert_eq!(
                         array_ref_count(val),
-                        expected_refs,
+                        1,
                         "{name} refcount under Recover::Active"
                     );
                     Err(Error::new(ErrorKind::Argument, "simulated failure"))
@@ -444,10 +443,9 @@ Holder.new
                     namespaces,
                 },
                 |_ctx, leaf| {
-                    let expected_refs = if *name == "local0" { 1 } else { 2 };
                     assert_eq!(
                         array_ref_count(leaf),
-                        expected_refs,
+                        1,
                         "{name} nested refcount under Recover::Active"
                     );
                     assert_eq!(array_ints(leaf), *expected);
@@ -1611,6 +1609,1400 @@ fn local_shared_hash_leaf_preserves_original_on_parent_depth_drop_rescan_error()
                 "op={op} budget={budget}"
             );
             assert_eq!(alias.as_hash().unwrap().len(), 20);
+        }
+    }
+}
+
+#[test]
+fn nonlocal_hop_detach_and_pending_errors_restore_all_five_roots() {
+    let setup_world = |ctx: &mut CallContext| {
+        let globals: Vec<Option<Value>> = Vec::new();
+        let bindings: Vec<(Value, Value)> = Vec::new();
+        let class_def = crate::namespace::Namespace::untracked(crate::namespace::Definition::new(
+            0,
+            "Box".into(),
+            Vec::new(),
+            Vec::new(),
+            Some((0, false)),
+            Vec::new(),
+            None,
+        ));
+        let namespaces = vec![crate::namespace::State {
+            program: 0,
+            namespace: class_def,
+            initialized: true,
+            backing: None,
+            fields: crate::hash::Hash::empty(),
+        }];
+        let slotted_script = Engine::new()
+            .compile("class SlottedBox\n  @items: array<any>\n  def initialize\n    @items = []\n  end\nend\nSlottedBox.new")
+            .unwrap();
+        let slotted_val = slotted_script.run(CallOptions::default()).unwrap().value;
+        let slotted_imported = ctx.import(&slotted_val).unwrap();
+        let Kind::Instance(slotted) = slotted_imported.0 else {
+            panic!("expected slotted instance");
+        };
+        let named = crate::objects::environment(ctx).unwrap();
+        (globals, bindings, namespaces, slotted, named)
+    };
+
+    let make_addr = |name: &str,
+                     ctx: &mut CallContext,
+                     globals: &[Option<Value>],
+                     bindings: &[(Value, Value)],
+                     namespaces: &[crate::namespace::State],
+                     slotted: &Arc<crate::objects::Instance>,
+                     named: &Arc<crate::objects::Instance>|
+     -> Address {
+        match name {
+            "global" => Address::global(0, globals[0].clone().unwrap()),
+            "binding" => Address::binding(0, bindings[0].1.clone()),
+            "field" => Address::field(0, 0, namespaces[0].fields.buffer.data[0].1.clone()),
+            "object_slots" => crate::objects::address_slot(ctx, slotted, 0).unwrap(),
+            "object_named" => crate::objects::address(ctx, named, "items").unwrap(),
+            "environment" => crate::objects::address(ctx, named, "items")
+                .unwrap()
+                .in_environment()
+                .unwrap(),
+            other => panic!("unexpected root {other}"),
+        }
+    };
+
+    let install_root = |name: &str,
+                        ctx: &mut CallContext,
+                        root_val: Value,
+                        globals: &mut Vec<Option<Value>>,
+                        bindings: &mut Vec<(Value, Value)>,
+                        namespaces: &mut [crate::namespace::State],
+                        slotted: &Arc<crate::objects::Instance>,
+                        named: &Arc<crate::objects::Instance>|
+     -> Address {
+        match name {
+            "global" => {
+                globals.clear();
+                globals.push(Some(root_val));
+            }
+            "binding" => {
+                bindings.clear();
+                let key = ctx.bytes(b"items").unwrap();
+                bindings.push((key, root_val));
+            }
+            "field" => {
+                namespaces[0].fields = crate::hash::Hash::empty();
+                let key = ctx.bytes(b"ITEMS").unwrap();
+                namespaces[0]
+                    .fields
+                    .insert_field(ctx, key, root_val)
+                    .unwrap();
+            }
+            "object_slots" => {
+                crate::objects::set_slot(ctx, slotted, 0, root_val).unwrap();
+            }
+            "object_named" | "environment" => {
+                crate::objects::set(ctx, named, "items", &root_val).unwrap();
+            }
+            other => panic!("unexpected root {other}"),
+        }
+        make_addr(name, ctx, globals, bindings, namespaces, slotted, named)
+    };
+
+    let read_root = |name: &str,
+                     _ctx: &mut CallContext,
+                     globals: &[Option<Value>],
+                     bindings: &[(Value, Value)],
+                     namespaces: &[crate::namespace::State],
+                     slotted: &Arc<crate::objects::Instance>,
+                     named: &Arc<crate::objects::Instance>|
+     -> Value {
+        match name {
+            "global" => globals[0].clone().unwrap(),
+            "binding" => bindings[0].1.clone(),
+            "field" => namespaces[0].fields.buffer.data[0].1.clone(),
+            "object_slots" => crate::objects::inspect_slot_for_test(slotted, 0).unwrap(),
+            "object_named" | "environment" => {
+                crate::objects::inspect_slot_for_test(named, 0).unwrap()
+            }
+            other => panic!("unexpected root {other}"),
+        }
+    };
+
+    let guarded = address::Recover::Active { locals_before: 0 };
+    let root_names = [
+        "global",
+        "binding",
+        "field",
+        "object_slots",
+        "object_named",
+        "environment",
+    ];
+
+    for name in root_names {
+        // 1. Mid-chain detach step exhaustion restores parent chain + root.
+        {
+            let mut ctx = CallContext::new(CallOptions::default());
+            let (mut globals, mut bindings, mut namespaces, slotted, named) = setup_world(&mut ctx);
+            let leaf = ctx
+                .array(&(0..16).map(Value::int).collect::<Vec<_>>())
+                .unwrap();
+            let mid = ctx.array(std::slice::from_ref(&leaf)).unwrap();
+            let root_val = ctx.array(&[mid]).unwrap();
+            let addr = install_root(
+                name,
+                &mut ctx,
+                root_val,
+                &mut globals,
+                &mut bindings,
+                &mut namespaces,
+                &slotted,
+                &named,
+            );
+            let mut locals = Vec::new();
+            let mut addresses = address::Addresses::empty();
+            addresses.push(&mut ctx, addr).unwrap();
+            addresses.index_top(&mut ctx, &[Value::int(0)]).unwrap();
+            addresses.index_top(&mut ctx, &[Value::int(0)]).unwrap();
+            ctx.options.limits.steps = Some(ctx.stats().steps + 2);
+            let err = addresses
+                .apply_top(
+                    &mut ctx,
+                    local_bindings(
+                        guarded,
+                        &mut locals,
+                        &mut globals,
+                        &mut bindings,
+                        &mut namespaces,
+                    ),
+                    |_ctx, _leaf| {
+                        Err(Error::new(
+                            ErrorKind::Runtime,
+                            "action must not run after hop detach failure",
+                        ))
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Steps, "{name}");
+            let restored = read_root(
+                name,
+                &mut ctx,
+                &globals,
+                &bindings,
+                &namespaces,
+                &slotted,
+                &named,
+            );
+            assert_eq!(
+                array_ints(&restored.as_array().unwrap()[0].as_array().unwrap()[0]),
+                (0..16).collect::<Vec<_>>(),
+                "{name} mid-chain detach"
+            );
+        }
+
+        // 2. Shared inner hop write-back failure restores root.
+        {
+            let mut ctx = CallContext::new(CallOptions::default());
+            let (mut globals, mut bindings, mut namespaces, slotted, named) = setup_world(&mut ctx);
+            let leaf = ctx
+                .array(&(0..16).map(Value::int).collect::<Vec<_>>())
+                .unwrap();
+            let shared_mid = ctx.array(&[leaf]).unwrap();
+            let shared_alias = shared_mid.clone();
+            let root_val = ctx.array(&[shared_mid]).unwrap();
+            let addr = install_root(
+                name,
+                &mut ctx,
+                root_val,
+                &mut globals,
+                &mut bindings,
+                &mut namespaces,
+                &slotted,
+                &named,
+            );
+            let mut locals = Vec::new();
+            let mut addresses = address::Addresses::empty();
+            addresses.push(&mut ctx, addr).unwrap();
+            addresses.index_top(&mut ctx, &[Value::int(0)]).unwrap();
+            addresses.index_top(&mut ctx, &[Value::int(0)]).unwrap();
+            ctx.options.limits.steps = Some(ctx.stats().steps + 2);
+            let err = addresses
+                .apply_top(
+                    &mut ctx,
+                    local_bindings(
+                        guarded,
+                        &mut locals,
+                        &mut globals,
+                        &mut bindings,
+                        &mut namespaces,
+                    ),
+                    |_ctx, leaf| {
+                        assert_eq!(array_ref_count(leaf), 2, "{name}");
+                        Ok(leaf.clone())
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Steps, "{name}");
+            let restored = read_root(
+                name,
+                &mut ctx,
+                &globals,
+                &bindings,
+                &namespaces,
+                &slotted,
+                &named,
+            );
+            assert_eq!(
+                array_ints(&restored.as_array().unwrap()[0].as_array().unwrap()[0]),
+                (0..16).collect::<Vec<_>>(),
+                "{name} shared inner hop"
+            );
+            drop(shared_alias);
+        }
+
+        // 3. Depth-drop rescan error across every step budget 1..total_steps restores root.
+        {
+            let make_deep_root = |ctx: &mut CallContext| {
+                let mut deep_items: Vec<Value> = vec![ctx.array(&[Value::int(99)]).unwrap()];
+                deep_items.extend((1..16).map(Value::int));
+                let deep_child = ctx.array(&deep_items).unwrap();
+                let mut root_items = vec![deep_child];
+                root_items.extend((1..16).map(Value::int));
+                ctx.array(&root_items).unwrap()
+            };
+            let total_steps = {
+                let mut ctx = CallContext::new(CallOptions::default());
+                let (mut globals, mut bindings, mut namespaces, slotted, named) =
+                    setup_world(&mut ctx);
+                let deep_root = make_deep_root(&mut ctx);
+                let addr = install_root(
+                    name,
+                    &mut ctx,
+                    deep_root,
+                    &mut globals,
+                    &mut bindings,
+                    &mut namespaces,
+                    &slotted,
+                    &named,
+                );
+                let mut locals = Vec::new();
+                let mut addresses = address::Addresses::empty();
+                addresses.push(&mut ctx, addr).unwrap();
+                addresses.index_top(&mut ctx, &[Value::int(0)]).unwrap();
+                let before = ctx.stats().steps;
+                addresses
+                    .apply_top(
+                        &mut ctx,
+                        local_bindings(
+                            guarded,
+                            &mut locals,
+                            &mut globals,
+                            &mut bindings,
+                            &mut namespaces,
+                        ),
+                        |ctx, leaf| {
+                            assert_eq!(array_ref_count(leaf), 1, "{name}");
+                            leaf.keep_array_range(ctx, 1, 16)?;
+                            Ok(leaf.clone())
+                        },
+                    )
+                    .unwrap();
+                ctx.stats().steps - before
+            };
+            for budget in 1..total_steps {
+                let mut ctx = CallContext::new(CallOptions::default());
+                let (mut globals, mut bindings, mut namespaces, slotted, named) =
+                    setup_world(&mut ctx);
+                let deep_root = make_deep_root(&mut ctx);
+                let addr = install_root(
+                    name,
+                    &mut ctx,
+                    deep_root,
+                    &mut globals,
+                    &mut bindings,
+                    &mut namespaces,
+                    &slotted,
+                    &named,
+                );
+                let mut locals = Vec::new();
+                let mut addresses = address::Addresses::empty();
+                addresses.push(&mut ctx, addr).unwrap();
+                addresses.index_top(&mut ctx, &[Value::int(0)]).unwrap();
+                ctx.options.limits.steps = Some(ctx.stats().steps + budget);
+                let err = addresses
+                    .apply_top(
+                        &mut ctx,
+                        local_bindings(
+                            guarded,
+                            &mut locals,
+                            &mut globals,
+                            &mut bindings,
+                            &mut namespaces,
+                        ),
+                        |ctx, leaf| {
+                            leaf.keep_array_range(ctx, 1, 16)?;
+                            Ok(leaf.clone())
+                        },
+                    )
+                    .unwrap_err();
+                assert_eq!(err.kind, ErrorKind::Steps, "{name} budget={budget}");
+                let restored = read_root(
+                    name,
+                    &mut ctx,
+                    &globals,
+                    &bindings,
+                    &namespaces,
+                    &slotted,
+                    &named,
+                );
+                let restored_root = restored.as_array().unwrap();
+                assert_eq!(restored_root.len(), 16, "{name} budget={budget}");
+                let restored_child = restored_root[0].as_array().unwrap();
+                assert_eq!(restored_child.len(), 16, "{name} budget={budget}");
+                assert_eq!(
+                    restored_child[0].as_array().unwrap()[0].as_int(),
+                    Some(99),
+                    "{name} budget={budget}"
+                );
+            }
+        }
+
+        // 4. Excess depth rejected before mutating detached leaf restores root.
+        {
+            let mut ctx = CallContext::new(CallOptions::default());
+            let (mut globals, mut bindings, mut namespaces, slotted, named) = setup_world(&mut ctx);
+            let mut deep = Value::int(1);
+            for _ in 0..(crate::budget::MAX_VALUE_DEPTH - 1) {
+                deep = Value::array(vec![deep]);
+            }
+            let deep = ctx.import(&deep).unwrap();
+            let leaf = ctx
+                .array(&(0..16).map(Value::int).collect::<Vec<_>>())
+                .unwrap();
+            let root_val = ctx.array(&[leaf]).unwrap();
+            let addr = install_root(
+                name,
+                &mut ctx,
+                root_val,
+                &mut globals,
+                &mut bindings,
+                &mut namespaces,
+                &slotted,
+                &named,
+            );
+            let mut locals = Vec::new();
+            let mut addresses = address::Addresses::empty();
+            addresses.push(&mut ctx, addr).unwrap();
+            addresses.index_top(&mut ctx, &[Value::int(0)]).unwrap();
+            let inputs = [deep.clone()];
+            let err = addresses
+                .apply_top_with(
+                    &mut ctx,
+                    local_bindings(
+                        guarded,
+                        &mut locals,
+                        &mut globals,
+                        &mut bindings,
+                        &mut namespaces,
+                    ),
+                    &inputs,
+                    |ctx, leaf| {
+                        assert_eq!(array_ref_count(leaf), 1, "{name}");
+                        leaf.extend_array(ctx, std::slice::from_ref(&deep))?;
+                        Ok(leaf.clone())
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Recursion, "{name}");
+            let restored = read_root(
+                name,
+                &mut ctx,
+                &globals,
+                &bindings,
+                &namespaces,
+                &slotted,
+                &named,
+            );
+            assert_eq!(
+                array_ints(&restored.as_array().unwrap()[0]),
+                (0..16).collect::<Vec<_>>(),
+                "{name} excess depth"
+            );
+        }
+
+        // 5. Pending and forward refresh errors restore root.
+        {
+            let mut ctx = CallContext::new(CallOptions::default());
+            let (mut globals, mut bindings, mut namespaces, slotted, named) = setup_world(&mut ctx);
+            let arr = ctx
+                .array(&(0..16).map(Value::int).collect::<Vec<_>>())
+                .unwrap();
+            let other = ctx.array(&[Value::int(1)]).unwrap();
+            let addr = install_root(
+                name,
+                &mut ctx,
+                arr,
+                &mut globals,
+                &mut bindings,
+                &mut namespaces,
+                &slotted,
+                &named,
+            );
+            let mut locals = vec![Some(other.clone())];
+            let mut addresses = address::Addresses::empty();
+            addresses
+                .push(&mut ctx, Address::new(Some(0), other))
+                .unwrap();
+            addresses.push(&mut ctx, addr).unwrap();
+            ctx.options.limits.steps = Some(ctx.stats().steps);
+            let err = addresses
+                .apply_top(
+                    &mut ctx,
+                    local_bindings(
+                        guarded,
+                        &mut locals,
+                        &mut globals,
+                        &mut bindings,
+                        &mut namespaces,
+                    ),
+                    |_ctx, val| Ok(val.clone()),
+                )
+                .unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Steps, "{name} pending");
+            let restored = read_root(
+                name,
+                &mut ctx,
+                &globals,
+                &bindings,
+                &mut namespaces,
+                &slotted,
+                &named,
+            );
+            assert_eq!(
+                array_ints(&restored),
+                (0..16).collect::<Vec<_>>(),
+                "{name} pending"
+            );
+            addresses.discard().unwrap();
+        }
+        {
+            let mut ctx = CallContext::new(CallOptions::default());
+            let (mut globals, mut bindings, mut namespaces, slotted, named) = setup_world(&mut ctx);
+            let arr = ctx
+                .array(&(0..16).map(Value::int).collect::<Vec<_>>())
+                .unwrap();
+            let addr1 = install_root(
+                name,
+                &mut ctx,
+                arr,
+                &mut globals,
+                &mut bindings,
+                &mut namespaces,
+                &slotted,
+                &named,
+            );
+            let addr2 = make_addr(
+                name,
+                &mut ctx,
+                &globals,
+                &bindings,
+                &namespaces,
+                &slotted,
+                &named,
+            );
+            let mut locals = Vec::new();
+            let mut addresses = address::Addresses::empty();
+            addresses.push(&mut ctx, addr1).unwrap();
+            addresses.push(&mut ctx, addr2).unwrap();
+            ctx.options.limits.steps = Some(ctx.stats().steps + 1);
+            let err = addresses
+                .apply_top(
+                    &mut ctx,
+                    local_bindings(
+                        guarded,
+                        &mut locals,
+                        &mut globals,
+                        &mut bindings,
+                        &mut namespaces,
+                    ),
+                    |ctx, val| {
+                        val.extend_array(ctx, &[Value::int(99)])?;
+                        Ok(val.clone())
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Steps, "{name} forward");
+            let restored = read_root(
+                name,
+                &mut ctx,
+                &globals,
+                &bindings,
+                &mut namespaces,
+                &slotted,
+                &named,
+            );
+            assert_eq!(
+                array_ints(&restored),
+                (0..16).collect::<Vec<_>>(),
+                "{name} forward"
+            );
+            addresses.discard().unwrap();
+        }
+    }
+
+    // Unbound Global(None) stays None on Err under Recover::Active.
+    let mut ctx = CallContext::new(CallOptions::default());
+    let mut locals = Vec::new();
+    let mut globals = vec![None];
+    let mut bindings = Vec::new();
+    let mut namespaces = Vec::new();
+    let mut addresses = address::Addresses::empty();
+    addresses
+        .push(&mut ctx, Address::global(0, Value::nil()))
+        .unwrap();
+    let err = addresses
+        .apply_top(
+            &mut ctx,
+            local_bindings(
+                guarded,
+                &mut locals,
+                &mut globals,
+                &mut bindings,
+                &mut namespaces,
+            ),
+            |_ctx, _val| Err(Error::new(ErrorKind::Argument, "boom")),
+        )
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Argument);
+    assert!(globals[0].is_none());
+}
+
+#[test]
+fn object_and_environment_slots_restore_infallibly_and_handle_guard_failures() {
+    let slotted_script = Engine::new()
+        .compile("class SlottedHolder\n  @items: array<any>\n  def initialize\n    @items = []\n  end\nend\nSlottedHolder.new")
+        .unwrap();
+    let new_slotted = |ctx: &mut CallContext| {
+        let val = slotted_script.run(CallOptions::default()).unwrap().value;
+        let imported = ctx.import(&val).unwrap();
+        let Kind::Instance(inst) = imported.0 else {
+            panic!("expected slotted instance");
+        };
+        inst
+    };
+    let class_def = crate::namespace::Namespace::untracked(crate::namespace::Definition::new(
+        0,
+        "Holder".into(),
+        Vec::new(),
+        Vec::new(),
+        Some((0, false)),
+        Vec::new(),
+        None,
+    ));
+    let guarded = address::Recover::Active { locals_before: 0 };
+
+    // 1. Instance-containing array field (!same_as_current -> backup) restores
+    //    backup even when prepare_commit fails under step or memory exhaustion.
+    for use_env in [false, true] {
+        // Measure steps across action + prepare_commit.
+        let total_steps = {
+            let mut ctx = CallContext::new(CallOptions::default());
+            let holder = if use_env {
+                crate::objects::environment(&mut ctx).unwrap()
+            } else {
+                new_slotted(&mut ctx)
+            };
+            let item_a = crate::objects::new(&mut ctx, &class_def).unwrap();
+            let item_b = crate::objects::new(&mut ctx, &class_def).unwrap();
+            let initial: Vec<Value> =
+                std::iter::repeat_n(Value(Kind::Instance(item_a)), 16).collect();
+            let arr = ctx.array(&initial).unwrap();
+            if use_env {
+                crate::objects::set(&mut ctx, &holder, "items", &arr).unwrap();
+            } else {
+                crate::objects::set_slot(&mut ctx, &holder, 0, arr).unwrap();
+            }
+            let addr = if use_env {
+                crate::objects::address(&mut ctx, &holder, "items")
+                    .unwrap()
+                    .in_environment()
+                    .unwrap()
+            } else {
+                crate::objects::address_slot(&mut ctx, &holder, 0).unwrap()
+            };
+            let mut addresses = address::Addresses::empty();
+            addresses.push(&mut ctx, addr).unwrap();
+            let mut locals = Vec::new();
+            let mut globals = Vec::new();
+            let mut bindings = Vec::new();
+            let mut namespaces = Vec::new();
+            let inputs = [Value(Kind::Instance(item_b))];
+            let before = ctx.stats().steps;
+            addresses
+                .apply_top_with(
+                    &mut ctx,
+                    local_bindings(
+                        guarded,
+                        &mut locals,
+                        &mut globals,
+                        &mut bindings,
+                        &mut namespaces,
+                    ),
+                    &inputs,
+                    |ctx, val| {
+                        assert_eq!(array_ref_count(val), 1);
+                        val.extend_array(ctx, &inputs)?;
+                        Ok(val.clone())
+                    },
+                )
+                .unwrap();
+            ctx.stats().steps - before
+        };
+
+        // Fail at every step budget 1..total_steps (including inside prepare_commit's Data::map).
+        for budget in 1..total_steps {
+            let mut ctx = CallContext::new(CallOptions::default());
+            let holder = if use_env {
+                crate::objects::environment(&mut ctx).unwrap()
+            } else {
+                new_slotted(&mut ctx)
+            };
+            let item_a = crate::objects::new(&mut ctx, &class_def).unwrap();
+            let item_b = crate::objects::new(&mut ctx, &class_def).unwrap();
+            let initial: Vec<Value> =
+                std::iter::repeat_n(Value(Kind::Instance(item_a)), 16).collect();
+            let arr = ctx.array(&initial).unwrap();
+            if use_env {
+                crate::objects::set(&mut ctx, &holder, "items", &arr).unwrap();
+            } else {
+                crate::objects::set_slot(&mut ctx, &holder, 0, arr).unwrap();
+            }
+            let addr = if use_env {
+                crate::objects::address(&mut ctx, &holder, "items")
+                    .unwrap()
+                    .in_environment()
+                    .unwrap()
+            } else {
+                crate::objects::address_slot(&mut ctx, &holder, 0).unwrap()
+            };
+            let mut addresses = address::Addresses::empty();
+            addresses.push(&mut ctx, addr).unwrap();
+            let mut locals = Vec::new();
+            let mut globals = Vec::new();
+            let mut bindings = Vec::new();
+            let mut namespaces = Vec::new();
+            let inputs = [Value(Kind::Instance(item_b))];
+            ctx.options.limits.steps = Some(ctx.stats().steps + budget);
+            let err = addresses
+                .apply_top_with(
+                    &mut ctx,
+                    local_bindings(
+                        guarded,
+                        &mut locals,
+                        &mut globals,
+                        &mut bindings,
+                        &mut namespaces,
+                    ),
+                    &inputs,
+                    |ctx, val| {
+                        val.extend_array(ctx, &inputs)?;
+                        Ok(val.clone())
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Steps, "env={use_env} budget={budget}");
+            let current = crate::objects::inspect_slot_for_test(&holder, 0).unwrap();
+            assert_eq!(
+                current.as_array().unwrap().len(),
+                16,
+                "env={use_env} budget={budget}"
+            );
+        }
+    }
+
+    // 2. Named fields (Environment) restore hash depth metadata on Err and allow
+    //    subsequent writes on Ok after depth drop.
+    {
+        let mut ctx = CallContext::new(CallOptions::default());
+        let env = crate::objects::environment(&mut ctx).unwrap();
+        let inner = ctx.array(&[Value::int(9)]).unwrap();
+        let nested = ctx.array(&[inner]).unwrap();
+        crate::objects::set(&mut ctx, &env, "items", &nested).unwrap();
+        crate::objects::set(&mut ctx, &env, "other", &Value::int(1)).unwrap();
+
+        let addr = crate::objects::address(&mut ctx, &env, "items")
+            .unwrap()
+            .in_environment()
+            .unwrap();
+        let mut addresses = address::Addresses::empty();
+        addresses.push(&mut ctx, addr).unwrap();
+        let mut locals = Vec::new();
+        let mut globals = Vec::new();
+        let mut bindings = Vec::new();
+        let mut namespaces = Vec::new();
+        let err = addresses
+            .apply_top(
+                &mut ctx,
+                local_bindings(
+                    guarded,
+                    &mut locals,
+                    &mut globals,
+                    &mut bindings,
+                    &mut namespaces,
+                ),
+                |ctx, val| {
+                    crate::mutate::call(
+                        ctx,
+                        crate::bytecode::Method::Insert,
+                        "insert",
+                        val,
+                        &[Value::int(-99), Value::int(1)],
+                    )
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Argument);
+        let restored = crate::objects::field(&mut ctx, &env, "items")
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored.depth(), 2);
+
+        // Now drop depth on Ok, then insert a new field via Fields::set to verify depth tracking.
+        let addr = crate::objects::address(&mut ctx, &env, "items")
+            .unwrap()
+            .in_environment()
+            .unwrap();
+        addresses.push(&mut ctx, addr).unwrap();
+        addresses
+            .apply_top(
+                &mut ctx,
+                local_bindings(
+                    guarded,
+                    &mut locals,
+                    &mut globals,
+                    &mut bindings,
+                    &mut namespaces,
+                ),
+                |ctx, val| {
+                    val.keep_array_range(ctx, 0, 0)?;
+                    Ok(val.clone())
+                },
+            )
+            .unwrap();
+        crate::objects::set(&mut ctx, &env, "other", &Value::int(2)).unwrap();
+        assert_eq!(
+            crate::objects::field(&mut ctx, &env, "items")
+                .unwrap()
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+
+    // 3. Bindings::guard (ivar type guard) failure preserves Root::Object and
+    //    Root::Environment intact under both Recover::None and Recover::Active.
+    {
+        let mut ctx = CallContext::new(CallOptions::default());
+        let holder = new_slotted(&mut ctx);
+        let env = crate::objects::environment(&mut ctx).unwrap();
+        let int_ty = crate::types::Type {
+            name: String::new(),
+            kind: crate::types::TypeKind::Scalar(crate::types::Scalar::Int),
+            nullable: false,
+        };
+        let arr_int_ty = crate::types::Type {
+            name: String::new(),
+            kind: crate::types::TypeKind::Array(Some(Box::new(int_ty))),
+            nullable: false,
+        };
+        for recover in [address::Recover::None, guarded] {
+            let initial = ctx
+                .array(&(0..16).map(Value::int).collect::<Vec<_>>())
+                .unwrap();
+            crate::objects::set_slot(&mut ctx, &holder, 0, initial.clone()).unwrap();
+            crate::objects::set(&mut ctx, &env, "items", &initial).unwrap();
+
+            let mut addresses = address::Addresses::empty();
+            let mut locals = Vec::new();
+            let mut globals = Vec::new();
+            let mut bindings = Vec::new();
+            let mut namespaces = Vec::new();
+            let bad = ctx.bytes(b"oops").unwrap();
+
+            // Object guard failure.
+            let obj_addr = crate::objects::address_slot(&mut ctx, &holder, 0).unwrap();
+            addresses.push(&mut ctx, obj_addr).unwrap();
+            let guard = crate::types::prepare(&mut ctx, &arr_int_ty, |_, _| {
+                panic!("unexpected named type")
+            })
+            .unwrap();
+            let err = addresses
+                .apply_top_with(
+                    &mut ctx,
+                    address::Bindings {
+                        guard: Some(guard),
+                        recover,
+                        locals: &mut locals,
+                        globals: &mut globals,
+                        bindings: &mut bindings,
+                        namespaces: &mut namespaces,
+                    },
+                    std::slice::from_ref(&bad),
+                    |ctx, val| {
+                        val.extend_array(ctx, std::slice::from_ref(&bad))?;
+                        Ok(val.clone())
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Type);
+            assert_eq!(
+                array_ints(&crate::objects::get_slot(&mut ctx, &holder, 0).unwrap()),
+                (0..16).collect::<Vec<_>>()
+            );
+
+            // Environment guard failure.
+            let env_addr = crate::objects::address(&mut ctx, &env, "items")
+                .unwrap()
+                .in_environment()
+                .unwrap();
+            addresses.push(&mut ctx, env_addr).unwrap();
+            let guard = crate::types::prepare(&mut ctx, &arr_int_ty, |_, _| {
+                panic!("unexpected named type")
+            })
+            .unwrap();
+            let err = addresses
+                .apply_top_with(
+                    &mut ctx,
+                    address::Bindings {
+                        guard: Some(guard),
+                        recover,
+                        locals: &mut locals,
+                        globals: &mut globals,
+                        bindings: &mut bindings,
+                        namespaces: &mut namespaces,
+                    },
+                    std::slice::from_ref(&bad),
+                    |ctx, val| {
+                        val.extend_array(ctx, std::slice::from_ref(&bad))?;
+                        Ok(val.clone())
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Type);
+            assert_eq!(
+                array_ints(
+                    &crate::objects::field(&mut ctx, &env, "items")
+                        .unwrap()
+                        .unwrap()
+                ),
+                (0..16).collect::<Vec<_>>()
+            );
+        }
+    }
+}
+
+#[test]
+fn nonlocal_quota_unwind_preserves_flat_and_nested_containers() {
+    #[derive(Clone, Copy)]
+    enum KindCase {
+        Binding,
+        Field,
+        Object,
+        Environment,
+    }
+
+    let make_engine = |kind: KindCase| {
+        let mut engine = Engine::new();
+        match kind {
+            KindCase::Binding => {
+                engine.declare_global("items", "array<int>").unwrap();
+                engine.declare_global("h", "hash<string, int>").unwrap();
+                engine
+                    .declare_global("nested", "hash<string, array<int>>")
+                    .unwrap();
+                engine
+                    .declare_global("nested_h", "hash<string, hash<string, int>>")
+                    .unwrap();
+            }
+            KindCase::Environment => {
+                let mut files = std::collections::BTreeMap::new();
+                files.insert(
+                    "env_quota.vibe".to_owned(),
+                    r#"
+items: array<int> = (0...32).to_a
+h: hash<string, int> = (0...32).to_a.to_h { |i| ["k" + i.to_s, i] }
+nested: hash<string, array<int>> = { a: (0...32).to_a }
+nested_h: hash<string, hash<string, int>> = { inner: (0...32).to_a.to_h { |i| ["k" + i.to_s, i] } }
+def run_shift -> array<int>
+  begin
+    items.shift(4)
+  rescue
+    nil
+  end
+  items
+end
+def run_del_if -> array<int>
+  begin
+    items.delete_if { |v| v % 2 == 0 }
+  rescue
+    nil
+  end
+  items
+end
+def run_hash_del -> array<string>
+  begin
+    h.delete("k0")
+  rescue
+    nil
+  end
+  h.keys
+end
+def run_nested_shift -> array<int>
+  begin
+    nested["a"].shift(4)
+  rescue
+    nil
+  end
+  nested.fetch("a")
+end
+def run_nested_hash_del -> array<string>
+  begin
+    nested_h["inner"].delete("k0")
+  rescue
+    nil
+  end
+  nested_h.fetch("inner").keys
+end
+def state_items -> array<int>; items; end
+def state_h -> hash<string, int>; h; end
+def state_nested -> hash<string, array<int>>; nested; end
+def state_nested_h -> hash<string, hash<string, int>>; nested_h; end
+"#
+                    .to_owned(),
+                );
+                engine.set_module_sources(files).unwrap();
+            }
+            KindCase::Field | KindCase::Object => {}
+        }
+        engine
+    };
+
+    let options_for = |kind: KindCase, steps: Option<u64>, mem: Option<usize>| {
+        let mut opts = CallOptions::default();
+        opts.limits.steps = steps;
+        opts.limits.memory_bytes = mem;
+        if matches!(kind, KindCase::Binding) {
+            let ints: Vec<Value> = (0..32).map(Value::int).collect();
+            let pairs: Vec<(Vec<u8>, Value)> = (0..32)
+                .map(|i| (format!("k{i}").into_bytes(), Value::int(i)))
+                .collect();
+            opts.globals
+                .insert("items".into(), Value::array(ints.clone()));
+            opts.globals.insert("h".into(), Value::hash(pairs.clone()));
+            opts.globals.insert(
+                "nested".into(),
+                Value::hash(vec![(b"a".to_vec(), Value::array(ints))]),
+            );
+            opts.globals.insert(
+                "nested_h".into(),
+                Value::hash(vec![(b"inner".to_vec(), Value::hash(pairs))]),
+            );
+        }
+        opts
+    };
+
+    let cases: [(KindCase, &str, &str, serde_json::Value, serde_json::Value); 12] = [
+        (
+            KindCase::Binding,
+            "shift",
+            "def run -> array<int>\n  begin\n    items.shift(4)\n  rescue\n    nil\n  end\n  items\nend\nrun",
+            serde_json::json!((0..32).collect::<Vec<_>>()),
+            serde_json::json!((4..32).collect::<Vec<_>>()),
+        ),
+        (
+            KindCase::Binding,
+            "hash_del",
+            "def run -> array<string>\n  begin\n    h.delete(\"k0\")\n  rescue\n    nil\n  end\n  h.keys\nend\nrun",
+            serde_json::json!((0..32).map(|i| format!("k{i}")).collect::<Vec<_>>()),
+            serde_json::json!((1..32).map(|i| format!("k{i}")).collect::<Vec<_>>()),
+        ),
+        (
+            KindCase::Binding,
+            "nested_shift",
+            "def run -> array<int>\n  begin\n    nested[\"a\"].shift(4)\n  rescue\n    nil\n  end\n  nested.fetch(\"a\")\nend\nrun",
+            serde_json::json!((0..32).collect::<Vec<_>>()),
+            serde_json::json!((4..32).collect::<Vec<_>>()),
+        ),
+        (
+            KindCase::Field,
+            "shift",
+            "module Store\n  @@items: array<int> = (0...32).to_a\n  def self.run -> array<int>\n    begin\n      @@items.shift(4)\n    rescue\n      nil\n    end\n    @@items\n  end\nend\nStore.run",
+            serde_json::json!((0..32).collect::<Vec<_>>()),
+            serde_json::json!((4..32).collect::<Vec<_>>()),
+        ),
+        (
+            KindCase::Field,
+            "nested_hash_del",
+            "module Store\n  @@nested: hash<string, hash<string, int>> = { inner: (0...32).to_a.to_h { |i| [\"k\" + i.to_s, i] } }\n  def self.run -> array<string>\n    begin\n      @@nested[\"inner\"].delete(\"k0\")\n    rescue\n      nil\n    end\n    @@nested.fetch(\"inner\").keys\n  end\nend\nStore.run",
+            serde_json::json!((0..32).map(|i| format!("k{i}")).collect::<Vec<_>>()),
+            serde_json::json!((1..32).map(|i| format!("k{i}")).collect::<Vec<_>>()),
+        ),
+        (
+            KindCase::Object,
+            "shift",
+            "class Box\n  getter items: array<int>\n  def initialize\n    @items = (0...32).to_a\n  end\n  def run -> array<int>\n    begin\n      @items.shift(4)\n    rescue\n      nil\n    end\n    @items\n  end\nend\nb = Box.new\nb.run",
+            serde_json::json!((0..32).collect::<Vec<_>>()),
+            serde_json::json!((4..32).collect::<Vec<_>>()),
+        ),
+        (
+            KindCase::Object,
+            "hash_del",
+            "class Box\n  getter h: hash<string, int>\n  def initialize\n    @h = (0...32).to_a.to_h { |i| [\"k\" + i.to_s, i] }\n  end\n  def run -> array<string>\n    begin\n      @h.delete(\"k0\")\n    rescue\n      nil\n    end\n    @h.keys\n  end\nend\nb = Box.new\nb.run",
+            serde_json::json!((0..32).map(|i| format!("k{i}")).collect::<Vec<_>>()),
+            serde_json::json!((1..32).map(|i| format!("k{i}")).collect::<Vec<_>>()),
+        ),
+        (
+            KindCase::Object,
+            "nested_shift",
+            "class Box\n  getter nested: hash<string, array<int>>\n  def initialize\n    @nested = { a: (0...32).to_a }\n  end\n  def run -> array<int>\n    begin\n      @nested[\"a\"].shift(4)\n    rescue\n      nil\n    end\n    @nested.fetch(\"a\")\n  end\nend\nb = Box.new\nb.run",
+            serde_json::json!((0..32).collect::<Vec<_>>()),
+            serde_json::json!((4..32).collect::<Vec<_>>()),
+        ),
+        (
+            KindCase::Object,
+            "nested_hash_del",
+            "class Box\n  getter nested: hash<string, hash<string, int>>\n  def initialize\n    @nested = { inner: (0...32).to_a.to_h { |i| [\"k\" + i.to_s, i] } }\n  end\n  def run -> array<string>\n    begin\n      @nested[\"inner\"].delete(\"k0\")\n    rescue\n      nil\n    end\n    @nested.fetch(\"inner\").keys\n  end\nend\nb = Box.new\nb.run",
+            serde_json::json!((0..32).map(|i| format!("k{i}")).collect::<Vec<_>>()),
+            serde_json::json!((1..32).map(|i| format!("k{i}")).collect::<Vec<_>>()),
+        ),
+        (
+            KindCase::Environment,
+            "shift",
+            "m = require(\"env_quota\")\nm.run_shift",
+            serde_json::json!((0..32).collect::<Vec<_>>()),
+            serde_json::json!((4..32).collect::<Vec<_>>()),
+        ),
+        (
+            KindCase::Environment,
+            "hash_del",
+            "m = require(\"env_quota\")\nm.run_hash_del",
+            serde_json::json!((0..32).map(|i| format!("k{i}")).collect::<Vec<_>>()),
+            serde_json::json!((1..32).map(|i| format!("k{i}")).collect::<Vec<_>>()),
+        ),
+        (
+            KindCase::Environment,
+            "nested_shift",
+            "m = require(\"env_quota\")\nm.run_nested_shift",
+            serde_json::json!((0..32).collect::<Vec<_>>()),
+            serde_json::json!((4..32).collect::<Vec<_>>()),
+        ),
+    ];
+
+    for (kind, op_name, source, initial_json, final_json) in &cases {
+        let engine = make_engine(*kind);
+        let script = engine.compile(source).unwrap();
+        let mut full_exec = Execution::new(
+            &script,
+            "__main__",
+            &[],
+            &[],
+            options_for(*kind, None, None),
+        )
+        .unwrap();
+        let full_val = full_exec
+            .run
+            .as_mut()
+            .unwrap()
+            .run(&mut full_exec.context)
+            .unwrap();
+        let full_steps = full_exec.context.stats().steps;
+        let full_peak = full_exec.context.stats().peak_memory_bytes;
+        let encoded = crate::stringify_json(&full_val, CallOptions::default()).unwrap();
+        let parsed_full: serde_json::Value =
+            serde_json::from_slice(encoded.value.as_bytes().unwrap()).unwrap();
+        assert_eq!(parsed_full, *final_json, "{op_name}: {source}");
+
+        let inspect_root = |label: &str, exec: &Execution, initialized: &mut bool| {
+            let run = exec.run.as_ref().unwrap();
+            let value = match *kind {
+                KindCase::Binding => {
+                    let key = match *op_name {
+                        "shift" => "items",
+                        "hash_del" => "h",
+                        "nested_shift" => "nested",
+                        _ => "nested_h",
+                    };
+                    let Some((_, val)) = run
+                        .storage
+                        .bindings
+                        .buffer
+                        .data
+                        .iter()
+                        .find(|(k, _)| k.as_bytes() == Some(key.as_bytes()))
+                    else {
+                        assert!(!*initialized, "{label} missing binding");
+                        return;
+                    };
+                    val.clone()
+                }
+                KindCase::Field => {
+                    let Some(state) = run.storage.namespaces.data.iter().find(|s| s.initialized)
+                    else {
+                        return;
+                    };
+                    let Some((_, val)) = state.fields.buffer.data.first() else {
+                        return;
+                    };
+                    val.clone()
+                }
+                KindCase::Object => {
+                    let Some(Some(Value(Kind::Instance(inst)))) = run.storage.locals.data.first()
+                    else {
+                        return;
+                    };
+                    let Some(val) = crate::objects::inspect_slot_for_test(inst, 0) else {
+                        return;
+                    };
+                    val
+                }
+                KindCase::Environment => {
+                    let Some(program) = run
+                        .storage
+                        .programs
+                        .data
+                        .iter()
+                        .find(|p| p.program.file && p.program.environment.is_some())
+                    else {
+                        return;
+                    };
+                    let env = program.program.environment.as_ref().unwrap();
+                    let field = match *op_name {
+                        "shift" => 0,
+                        "hash_del" => 1,
+                        "nested_shift" => 2,
+                        _ => 3,
+                    };
+                    let Some(val) = crate::objects::inspect_slot_for_test(env, field) else {
+                        return;
+                    };
+                    val
+                }
+            };
+            if matches!(value.0, Kind::Nil) {
+                assert!(!*initialized, "{label} reverted root to nil for {source}");
+                return;
+            }
+            if *op_name == "nested_shift" {
+                let encoded = crate::stringify_json(&value, CallOptions::default()).unwrap();
+                let parsed: serde_json::Value =
+                    serde_json::from_slice(encoded.value.as_bytes().unwrap()).unwrap();
+                let Some(arr) = parsed.as_object().and_then(|m| m.get("a")) else {
+                    assert!(!*initialized, "{label} partial map for {source}");
+                    return;
+                };
+                *initialized = true;
+                assert!(
+                    *arr == *initial_json || *arr == *final_json,
+                    "{label} saw {arr} for {source}"
+                );
+            } else if *op_name == "nested_hash_del" {
+                let root_hash = value.as_hash().unwrap();
+                if root_hash.is_empty() {
+                    assert!(!*initialized, "{label} empty nested hash for {source}");
+                    return;
+                }
+                let inner_hash = root_hash[0].1.as_hash().unwrap();
+                if inner_hash.len() < 31 {
+                    return;
+                }
+                *initialized = true;
+                let keys: Vec<String> = inner_hash
+                    .iter()
+                    .map(|(k, _)| String::from_utf8(k.as_bytes().unwrap().to_vec()).unwrap())
+                    .collect();
+                let keys_json = serde_json::json!(keys);
+                assert!(
+                    keys_json == *initial_json || keys_json == *final_json,
+                    "{label} keys={keys_json} for {source}"
+                );
+            } else if *op_name == "hash_del" {
+                let h = value.as_hash().unwrap();
+                if h.len() < 31 {
+                    return;
+                }
+                *initialized = true;
+                let keys: Vec<String> = h
+                    .iter()
+                    .map(|(k, _)| String::from_utf8(k.as_bytes().unwrap().to_vec()).unwrap())
+                    .collect();
+                let keys_json = serde_json::json!(keys);
+                assert!(
+                    keys_json == *initial_json || keys_json == *final_json,
+                    "{label} keys={keys_json} for {source}"
+                );
+            } else {
+                let arr = value.as_array().unwrap();
+                if arr.is_empty() {
+                    return;
+                }
+                *initialized = true;
+                let encoded = crate::stringify_json(&value, CallOptions::default()).unwrap();
+                let parsed: serde_json::Value =
+                    serde_json::from_slice(encoded.value.as_bytes().unwrap()).unwrap();
+                assert!(
+                    parsed == *initial_json || parsed == *final_json,
+                    "{label} saw {parsed} for {source}"
+                );
+            }
+        };
+
+        let mut initialized = false;
+        for limit in 1..=full_steps {
+            let mut exec = match Execution::new(
+                &script,
+                "__main__",
+                &[],
+                &[],
+                options_for(*kind, Some(limit), None),
+            ) {
+                Ok(exec) => exec,
+                Err(err) => {
+                    assert_eq!(err.kind, ErrorKind::Steps, "steps={limit}: {err}");
+                    continue;
+                }
+            };
+            if let Err(err) = exec.run.as_mut().unwrap().run(&mut exec.context) {
+                assert_eq!(err.kind, ErrorKind::Steps, "steps={limit}: {err}");
+            }
+            inspect_root(&format!("steps={limit}"), &exec, &mut initialized);
+        }
+        assert!(initialized, "expected step initialization for {source}");
+
+        let mut mem_initialized = false;
+        for mem_limit in (512..=full_peak + 1024).step_by(32) {
+            let mut exec = match Execution::new(
+                &script,
+                "__main__",
+                &[],
+                &[],
+                options_for(*kind, None, Some(mem_limit)),
+            ) {
+                Ok(exec) => exec,
+                Err(err) => {
+                    assert_eq!(err.kind, ErrorKind::Memory, "memory={mem_limit}: {err}");
+                    continue;
+                }
+            };
+            if let Err(err) = exec.run.as_mut().unwrap().run(&mut exec.context) {
+                assert_eq!(err.kind, ErrorKind::Memory, "memory={mem_limit}: {err}");
+            }
+            inspect_root(&format!("memory={mem_limit}"), &exec, &mut mem_initialized);
+        }
+        assert!(
+            mem_initialized,
+            "expected memory initialization for {source}"
+        );
+    }
+
+    // Direct step/memory quota sweep for Root::Global (Address::global).
+    for nested in [false, true] {
+        let total_steps = {
+            let mut ctx = CallContext::new(CallOptions::default());
+            let inner = ctx
+                .array(&(0..32).map(Value::int).collect::<Vec<_>>())
+                .unwrap();
+            let root = if nested {
+                let k = ctx.bytes(b"a").unwrap();
+                let mut h = crate::hash::Hash::empty();
+                h.insert_field(&mut ctx, k, inner).unwrap();
+                Value::from_hash(&mut ctx, h).unwrap()
+            } else {
+                inner
+            };
+            let mut globals = vec![Some(root.clone())];
+            let mut locals = Vec::new();
+            let mut bindings = Vec::new();
+            let mut namespaces = Vec::new();
+            let mut addresses = address::Addresses::empty();
+            addresses.push(&mut ctx, Address::global(0, root)).unwrap();
+            if nested {
+                let k = ctx.bytes(b"a").unwrap();
+                addresses.index_top(&mut ctx, &[k]).unwrap();
+            }
+            let before = ctx.stats().steps;
+            addresses
+                .apply_top(
+                    &mut ctx,
+                    local_bindings(
+                        address::Recover::Active { locals_before: 0 },
+                        &mut locals,
+                        &mut globals,
+                        &mut bindings,
+                        &mut namespaces,
+                    ),
+                    |ctx, val| {
+                        val.keep_array_range(ctx, 4, 32)?;
+                        Ok(val.clone())
+                    },
+                )
+                .unwrap();
+            ctx.stats().steps - before
+        };
+        for budget in 1..total_steps {
+            let mut ctx = CallContext::new(CallOptions::default());
+            let inner = ctx
+                .array(&(0..32).map(Value::int).collect::<Vec<_>>())
+                .unwrap();
+            let root = if nested {
+                let k = ctx.bytes(b"a").unwrap();
+                let mut h = crate::hash::Hash::empty();
+                h.insert_field(&mut ctx, k, inner).unwrap();
+                Value::from_hash(&mut ctx, h).unwrap()
+            } else {
+                inner
+            };
+            let mut globals = vec![Some(root.clone())];
+            let mut locals = Vec::new();
+            let mut bindings = Vec::new();
+            let mut namespaces = Vec::new();
+            let mut addresses = address::Addresses::empty();
+            addresses.push(&mut ctx, Address::global(0, root)).unwrap();
+            if nested {
+                let k = ctx.bytes(b"a").unwrap();
+                addresses.index_top(&mut ctx, &[k]).unwrap();
+            }
+            ctx.options.limits.steps = Some(ctx.stats().steps + budget);
+            let err = addresses
+                .apply_top(
+                    &mut ctx,
+                    local_bindings(
+                        address::Recover::Active { locals_before: 0 },
+                        &mut locals,
+                        &mut globals,
+                        &mut bindings,
+                        &mut namespaces,
+                    ),
+                    |ctx, val| {
+                        val.keep_array_range(ctx, 4, 32)?;
+                        Ok(val.clone())
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(
+                err.kind,
+                ErrorKind::Steps,
+                "nested={nested} budget={budget}"
+            );
+            let restored = globals[0].as_ref().unwrap();
+            let arr = if nested {
+                &restored.as_hash().unwrap()[0].1
+            } else {
+                restored
+            };
+            assert_eq!(
+                array_ints(arr),
+                (0..32).collect::<Vec<_>>(),
+                "nested={nested} budget={budget}"
+            );
         }
     }
 }

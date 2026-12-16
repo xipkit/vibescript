@@ -219,6 +219,14 @@ impl HeapWatch {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn inspect_slot_for_test(instance: &Arc<Instance>, field: usize) -> Option<Value> {
+    let heap = instance.heap().ok()?;
+    heap.read(|data| Ok(data.fields(instance)?.get(field).cloned()))
+        .ok()
+        .flatten()
+}
+
 /// Watches the invocation heap of `ctx`, if it has one.
 #[cfg(test)]
 #[allow(
@@ -628,6 +636,87 @@ impl Data {
         }
         Ok(())
     }
+
+    fn has_objects(&mut self, ctx: &mut CallContext, inputs: &[Value]) -> Result<bool> {
+        for input in inputs {
+            if is_object_leaf(input) {
+                return Ok(true);
+            }
+            if !matches!(input.0, Kind::Array(_) | Kind::Hash(_)) {
+                continue;
+            }
+            self.scratch.data.clear();
+            let result = walk_has_objects(input, &mut self.scratch.data, &mut || ctx.charge(1));
+            self.scratch.data.clear();
+            if result? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+fn is_object_leaf(value: &Value) -> bool {
+    match &value.0 {
+        Kind::Instance(_) | Kind::Function(_) => true,
+        Kind::Namespace(namespace) => namespace.environment.is_some(),
+        _ => false,
+    }
+}
+
+fn value_may_contain_objects(value: &Value) -> bool {
+    matches!(value.0, Kind::Array(_) | Kind::Hash(_)) || is_object_leaf(value)
+}
+
+fn walk_has_objects(
+    root: &Value,
+    scratch: &mut Vec<(Value, usize)>,
+    tick: &mut impl FnMut() -> Result<()>,
+) -> Result<bool> {
+    if is_object_leaf(root) {
+        return Ok(true);
+    }
+    if !matches!(root.0, Kind::Array(_) | Kind::Hash(_)) {
+        return Ok(false);
+    }
+    if scratch.len() == scratch.capacity() {
+        return Ok(true);
+    }
+    scratch.push((root.clone(), 0));
+    loop {
+        let Some((container, position)) = scratch.last_mut() else {
+            return Ok(false);
+        };
+        let child = match &container.0 {
+            Kind::Array(array) => array.buffer.data.get(*position),
+            Kind::Hash(hash) => hash.buffer.data.get(*position).map(|(_, value)| value),
+            _ => {
+                return Err(crate::checked::internal(
+                    "object traversal container and output kinds disagree",
+                ));
+            }
+        };
+        let Some(child) = child else {
+            scratch.pop();
+            continue;
+        };
+        *position += 1;
+        tick()?;
+        if is_object_leaf(child) {
+            return Ok(true);
+        }
+        let next = if matches!(child.0, Kind::Array(_) | Kind::Hash(_)) {
+            Some(child.clone())
+        } else {
+            None
+        };
+        if let Some(next) = next {
+            if scratch.len() == scratch.capacity() {
+                return Ok(true);
+            }
+            scratch.push((next, 0));
+        }
+    }
 }
 
 fn nesting(ctx: &mut CallContext, depth: usize) -> Result<()> {
@@ -831,6 +920,153 @@ pub(crate) fn field_slot(
 ) -> Result<Option<usize>> {
     let heap = instance.heap()?;
     heap.read(|data| data.fields(instance)?.find(ctx, instance.class(), name))
+}
+
+pub(crate) struct TakenSlot {
+    kind: fields::TakenField,
+    backup: Option<Value>,
+    scratch_capacity: usize,
+    needs_map: bool,
+}
+
+impl TakenSlot {
+    pub(crate) fn has_backup(&self) -> bool {
+        self.backup.is_some()
+    }
+}
+
+/// Clears a pre-resolved instance field slot for an in-place address update,
+/// validating writability, reserving GC scratch for known inputs, and returning
+/// `None` when moving would require fallible re-mapping on rollback.
+pub(crate) fn take_slot(
+    ctx: &mut CallContext,
+    instance: &Arc<Instance>,
+    field: usize,
+    current: &Value,
+    path_len: usize,
+    inputs: &[Value],
+    rollback: bool,
+) -> Result<Option<TakenSlot>> {
+    let heap = instance.writable_heap(ctx)?;
+    heap.with(|data| {
+        if !data.fields(instance)?.slot_present(field)? {
+            return Ok(None);
+        }
+        let same_as_current = {
+            let previous = data
+                .fields(instance)?
+                .get(field)
+                .ok_or(violation("present field slot must exist"))?;
+            crate::address::same_storage(previous, current) && !is_object_leaf(previous)
+        };
+        let mut inputs_have_objects = false;
+        if rollback && same_as_current {
+            let mut max_input_depth = 0usize;
+            let mut has_container = false;
+            for input in inputs {
+                if is_object_leaf(input) {
+                    return Ok(None);
+                }
+                if matches!(input.0, Kind::Array(_) | Kind::Hash(_)) {
+                    if input.depth() > MAX_VALUE_DEPTH {
+                        return Ok(None);
+                    }
+                    has_container = true;
+                    max_input_depth = max_input_depth.max(input.depth());
+                }
+            }
+            let prev_depth = data
+                .fields(instance)?
+                .get(field)
+                .ok_or(violation("present field slot must exist"))?
+                .depth();
+            let needed_depth = if max_input_depth > 0 {
+                prev_depth
+                    .max(path_len.saturating_add(1).saturating_add(max_input_depth))
+                    .min(MAX_VALUE_DEPTH)
+            } else {
+                prev_depth
+            };
+            data.reserve_scratch(ctx, needed_depth)?;
+            if has_container && data.has_objects(ctx, inputs)? {
+                return Ok(None);
+            }
+        } else if !rollback {
+            inputs_have_objects = inputs.iter().any(value_may_contain_objects);
+        }
+        let scratch_capacity = data.scratch.data.capacity();
+        let (previous, kind) = data.fields_mut(instance)?.take_slot_direct(field)?;
+        let backup = (!same_as_current).then_some(previous);
+        let needs_map = !same_as_current || inputs_have_objects;
+        Ok(Some(TakenSlot {
+            kind,
+            backup,
+            scratch_capacity,
+            needs_map,
+        }))
+    })
+}
+
+/// Restores a slot cleared by [`take_slot`] without allocating or charging steps.
+pub(crate) fn restore_slot(instance: &Arc<Instance>, field: usize, taken: TakenSlot, value: Value) {
+    let Ok(heap) = instance.heap() else {
+        return;
+    };
+    let restored = taken.backup.unwrap_or(value);
+    let Ok(()) = heap.with(|data| {
+        if let Ok(fields) = data.fields_mut(instance) {
+            fields.restore_taken_slot(field, taken.kind, restored);
+        }
+        Ok(())
+    }) else {
+        return;
+    };
+}
+
+/// Performs any fallible internal mapping and scratch reservation needed before
+/// committing `updated` to a slot cleared by [`take_slot`].
+pub(crate) fn prepare_commit(
+    ctx: &mut CallContext,
+    instance: &Arc<Instance>,
+    taken: &TakenSlot,
+    updated: &Value,
+) -> Result<Option<Value>> {
+    if !taken.needs_map && updated.depth() <= taken.scratch_capacity {
+        return Ok(None);
+    }
+    let heap = instance.writable_heap(ctx)?;
+    heap.with(|data| {
+        let mapped = if taken.needs_map {
+            data.map(ctx, &heap, updated, true)?
+        } else {
+            None
+        };
+        let depth = mapped.as_ref().unwrap_or(updated).depth();
+        data.reserve_scratch(ctx, depth)?;
+        Ok(mapped)
+    })
+}
+
+/// Writes the prepared value back to a pre-resolved slot without fallible work.
+pub(crate) fn finish_commit(
+    instance: &Arc<Instance>,
+    field: usize,
+    taken: TakenSlot,
+    value: Value,
+) -> Result<()> {
+    let heap = instance.heap()?;
+    heap.with(|data| {
+        #[cfg(debug_assertions)]
+        if !taken.needs_map {
+            data.scratch.data.clear();
+            let has = walk_has_objects(&value, &mut data.scratch.data, &mut || Ok(()))?;
+            data.scratch.data.clear();
+            debug_assert!(!has, "unmapped object value committed to instance slot");
+        }
+        data.fields_mut(instance)?
+            .write_taken_slot(field, taken.kind, value)
+            .map_err(Into::into)
+    })
 }
 
 pub(crate) fn set_slot(

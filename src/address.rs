@@ -415,11 +415,87 @@ fn restore_detached(
     }
 }
 
-fn restore_local(bindings: &mut Bindings<'_>, root: &Root, had: bool, value: Value) {
-    if let Root::Local(slot) = root
-        && let Ok(slot_ref) = bindings.locals.at_mut(*slot)
-    {
-        *slot_ref = had.then_some(value);
+enum TakenRoot {
+    Slot { had: bool },
+    Direct,
+    Object(crate::objects::TakenSlot),
+}
+
+fn take_root(
+    ctx: &mut CallContext,
+    bindings: &mut Bindings<'_>,
+    root: &Root,
+    current: &Value,
+    path_len: usize,
+    inputs: &[Value],
+    rollback: bool,
+) -> Result<Option<TakenRoot>> {
+    match root {
+        Root::Local(slot) => {
+            let slot_ref = bindings.locals.at_mut(*slot)?;
+            let had = slot_ref.take().is_some();
+            Ok(Some(TakenRoot::Slot { had }))
+        }
+        Root::Global(slot) => {
+            let slot_ref = bindings.globals.at_mut(*slot)?;
+            let had = slot_ref.take().is_some();
+            Ok(Some(TakenRoot::Slot { had }))
+        }
+        Root::Binding(slot) => {
+            bindings.bindings.at_mut(*slot)?.1 = Value::nil();
+            Ok(Some(TakenRoot::Direct))
+        }
+        Root::Field(module, field) => {
+            bindings
+                .namespaces
+                .at_mut(*module)?
+                .fields
+                .buffer
+                .at_mut(*field)?
+                .1 = Value::nil();
+            Ok(Some(TakenRoot::Direct))
+        }
+        Root::Object(instance, field) | Root::Environment(instance, field) => Ok(
+            crate::objects::take_slot(ctx, instance, *field, current, path_len, inputs, rollback)?
+                .map(TakenRoot::Object),
+        ),
+    }
+}
+
+fn restore_root(bindings: &mut Bindings<'_>, root: &Root, taken: Option<TakenRoot>, value: Value) {
+    let Some(taken) = taken else {
+        return;
+    };
+    match (root, taken) {
+        (Root::Local(slot), TakenRoot::Slot { had }) => {
+            if let Ok(slot_ref) = bindings.locals.at_mut(*slot) {
+                *slot_ref = had.then_some(value);
+            }
+        }
+        (Root::Global(slot), TakenRoot::Slot { had }) => {
+            if let Ok(slot_ref) = bindings.globals.at_mut(*slot) {
+                *slot_ref = had.then_some(value);
+            }
+        }
+        (Root::Binding(slot), TakenRoot::Direct) => {
+            if let Ok(entry) = bindings.bindings.at_mut(*slot) {
+                entry.1 = value;
+            }
+        }
+        (Root::Field(module, field), TakenRoot::Direct) => {
+            if let Ok(state) = bindings.namespaces.at_mut(*module)
+                && let Ok(entry) = state.fields.buffer.at_mut(*field)
+            {
+                entry.1 = value;
+            }
+        }
+        (
+            Root::Object(instance, field) | Root::Environment(instance, field),
+            TakenRoot::Object(slot),
+        ) => {
+            crate::objects::restore_slot(instance, *field, slot, value);
+        }
+        _ => {}
     }
 }
 
@@ -711,9 +787,14 @@ impl Addresses {
         let address = self.items.pop()?;
         let single_key = self.pop_single_key(&address);
         let detach = large_receiver(&address.value);
-        self.apply_popped_with(address, ctx, bindings, detach, |ctx, receiver| {
-            write_single_index(ctx, receiver, single_key, value)
-        })
+        self.apply_popped_with(
+            address,
+            ctx,
+            bindings,
+            detach,
+            value,
+            |ctx, receiver, assigned| write_single_index(ctx, receiver, single_key, assigned),
+        )
     }
 
     /// Evaluates compound `target += right` in place when the addressed parent
@@ -729,34 +810,40 @@ impl Addresses {
         let address = self.items.pop()?;
         let detach = large_receiver(&address.value) || large_receiver(&left);
         let single_key = self.pop_single_key(&address);
-        self.apply_popped_with(address, ctx, bindings, detach, |ctx, receiver| {
-            let mut left = left;
-            if let Some(ref key) = single_key {
-                match &mut receiver.0 {
-                    Kind::Hash(hash) if !hash.tag.protected() => {
-                        if let Some(writable) = std::sync::Arc::get_mut(hash) {
-                            match writable.try_add_value(ctx, key, left, &right)? {
-                                Ok(updated) => return Ok(updated),
-                                Err(rejected) => left = rejected,
+        self.apply_popped_with(
+            address,
+            ctx,
+            bindings,
+            detach,
+            [left, right],
+            |ctx, receiver, [mut left, right]| {
+                if let Some(ref key) = single_key {
+                    match &mut receiver.0 {
+                        Kind::Hash(hash) if !hash.tag.protected() => {
+                            if let Some(writable) = std::sync::Arc::get_mut(hash) {
+                                match writable.try_add_value(ctx, key, left, &right)? {
+                                    Ok(updated) => return Ok(updated),
+                                    Err(rejected) => left = rejected,
+                                }
                             }
                         }
-                    }
-                    Kind::Array(_) => {
-                        if !matches!(key.0, Kind::Range(_))
-                            && let Ok(raw) = ops::index_selector(key)
-                        {
-                            match receiver.try_add_array_index(ctx, raw, left, &right)? {
-                                Ok(updated) => return Ok(updated),
-                                Err(rejected) => left = rejected,
+                        Kind::Array(_) => {
+                            if !matches!(key.0, Kind::Range(_))
+                                && let Ok(raw) = ops::index_selector(key)
+                            {
+                                match receiver.try_add_array_index(ctx, raw, left, &right)? {
+                                    Ok(updated) => return Ok(updated),
+                                    Err(rejected) => left = rejected,
+                                }
                             }
                         }
+                        _ => {}
                     }
-                    _ => {}
                 }
-            }
-            let value = ops::binary(ctx, "+", left, right)?;
-            write_single_index(ctx, receiver, single_key, value)
-        })
+                let value = ops::binary(ctx, "+", left, right)?;
+                write_single_index(ctx, receiver, single_key, value)
+            },
+        )
     }
 
     fn pop_single_key(&mut self, address: &Address) -> Option<Value> {
@@ -776,19 +863,37 @@ impl Addresses {
         bindings: Bindings<'_>,
         action: impl FnOnce(&mut CallContext, &mut Value) -> Result<Value>,
     ) -> Result<Value> {
+        self.apply_top_with(ctx, bindings, &[], action)
+    }
+
+    pub fn apply_top_with(
+        &mut self,
+        ctx: &mut CallContext,
+        bindings: Bindings<'_>,
+        inputs: &[Value],
+        action: impl FnOnce(&mut CallContext, &mut Value) -> Result<Value>,
+    ) -> Result<Value> {
         let address = self.items.pop()?;
         self.selectors.data.truncate(address.selector_base as usize);
         let detach = large_receiver(&address.value);
-        self.apply_popped_with(address, ctx, bindings, detach, action)
+        self.apply_popped_with(
+            address,
+            ctx,
+            bindings,
+            detach,
+            inputs,
+            |ctx, receiver, _| action(ctx, receiver),
+        )
     }
 
-    fn apply_popped_with(
+    fn apply_popped_with<S: ApplyInputs>(
         &mut self,
         address: Address,
         ctx: &mut CallContext,
         mut bindings: Bindings<'_>,
         detach: bool,
-        action: impl FnOnce(&mut CallContext, &mut Value) -> Result<Value>,
+        inputs: S,
+        action: impl FnOnce(&mut CallContext, &mut Value, S) -> Result<Value>,
     ) -> Result<Value> {
         let path_base = address.path_base as usize;
         let path_len = address.path_len as usize;
@@ -811,43 +916,64 @@ impl Addresses {
             proven: _,
         } = address;
         let Some(root) = root else {
-            return action(ctx, &mut value);
+            return action(ctx, &mut value, inputs);
         };
-        // A type guard or guarded non-local root keeps its binding intact until
-        // publication. Guarded locals move ownership and restore on error.
-        let can_move = bindings.guard.is_none()
-            && (!bindings.recover.guards(&root) || matches!(root, Root::Local(_)));
-        let rollback = can_move && bindings.recover.guards(&root);
+        // A type guard keeps its binding intact until publication so a failed
+        // guard normalization never observes an in-place mutated container.
+        // Without a guard, every root variant moves ownership and restores on error.
+        let mut can_move = bindings.guard.is_none();
+        let mut rollback = can_move && bindings.recover.guards(&root);
         if can_move
-            && let Root::Local(slot) = root
             && path_len == 0
             && self.items.data.is_empty()
+            && !matches!(root, Root::Object(..) | Root::Environment(..))
         {
-            let binding = bindings.locals.at_mut(slot)?;
-            let had = binding.take().is_some();
-            return match action(ctx, &mut value) {
+            let taken = take_root(
+                ctx,
+                &mut bindings,
+                &root,
+                &value,
+                path_len,
+                inputs.as_inputs(),
+                rollback,
+            )?;
+            return match action(ctx, &mut value, inputs) {
                 Ok(result) => {
-                    *binding = Some(value);
+                    bindings.set(ctx, &root, Some(value))?;
                     Ok(result)
                 }
                 Err(error) => {
-                    if rollback && had {
-                        *binding = Some(value);
+                    if rollback {
+                        restore_root(&mut bindings, &root, taken, value);
                     }
                     Err(error)
                 }
             };
         }
-        let had = if can_move {
-            let had = match &root {
-                Root::Local(slot) => bindings.locals.at(*slot)?.is_some(),
-                Root::Global(slot) => bindings.globals.at(*slot)?.is_some(),
-                _ => true,
+        let mut taken = if can_move {
+            let root_value = if path_len == 0 {
+                &value
+            } else {
+                &hops.hops.at(path_base)?.container
             };
-            bindings.set(ctx, &root, None)?;
-            had
+            match take_root(
+                ctx,
+                &mut bindings,
+                &root,
+                root_value,
+                path_len,
+                inputs.as_inputs(),
+                rollback,
+            )? {
+                Some(taken) => Some(taken),
+                None => {
+                    can_move = false;
+                    rollback = false;
+                    None
+                }
+            }
         } else {
-            true
+            None
         };
         let pending = &mut self.items.data;
         let forward = pending.iter().any(|a| a.root.as_ref() == Some(&root));
@@ -859,7 +985,7 @@ impl Addresses {
                 } else {
                     take_hop_container(hops.hops, path_base)
                 };
-                restore_local(&mut bindings, &root, had, root_val);
+                restore_root(&mut bindings, &root, taken.take(), root_val);
             }
             return Err(error);
         }
@@ -872,7 +998,7 @@ impl Addresses {
                         } else {
                             take_hop_container(hops.hops, path_base)
                         };
-                        restore_local(&mut bindings, &root, had, root_val);
+                        restore_root(&mut bindings, &root, taken.take(), root_val);
                     }
                     return Err(error);
                 }
@@ -885,7 +1011,7 @@ impl Addresses {
         if path_len != 0 && can_move && !forward && detach {
             if rollback && let Err(error) = detached_hops.ensure(ctx, path_len) {
                 let root_val = take_hop_container(hops.hops, path_base);
-                restore_local(&mut bindings, &root, had, root_val);
+                restore_root(&mut bindings, &root, taken.take(), root_val);
                 return Err(error);
             }
             let end = path_base + path_len;
@@ -907,7 +1033,7 @@ impl Addresses {
                         if rollback {
                             restore_detached(hops.hops, &detached_hops.data, path_base, None);
                             let root_val = take_hop_container(hops.hops, path_base);
-                            restore_local(&mut bindings, &root, had, root_val);
+                            restore_root(&mut bindings, &root, taken.take(), root_val);
                         }
                         return Err(error);
                     }
@@ -931,7 +1057,7 @@ impl Addresses {
         let mut child_depth = value.depth();
         let old = forward.then(|| value.clone());
         let ctx_guard = ApplyContextGuard::enter(ctx, depth_limit, preserve_on_depth_drop);
-        let result = match action(ctx_guard.ctx, &mut value) {
+        let result = match action(ctx_guard.ctx, &mut value, inputs) {
             Ok(result) => result,
             Err(error) => {
                 if rollback {
@@ -943,7 +1069,7 @@ impl Addresses {
                         restore_detached(hops.hops, &detached_hops.data, path_base, leaf);
                         take_hop_container(hops.hops, path_base)
                     };
-                    restore_local(&mut bindings, &root, had, root_val);
+                    restore_root(&mut bindings, &root, taken.take(), root_val);
                 }
                 return Err(error);
             }
@@ -1006,7 +1132,7 @@ impl Addresses {
                             restore_detached(hops.hops, &detached_hops.data, path_base, child);
                             take_hop_container(hops.hops, path_base)
                         };
-                        restore_local(&mut bindings, &root, had, root_val);
+                        restore_root(&mut bindings, &root, taken.take(), root_val);
                     }
                     return Err(error);
                 }
@@ -1033,7 +1159,7 @@ impl Addresses {
                             };
                             restore_detached(hops.hops, &detached_hops.data, path_base, child);
                             let root_val = take_hop_container(hops.hops, path_base);
-                            restore_local(&mut bindings, &root, had, root_val);
+                            restore_root(&mut bindings, &root, taken.take(), root_val);
                             return Err(error);
                         }
                     }
@@ -1070,6 +1196,23 @@ impl Addresses {
             };
             updated = guard.normalize_with(ctx, updated, context)?;
         }
+        let prepared = if let (
+            Root::Object(instance, _) | Root::Environment(instance, _),
+            Some(TakenRoot::Object(slot)),
+        ) = (&root, taken.as_ref())
+        {
+            match crate::objects::prepare_commit(ctx, instance, slot, &updated) {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    if rollback && slot.has_backup() {
+                        restore_root(&mut bindings, &root, taken.take(), Value::nil());
+                    }
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
         if forward
             && !pending.is_empty()
             && let Err(error) = refresh_slice(
@@ -1087,11 +1230,20 @@ impl Addresses {
                     .last()
                     .map(|(old, _)| old.clone())
                     .unwrap_or(updated);
-                restore_local(&mut bindings, &root, had, original);
+                restore_root(&mut bindings, &root, taken.take(), original);
             }
             return Err(error);
         }
-        bindings.set(ctx, &root, Some(updated))?;
+        match (root, taken) {
+            (root, None) => bindings.set(ctx, &root, Some(updated))?,
+            (
+                Root::Object(instance, field) | Root::Environment(instance, field),
+                Some(TakenRoot::Object(slot)),
+            ) => {
+                crate::objects::finish_commit(&instance, field, slot, prepared.unwrap_or(updated))?
+            }
+            (root, Some(_)) => bindings.set(ctx, &root, Some(updated))?,
+        }
         Ok(result)
     }
 
@@ -1269,4 +1421,26 @@ fn refresh_slice(
         }
     }
     Ok(())
+}
+
+trait ApplyInputs {
+    fn as_inputs(&self) -> &[Value];
+}
+
+impl ApplyInputs for &[Value] {
+    fn as_inputs(&self) -> &[Value] {
+        self
+    }
+}
+
+impl ApplyInputs for Value {
+    fn as_inputs(&self) -> &[Value] {
+        std::slice::from_ref(self)
+    }
+}
+
+impl ApplyInputs for [Value; 2] {
+    fn as_inputs(&self) -> &[Value] {
+        self.as_slice()
+    }
 }
