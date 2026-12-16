@@ -1,5 +1,8 @@
 # Where the runtime still copies
 
+The [follow-up measurements](follow-up.md) cover discarded assignments,
+large match contexts, repeated offset scans and ordered hash deletion.
+
 After [the array loop fix](../array-loops/README.md), building one array
 took linear time. Putting that array inside a hash made the same loop
 quadratic again. Doubling the length from 2,048 to 4,096 almost quadrupled
