@@ -1,6 +1,10 @@
 use super::unicode;
 use crate::checked::{Access, Checked};
-use crate::{CallContext, Error, ErrorKind, Result, budget::Buffer};
+use crate::{
+    CallContext, Error, ErrorKind, Result,
+    budget::{Buffer, CHUNK},
+    numeric::hash_word,
+};
 use std::hash::{Hash, Hasher};
 
 const FOLD: u8 = 1;
@@ -134,10 +138,16 @@ pub(super) struct Parsed {
     pub root: usize,
 }
 
+enum Expression {
+    Node(usize),
+    /// A suffix of the parser's branch stack, still open to more alternatives.
+    Alternatives(usize),
+}
+
 struct Group {
     sequence: Option<usize>,
-    alternate: Option<usize>,
-    last: Option<usize>,
+    first_branch: usize,
+    last: Option<Expression>,
     quantified: bool,
     /// Where the operator that set `quantified` begins.
     repeated: usize,
@@ -146,10 +156,10 @@ struct Group {
 }
 
 impl Group {
-    fn new(flags: u8, capture: usize) -> Self {
+    fn new(flags: u8, capture: usize, first_branch: usize) -> Self {
         Self {
             sequence: None,
-            alternate: None,
+            first_branch,
             last: None,
             quantified: false,
             repeated: 0,
@@ -163,8 +173,10 @@ struct Parser<'a> {
     ctx: &'a mut CallContext,
     text: &'a str,
     position: usize,
+    posix_exhausted: bool,
     parsed: Parsed,
     groups: Buffer<Group>,
+    branches: Buffer<usize>,
 }
 
 pub(super) fn parse(ctx: &mut CallContext, pattern: &[u8]) -> Result<Parsed> {
@@ -179,19 +191,8 @@ pub(super) fn parse(ctx: &mut CallContext, pattern: &[u8]) -> Result<Parsed> {
             ),
         )
     })?;
-    let mut parser = Parser {
-        ctx,
-        text,
-        position: 0,
-        parsed: Parsed {
-            nodes: Buffer::empty(),
-            parts: Buffer::empty(),
-            names: Buffer::empty(),
-            root: 0,
-        },
-        groups: Buffer::empty(),
-    };
-    parser.groups.push(parser.ctx, Group::new(0, 0))?;
+    let mut parser = Parser::new(ctx, text);
+    parser.groups.push(parser.ctx, Group::new(0, 0, 0))?;
     parser.parsed.names.push(parser.ctx, (0, 0))?;
     while parser.position < text.len() {
         parser.ctx.charge(1)?;
@@ -205,22 +206,18 @@ pub(super) fn parse(ctx: &mut CallContext, pattern: &[u8]) -> Result<Parsed> {
                 }
                 let child = parser.finish()?;
                 let group = parser.groups.pop()?;
-                let node = if group.capture == 0 {
+                let expression = if group.capture == 0 {
                     child
                 } else {
-                    parser.node(Kind::Capture(group.capture, child))?
+                    let child = parser.resolve(child)?;
+                    Expression::Node(parser.node(Kind::Capture(group.capture, child))?)
                 };
-                parser.atom(node)?;
+                parser.atom(expression)?;
             }
             '|' => {
                 let sequence = parser.sequence()?;
-                let alternate = match parser.group()?.alternate {
-                    Some(left) => parser.node(Kind::Alt(left, sequence))?,
-                    None => sequence,
-                };
-                let group = parser.group()?;
-                group.alternate = Some(alternate);
-                group.quantified = false;
+                parser.branch(sequence)?;
+                parser.group()?.quantified = false;
             }
             '*' => parser.repeat(start, 0, UNBOUNDED, false)?,
             '+' => parser.repeat(start, 1, UNBOUNDED, false)?,
@@ -239,11 +236,11 @@ pub(super) fn parse(ctx: &mut CallContext, pattern: &[u8]) -> Result<Parsed> {
             '[' => {
                 let class = parser.class(flags & FOLD != 0)?;
                 let node = parser.node(Kind::Class(class))?;
-                parser.atom(node)?;
+                parser.atom(Expression::Node(node))?;
             }
             '.' => {
                 let node = parser.node(Kind::Any(flags & DOT_NEWLINE != 0))?;
-                parser.atom(node)?;
+                parser.atom(Expression::Node(node))?;
             }
             '^' | '$' => {
                 let begin = *text.as_bytes().at(parser.position - 1)? == b'^';
@@ -254,7 +251,7 @@ pub(super) fn parse(ctx: &mut CallContext, pattern: &[u8]) -> Result<Parsed> {
                     (false, false) => Assertion::EndText,
                 };
                 let node = parser.node(Kind::Assert(assertion))?;
-                parser.atom(node)?;
+                parser.atom(Expression::Node(node))?;
             }
             '\\' => {
                 if parser.peek() == Some(b'Q') {
@@ -277,7 +274,7 @@ pub(super) fn parse(ctx: &mut CallContext, pattern: &[u8]) -> Result<Parsed> {
                 }) {
                     parser.position += 1;
                     let node = parser.node(Kind::Assert(assertion))?;
-                    parser.atom(node)?;
+                    parser.atom(Expression::Node(node))?;
                 } else if let Some(part) = parser.escape_set()? {
                     let start = parser.parsed.parts.data.len();
                     parser.parsed.parts.push(parser.ctx, part)?;
@@ -287,7 +284,7 @@ pub(super) fn parse(ctx: &mut CallContext, pattern: &[u8]) -> Result<Parsed> {
                         negated: false,
                         fold: flags & FOLD != 0,
                     }))?;
-                    parser.atom(node)?;
+                    parser.atom(Expression::Node(node))?;
                 } else {
                     let rune = parser.escape()?;
                     parser.literal(rune)?;
@@ -299,11 +296,29 @@ pub(super) fn parse(ctx: &mut CallContext, pattern: &[u8]) -> Result<Parsed> {
     if parser.groups.data.len() != 1 {
         return Err(parser.syntax(MISSING_PAREN, 0..text.len()));
     }
-    parser.parsed.root = parser.finish()?;
+    let root = parser.finish()?;
+    parser.parsed.root = parser.resolve(root)?;
     Ok(parser.parsed)
 }
 
-impl Parser<'_> {
+impl<'a> Parser<'a> {
+    fn new(ctx: &'a mut CallContext, text: &'a str) -> Self {
+        Self {
+            ctx,
+            text,
+            position: 0,
+            posix_exhausted: false,
+            parsed: Parsed {
+                nodes: Buffer::empty(),
+                parts: Buffer::empty(),
+                names: Buffer::empty(),
+                root: 0,
+            },
+            groups: Buffer::empty(),
+            branches: Buffer::empty(),
+        }
+    }
+
     /// Reports a syntax error as Go's regexp/syntax does: the code and the
     /// offending text of the pattern.
     fn syntax(&self, code: &str, expr: std::ops::Range<usize>) -> Error {
@@ -362,14 +377,6 @@ impl Parser<'_> {
             }
             if matches!(self.parsed.nodes.at(right)?.kind, Kind::Empty) {
                 return Ok(left);
-            }
-        }
-        if let Kind::Alt(left, right) = kind {
-            if self.contains(left, right)? {
-                return Ok(left);
-            }
-            if let Some(class) = self.merge_characters(left, right)? {
-                return self.node(Kind::Class(class));
             }
         }
         if let Kind::Class(class) = kind
@@ -510,14 +517,19 @@ impl Parser<'_> {
         Ok(id)
     }
 
-    fn same(&mut self, left: usize, right: usize) -> Result<bool> {
+    fn same(
+        &mut self,
+        left: usize,
+        right: usize,
+        pending: &mut Buffer<(usize, usize)>,
+    ) -> Result<bool> {
         if left == right {
             return Ok(true);
         }
         if self.parsed.nodes.at(left)?.fingerprint != self.parsed.nodes.at(right)?.fingerprint {
             return Ok(false);
         }
-        let mut pending = Buffer::empty();
+        pending.data.clear();
         pending.push(self.ctx, (left, right))?;
         while let Some((left, right)) = pending.data.pop() {
             self.ctx.charge(1)?;
@@ -571,32 +583,62 @@ impl Parser<'_> {
         Ok(true)
     }
 
-    fn contains(&mut self, left: usize, right: usize) -> Result<bool> {
+    /// Keeps the first occurrence of each branch in source order. The table
+    /// holds node ids so even equal fingerprints require structural equality.
+    fn deduplicate(&mut self, start: usize) -> Result<()> {
+        let end = self.branches.data.len();
         let mut pending = Buffer::empty();
-        pending.push(self.ctx, left)?;
-        while let Some(current) = pending.data.pop() {
-            self.ctx.charge(1)?;
-            if self.same(current, right)? {
-                return Ok(true);
+        if end - start == 2 {
+            if self.same(
+                *self.branches.at(start)?,
+                *self.branches.at(start + 1)?,
+                &mut pending,
+            )? {
+                self.branches.data.truncate(start + 1);
             }
-            if let Kind::Alt(a, b) = self.parsed.nodes.at(current)?.kind {
-                pending.push(self.ctx, a)?;
-                pending.push(self.ctx, b)?;
+            return Ok(());
+        }
+        let capacity = (end - start).next_power_of_two() * 2;
+        let mut slots = Buffer::with_capacity(self.ctx, capacity)?;
+        while slots.data.len() < capacity {
+            let count = (capacity - slots.data.len()).min(CHUNK / size_of::<usize>());
+            self.ctx.work_bytes(count * size_of::<usize>())?;
+            slots.data.resize(slots.data.len() + count, usize::MAX);
+        }
+        let mask = capacity - 1;
+        let mut write = start;
+        for read in start..end {
+            let id = *self.branches.at(read)?;
+            let hash = self.parsed.nodes.at(id)?.fingerprint;
+            let mut slot = hash_word(hash) & mask;
+            // An odd stride visits every slot in a power-of-two table.
+            let stride = hash_word(hash >> 32) | 1;
+            loop {
+                self.ctx.charge(1)?;
+                let stored = *slots.at(slot)?;
+                if stored == usize::MAX {
+                    *slots.at_mut(slot)? = id;
+                    *self.branches.at_mut(write)? = id;
+                    write += 1;
+                    break;
+                }
+                if self.same(stored, id, &mut pending)? {
+                    break;
+                }
+                slot = slot.wrapping_add(stride) & mask;
             }
         }
-        Ok(false)
+        self.branches.data.truncate(write);
+        Ok(())
     }
 
-    fn merge_characters(&mut self, left: usize, right: usize) -> Result<Option<Class>> {
-        let descriptor = |node: Node| match node.kind {
+    fn merge_characters(&mut self, left: Kind, right: Kind) -> Result<Option<Class>> {
+        let descriptor = |kind: Kind| match kind {
             Kind::Rune(rune, fold) => Some((None, rune, fold)),
             Kind::Class(class) if !class.negated => Some((Some(class), 0, class.fold)),
             _ => None,
         };
-        let (Some((a, ar, af)), Some((b, br, bf))) = (
-            descriptor(*self.parsed.nodes.at(left)?),
-            descriptor(*self.parsed.nodes.at(right)?),
-        ) else {
+        let (Some((a, ar, af)), Some((b, br, bf))) = (descriptor(left), descriptor(right)) else {
             return Ok(None);
         };
         if af != bf {
@@ -662,39 +704,100 @@ impl Parser<'_> {
     fn literal(&mut self, rune: u32) -> Result<()> {
         let fold = self.group()?.flags & FOLD != 0;
         let node = self.node(Kind::Rune(rune, fold))?;
-        self.atom(node)
+        self.atom(Expression::Node(node))
     }
 
-    fn atom(&mut self, node: usize) -> Result<()> {
+    fn concatenate(&mut self) -> Result<()> {
         if let Some(last) = self.group()?.last.take() {
+            let last = self.resolve(last)?;
             let sequence = match self.group()?.sequence {
                 Some(left) => self.node(Kind::Concat(left, last))?,
                 None => last,
             };
             self.group()?.sequence = Some(sequence);
         }
+        Ok(())
+    }
+
+    fn atom(&mut self, expression: Expression) -> Result<()> {
+        self.concatenate()?;
         let group = self.group()?;
-        group.last = Some(node);
+        group.last = Some(expression);
         group.quantified = false;
         Ok(())
     }
 
-    fn sequence(&mut self) -> Result<usize> {
+    fn sequence(&mut self) -> Result<Expression> {
         let last = self.group()?.last.take();
         let sequence = self.group()?.sequence.take();
         match (sequence, last) {
-            (Some(a), Some(b)) => self.node(Kind::Concat(a, b)),
-            (Some(node), None) | (None, Some(node)) => Ok(node),
-            (None, None) => self.node(Kind::Empty),
+            (Some(a), Some(b)) => {
+                let b = self.resolve(b)?;
+                self.node(Kind::Concat(a, b)).map(Expression::Node)
+            }
+            (Some(node), None) => Ok(Expression::Node(node)),
+            (None, Some(last)) => Ok(last),
+            (None, None) => self.node(Kind::Empty).map(Expression::Node),
         }
     }
 
-    fn finish(&mut self) -> Result<usize> {
-        let sequence = self.sequence()?;
-        match self.group()?.alternate.take() {
-            Some(alternate) => self.node(Kind::Alt(alternate, sequence)),
-            None => Ok(sequence),
+    fn branch(&mut self, sequence: Expression) -> Result<()> {
+        // Nested alternatives are already on the stack, in source order.
+        if let Expression::Node(id) = sequence {
+            self.branches.push(self.ctx, id)?;
         }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<Expression> {
+        let sequence = self.sequence()?;
+        let start = self.group()?.first_branch;
+        if start == self.branches.data.len() {
+            return Ok(sequence);
+        }
+        self.branch(sequence)?;
+        Ok(Expression::Alternatives(start))
+    }
+
+    /// Flatten through non-capturing groups until a concatenation, capture
+    /// or repeat needs a node. Each branch belongs to just one such list.
+    fn resolve(&mut self, expression: Expression) -> Result<usize> {
+        let start = match expression {
+            Expression::Node(id) => return Ok(id),
+            Expression::Alternatives(start) => start,
+        };
+        self.deduplicate(start)?;
+        let (mut result, mut index) = self.next_branch(start)?;
+        while index < self.branches.data.len() {
+            let (branch, end) = self.next_branch(index)?;
+            result = self.node(Kind::Alt(result, branch))?;
+            index = end;
+        }
+        self.branches.data.truncate(start);
+        Ok(result)
+    }
+
+    /// Returns one branch and the next unread index. All original parts are
+    /// present, so a merged class can grow at the tail of the buffer without
+    /// moving between branches. Only the finished class needs a fingerprint.
+    fn next_branch(&mut self, start: usize) -> Result<(usize, usize)> {
+        let first = *self.branches.at(start)?;
+        let mut kind = self.parsed.nodes.at(first)?.kind;
+        let mut end = start + 1;
+        while let Some(&next) = self.branches.data.get(end) {
+            self.ctx.charge(1)?;
+            let Some(class) = self.merge_characters(kind, self.parsed.nodes.at(next)?.kind)? else {
+                break;
+            };
+            kind = Kind::Class(class);
+            end += 1;
+        }
+        let branch = if end == start + 1 {
+            first
+        } else {
+            self.node(kind)?
+        };
+        Ok((branch, end))
     }
 
     /// Applies a repetition operator that begins at `start`.
@@ -705,7 +808,7 @@ impl Parser<'_> {
             let previous = self.group()?.repeated;
             return Err(self.syntax(INVALID_REPEAT_OP, previous..after));
         }
-        let Some(child) = self.group()?.last else {
+        let Some(child) = self.group()?.last.take() else {
             return Err(self.syntax(MISSING_REPEAT_ARGUMENT, start..after));
         };
         let mut greedy = self.group()?.flags & UNGREEDY == 0;
@@ -713,6 +816,7 @@ impl Parser<'_> {
             self.position += 1;
             greedy = !greedy;
         }
+        let child = self.resolve(child)?;
         let node = self.node(Kind::Repeat {
             child,
             min,
@@ -726,7 +830,7 @@ impl Parser<'_> {
             return Err(self.syntax(INVALID_REPEAT_SIZE, start..self.position));
         }
         let group = self.group()?;
-        group.last = Some(node);
+        group.last = Some(Expression::Node(node));
         group.quantified = true;
         group.repeated = start;
         Ok(())
@@ -838,7 +942,12 @@ impl Parser<'_> {
         } else {
             0
         };
-        self.groups.push(self.ctx, Group::new(flags, capture))
+        // Resolve any previous operand before this group uses the branch stack.
+        self.concatenate()?;
+        self.groups.push(
+            self.ctx,
+            Group::new(flags, capture, self.branches.data.len()),
+        )
     }
 
     /// Explains a rejected `(?P<name>` or `(?<name>` group opening at `start`
@@ -986,7 +1095,7 @@ impl Parser<'_> {
                 break;
             }
             first = false;
-            if self.remaining().starts_with(b"[:") {
+            if !self.posix_exhausted && self.remaining().starts_with(b"[:") {
                 let mut end = self.position + 2;
                 while end + 1 < self.text.len() && self.text.as_bytes().span(end, end + 2)? != b":]"
                 {
@@ -1024,6 +1133,9 @@ impl Parser<'_> {
                     self.position = end + 2;
                     continue;
                 }
+                // The cursor only advances. No later `[:` in this pattern can
+                // have a closing `:]` either, even in a different class.
+                self.posix_exhausted = true;
             }
             let low = self.position;
             let mut rune = self.next(unclosed)? as u32;
@@ -1061,5 +1173,94 @@ impl Parser<'_> {
             negated,
             fold,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::CallOptions;
+
+    #[test]
+    fn alternation_work_scales_with_the_number_of_branches() {
+        fn steps(count: usize, branch: impl Fn(usize) -> String, cost: usize) -> u64 {
+            let pattern = (0..count).map(branch).collect::<Vec<_>>().join("|");
+            let mut ctx = CallContext::new(CallOptions::default());
+            let parsed = parse(&mut ctx, pattern.as_bytes()).unwrap();
+            assert_eq!(parsed.nodes.data[parsed.root].cost, cost);
+            drop(parsed);
+            assert_eq!(ctx.stats().retained_memory_bytes, 0);
+            ctx.stats().steps
+        }
+
+        let words = |n| steps(n, |i| format!("w{i:03}"), 5 * n - 1);
+        let rune = |i: usize| char::from_u32(0x4000 + u32::try_from(i).unwrap()).unwrap();
+        let runes = |n| steps(n, |i| rune(i).to_string(), 1);
+        let classes = |n| steps(n, |i| format!("[{}]", rune(i)), 1);
+        for (small, large) in [
+            (words(500), words(1000)),
+            (runes(500), runes(1000)),
+            (classes(500), classes(1000)),
+        ] {
+            assert!(large * 2 < small * 5, "{small} -> {large} steps");
+        }
+    }
+
+    #[test]
+    fn nested_alternatives_share_one_ordered_set_of_branches() {
+        let mut ctx = CallContext::new(CallOptions::default());
+        let mut pattern = "(?:".repeat(1000);
+        pattern.push_str("w000");
+        for i in 0..1000 {
+            pattern.push_str(&format!(")|w{i:03}"));
+        }
+        let parsed = parse(&mut ctx, pattern.as_bytes()).unwrap();
+        assert_eq!(parsed.nodes.data[parsed.root].cost, 4999);
+        assert!(ctx.stats().steps < 60_000);
+    }
+
+    #[test]
+    fn fingerprint_collisions_keep_distinct_alternatives() {
+        let mut ctx = CallContext::new(CallOptions::default());
+        let mut parser = Parser::new(&mut ctx, "");
+        let a = parser.node(Kind::Rune('a' as u32, false)).unwrap();
+        let b = parser.node(Kind::Rune('b' as u32, false)).unwrap();
+        let duplicate = parser.node(Kind::Rune('a' as u32, false)).unwrap();
+        parser.parsed.nodes.data[b].fingerprint = parser.parsed.nodes.data[a].fingerprint;
+        parser
+            .branches
+            .extend(parser.ctx, &[a, b, duplicate])
+            .unwrap();
+        parser.deduplicate(0).unwrap();
+        assert_eq!(parser.branches.data, [a, b]);
+    }
+
+    #[test]
+    fn unterminated_posix_names_scan_the_suffix_only_once() {
+        let mut ctx = CallContext::new(CallOptions::default());
+        let pattern = format!("[{}][[:x]", "[:x".repeat(1000));
+        let parsed = parse(&mut ctx, pattern.as_bytes()).unwrap();
+        assert!(ctx.stats().steps < 20_000);
+        assert_eq!(parsed.parts.data.len(), 3003);
+        for (part, rune) in parsed.parts.data.iter().zip(b"[:x".iter().cycle()) {
+            let point = u32::from(*rune);
+            assert_eq!(part.set, Set::Range(point, point));
+        }
+    }
+
+    #[test]
+    fn posix_lookahead_preserves_long_invalid_names_and_missing_brackets() {
+        let mut ctx = CallContext::new(CallOptions::default());
+        let name = format!("[:{}:]", "unknown".repeat(100));
+        let error = parse(&mut ctx, format!("[{name}]").as_bytes()).unwrap_err();
+        assert_eq!(
+            error.message,
+            format!("error parsing regexp: {INVALID_CHAR_RANGE}: `{name}`")
+        );
+        let error = parse(&mut ctx, b"[[:x[:y").unwrap_err();
+        assert_eq!(
+            error.message,
+            "error parsing regexp: missing closing ]: `[[:x[:y`"
+        );
     }
 }

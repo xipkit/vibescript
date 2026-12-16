@@ -184,6 +184,12 @@ The [differential tests](../../docs/checker-diff.md), extended to hosts, nested 
 
 ## Counter log
 
+- Collect regex alternatives before indexing distinct branches and merging
+  character classes. Compared with `fc9f0a33`, 302 cases use fewer steps and
+  283 use up to 32 more for short lists. A smaller group record lowers peak
+  bytes in 10,566 cases. Temporary branch storage raises five peaks by at
+  most 48 bytes. Re-recorded 10,351 language, 712 replay and one compatibility
+  counter. Stable results, quota outcomes and retained bytes are unchanged.
 - Load named timezones once per process outside any call's quotas, as the
   local zone is, and share the parsed data. Compared with `09af899d`, 299
   language and 9 replay cases that name a zone charge about 620 fewer steps

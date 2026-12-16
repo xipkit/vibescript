@@ -48,6 +48,31 @@ fn regex_helpers_preserve_match_order_captures_and_replacement_syntax() {
 }
 
 #[test]
+fn alternations_keep_priority_and_group_boundaries() {
+    let script = Engine::new()
+        .compile(
+            r#"
+[
+  Regex.match("(?:ab|a)|(?:a|abc)|ab", "abc"),
+  Regex.match("(?:|a)|b", "a"),
+  Regex.match("(?:a|b)(?:c|d)(?:e|f)+", "bdfe"),
+  Regex.match("z|(?:ab|cd)e|ab", "abe"),
+  Regex.match("(?i:k|s)|[a-c]|[^A-Z]", "AK"),
+  Regex.match("(?i:k|s)|[a-c]|[^A-Z]", "AZ"),
+  Regex.replace("abe", "(?:(a)|(a)|(b))+((?:d|e))", "$1/$2/$3/$4"),
+  Regex.replace("ab", "(?:ab|a)(b|)", "<$1>")
+]
+"#,
+        )
+        .unwrap();
+    let output = script.run(CallOptions::default()).unwrap();
+    assert_eq!(
+        json(&output.value),
+        serde_json::json!(["ab", "", "bdfe", "abe", "K", null, "a//b/e", "<>"])
+    );
+}
+
+#[test]
 fn unicode_flags_raw_bytes_and_offsets_use_re2_rules() {
     let script = Engine::new()
         .compile(
