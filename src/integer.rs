@@ -716,15 +716,14 @@ pub(crate) fn binary(ctx: &mut CallContext, op: &str, a: &Value, b: &Value) -> R
     }
 }
 
+const FLOAT_DIGITS: i64 = f64::MANTISSA_DIGITS as i64;
+const FLOAT_MIN_EXP: i64 = f64::MIN_EXP as i64;
+
 /// Divides two integers to the float nearest their exact quotient, rounding
 /// half to even, as `/` does (ADR-008). A zero divisor raises
 /// `ZeroDivisionError` and a quotient beyond the float range raises; one
 /// too small for a float is zero.
 pub(crate) fn true_divide(ctx: &mut CallContext, a: &Value, b: &Value) -> Result<Value> {
-    // The binary exponent range and precision of a float.
-    const MIN_EXP: i64 = -1021;
-    const MAX_EXP: i64 = 1024;
-    const DIGITS: i64 = 53;
     let (an, am) = parts(a)?;
     let (bn, bm) = parts(b)?;
     if bm.len() == 0 {
@@ -737,7 +736,7 @@ pub(crate) fn true_divide(ctx: &mut CallContext, a: &Value, b: &Value) -> Result
     }
     let (a_bits, b_bits) = (to_i64(am.bits()), to_i64(bm.bits()));
     // Both operands are exact floats, so one float division rounds correctly.
-    if a_bits <= DIGITS && b_bits <= DIGITS {
+    if a_bits <= FLOAT_DIGITS && b_bits <= FLOAT_DIGITS {
         return Ok(signed(am.window(0) as f64 / bm.window(0) as f64));
     }
     let overflow = || {
@@ -747,46 +746,76 @@ pub(crate) fn true_divide(ctx: &mut CallContext, a: &Value, b: &Value) -> Result
         )
     };
     let diff = a_bits - b_bits;
-    if diff > MAX_EXP {
+    if diff > i64::from(f64::MAX_EXP) {
         return Err(overflow());
     }
-    if diff < MIN_EXP - DIGITS - 1 {
+    if diff < FLOAT_MIN_EXP - FLOAT_DIGITS - 1 {
         return Ok(signed(0.0));
     }
-    // Scale the dividend so the integer quotient keeps two or three bits
-    // beyond the float's precision, or its subnormal precision, and note
-    // whether anything the scaling or the division drops is nonzero.
-    let shift = diff.max(MIN_EXP) - DIGITS - 2;
-    let (scaled, mut inexact) = if shift <= 0 {
-        (shift_left(ctx, am, to_usize(-shift))?, false)
-    } else {
-        shift_right(ctx, am, to_usize(shift))?
+    // Keep two or three extra bits beyond the normal or subnormal precision.
+    let shift = diff.max(FLOAT_MIN_EXP) - FLOAT_DIGITS - 2;
+    let rounded = match bounded_quotient(am, bm, diff, shift) {
+        Some(rounded) => rounded,
+        None => exact_quotient(ctx, am, bm, shift)?,
     };
-    let (mut quotient, remainder) = divide(ctx, Magnitude::Words(&scaled.data), bm)?;
-    // Division can leave a high zero word, which must not count toward precision.
-    trim(ctx, &mut quotient.data)?;
-    inexact |= remainder.data.iter().any(|&word| word != 0);
-    let quotient = Magnitude::Words(&quotient.data);
-    let quotient_bits = to_i64(quotient.bits());
-    let extra = quotient_bits.max(MIN_EXP - shift) - DIGITS;
-    let mask = 1u64 << (extra - 1);
-    let mut low = quotient.window(0) | u64::from(inexact);
-    if low & mask != 0 && low & (3 * mask - 1) != 0 {
-        low += mask;
-    }
-    low &= !(2 * mask - 1);
-    // At most 54 significant bits remain, so the conversion is exact.
-    let value = low as f64;
-    if shift + quotient_bits >= MAX_EXP
-        && (shift + quotient_bits > MAX_EXP || value == power_of_two(quotient_bits))
-    {
+    let bits = i64::from(u64::BITS - rounded.leading_zeros());
+    if shift + bits > i64::from(f64::MAX_EXP) {
         return Err(overflow());
     }
     // Two exact steps, since 2^shift alone may not be a normal float.
     let half = shift / 2;
     Ok(signed(
-        value * power_of_two(half) * power_of_two(shift - half),
+        rounded as f64 * power_of_two(half) * power_of_two(shift - half),
     ))
+}
+
+/// Bound each normalized magnitude between its top 64 bits and that prefix
+/// plus one. Rounding is monotone, so agreement at both ends proves the
+/// result even if the discarded words put the quotient near a midpoint.
+fn bounded_quotient(am: Magnitude<'_>, bm: Magnitude<'_>, diff: i64, shift: i64) -> Option<u64> {
+    let prefix = |m: Magnitude<'_>| {
+        let bits = m.bits();
+        u128::from(m.window(bits.saturating_sub(64))) << 64usize.saturating_sub(bits)
+    };
+    let (a, b) = (prefix(am), prefix(bm));
+    let endpoint = |n: u128, d: u128| {
+        // diff - shift is at most 55, so even (2^64 << 55) fits.
+        let scaled = n << (diff - shift);
+        let whole = u64::try_from(scaled / d).ok()?;
+        Some(round_quotient(whole, !scaled.is_multiple_of(d), shift))
+    };
+    let lower = endpoint(a, b + 1)?;
+    let upper = endpoint(a + 1, b)?;
+    (lower == upper).then_some(lower)
+}
+
+fn exact_quotient(
+    ctx: &mut CallContext,
+    am: Magnitude<'_>,
+    bm: Magnitude<'_>,
+    shift: i64,
+) -> Result<u64> {
+    let (scaled, mut inexact) = if shift <= 0 {
+        (shift_left(ctx, am, to_usize(-shift))?, false)
+    } else {
+        shift_right(ctx, am, to_usize(shift))?
+    };
+    let (quotient, remainder) = divide(ctx, Magnitude::Words(&scaled.data), bm)?;
+    inexact |= remainder.data.iter().any(|&word| word != 0);
+    let whole = Magnitude::Words(&quotient.data).window(0);
+    Ok(round_quotient(whole, inexact, shift))
+}
+
+/// Round a scaled quotient to nearest, breaking exact ties toward even.
+fn round_quotient(whole: u64, inexact: bool, shift: i64) -> u64 {
+    let bits = i64::from(u64::BITS - whole.leading_zeros());
+    let extra = bits.max(FLOAT_MIN_EXP - shift) - FLOAT_DIGITS;
+    let mask = 1u64 << (extra - 1);
+    let mut low = whole | u64::from(inexact);
+    if low & mask != 0 && low & (3 * mask - 1) != 0 {
+        low += mask;
+    }
+    low & !(2 * mask - 1)
 }
 
 /// 2^`exponent`, for an exponent of a normal float.
@@ -1131,6 +1160,68 @@ mod tests {
         assert_eq!(quotient.data, [1]);
         assert_eq!(remainder.data, [1]);
         assert_eq!(ctx.stats().steps, 266);
+    }
+
+    #[test]
+    fn quotient_bounds_agree_with_long_division_across_word_and_exponent_boundaries() {
+        let mut ctx = unlimited_context();
+        let mut words = Words(0x1b72_d239_ef09_4375);
+        for a_len in [1, 2, 3, 4, 32, 33, 34, 35, 64] {
+            for b_len in [1, 2, 3, 4, 32, 33, 34, 35, 64] {
+                for _ in 0..32 {
+                    let (a, b) = (words.take(a_len), words.take(b_len));
+                    let (am, bm) = (Magnitude::Words(&a), Magnitude::Words(&b));
+                    let diff = to_i64(am.bits()) - to_i64(bm.bits());
+                    if !(-1075..=1024).contains(&diff) {
+                        continue;
+                    }
+                    let shift = diff.max(FLOAT_MIN_EXP) - FLOAT_DIGITS - 2;
+                    if let Some(fast) = bounded_quotient(am, bm, diff, shift) {
+                        assert_eq!(fast, exact_quotient(&mut ctx, am, bm, shift).unwrap());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn quotient_bounds_defer_halfway_and_ambiguous_low_bits_to_long_division() {
+        let mut ctx = unlimited_context();
+        let unit = power(&mut ctx, &Value::int(2), &Value::int(256)).unwrap();
+        // Keep the midpoint and both immediate neighbours in the same prefix.
+        let unit = binary(&mut ctx, "+", &unit, &Value::int(1)).unwrap();
+        let denominator = binary(&mut ctx, "*", &Value::int(1 << 53), &unit).unwrap();
+        let bm = parts(&denominator).unwrap().1;
+        // The two midpoints surrounding the first odd significand above 1.
+        for odd in [1, 3] {
+            let midpoint = binary(&mut ctx, "*", &Value::int((1 << 53) + odd), &unit).unwrap();
+            let visible = binary(&mut ctx, "//", &unit, &Value::int(64)).unwrap();
+            for (delta, resolved) in [
+                (Value::int(0), false),
+                (Value::int(1), false),
+                (visible, true),
+            ] {
+                for op in ["+", "-"] {
+                    let numerator = binary(&mut ctx, op, &midpoint, &delta).unwrap();
+                    let am = parts(&numerator).unwrap().1;
+                    let exact = exact_quotient(&mut ctx, am, bm, -55).unwrap();
+                    let fast = bounded_quotient(am, bm, 0, -55);
+                    assert_eq!(fast, resolved.then_some(exact));
+                    let result = true_divide(&mut ctx, &numerator, &denominator).unwrap();
+                    assert_eq!(result.as_float(), Some(exact as f64 * power_of_two(-55)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exact_integer_ratios_need_no_division_scratch() {
+        let mut ctx = unlimited_context();
+        let denominator = big(vec![u32::MAX; 8192]);
+        let numerator = binary(&mut ctx, "*", &denominator, &Value::int(-3)).unwrap();
+        ctx.options.limits.memory_bytes = Some(ctx.memory_used());
+        let ratio = true_divide(&mut ctx, &numerator, &denominator).unwrap();
+        assert_eq!(ratio.as_float(), Some(-3.0));
     }
 
     #[test]
