@@ -164,11 +164,17 @@ impl Mutation {
     pub fn apply(
         self,
         ctx: &mut CallContext,
-        receiver: Value,
+        receiver: &mut Value,
         result: Value,
-    ) -> Result<(Value, Value)> {
+    ) -> Result<Value> {
         match self {
-            Self::Replace(value) => Ok((value, result)),
+            Self::Replace(value) => {
+                if value.depth() > ctx.depth_limit() {
+                    return ctx.guard(ErrorKind::Recursion, "value nesting too deep");
+                }
+                ctx.replace_value(receiver, value);
+                Ok(result)
+            }
             Self::DeleteKeys(mut keys) => {
                 // Resolve every key once against the hash as it stands after
                 // the block ran, then compact, shrink, recompute depth and
@@ -177,7 +183,7 @@ impl Mutation {
                 // key, which makes a bulk `delete_if` quadratic in the hash
                 // size. A key the block already removed resolves to none and
                 // is skipped, as `delete_hash` would skip it.
-                let Kind::Hash(mut hash) = receiver.0 else {
+                let Kind::Hash(hash) = &mut receiver.0 else {
                     return Err(crate::checked::internal("hash mutation requires a hash"));
                 };
                 // Reserve nothing up front: a block that removed many of its
@@ -196,11 +202,12 @@ impl Mutation {
                 // carry the empty buffer's reservation through the hash copy,
                 // the position bitmap and the index rebuild.
                 drop(keys);
-                if !indices.data.is_empty() {
-                    Hash::make_mut(ctx, &mut hash)?.remove_keys(ctx, indices)?;
+                if !indices.data.is_empty()
+                    && let Some(old) = Hash::remove_keys_preserving(ctx, hash, indices)?
+                {
+                    ctx.depth_drop_backup = Some(Value(Kind::Hash(old)));
                 }
-                let updated = Value(Kind::Hash(hash));
-                Ok((updated.clone(), updated))
+                Ok(receiver.clone())
             }
         }
     }

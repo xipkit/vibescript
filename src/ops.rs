@@ -899,21 +899,21 @@ pub(crate) fn normalized(index: i64, len: usize) -> Option<usize> {
 
 pub(crate) fn set_index(
     ctx: &mut CallContext,
-    root: Value,
+    root: &mut Value,
     key: Value,
     value: Value,
-) -> Result<Value> {
+) -> Result<()> {
     write_index(ctx, root, key, value, None)
 }
 
 /// Restores a detached slot using the depth it had before the update.
 pub(crate) fn write_index(
     ctx: &mut CallContext,
-    root: Value,
+    root: &mut Value,
     key: Value,
     value: Value,
     detached_depth: Option<usize>,
-) -> Result<Value> {
+) -> Result<()> {
     match &root.0 {
         Kind::Array(h) => {
             let n = normalized(index_selector(&key)?, h.buffer.data.len())
@@ -928,7 +928,7 @@ pub(crate) fn write_index(
             key.hash_key()?;
             root.set_hash_index(ctx, key, value, detached_depth)
         }
-        _ => Err(cannot_index(&root)),
+        _ => Err(cannot_index(root)),
     }
 }
 
@@ -1016,7 +1016,8 @@ pub(crate) fn method(
     match method {
         Dup | ToString => Err(crate::checked::internal("member was not dispatched")),
         Prepend | Pop | Shift | Delete | Insert | Clear | Fill | Replace => {
-            crate::mutate::call(ctx, method, name, value, args).map(|(_, result)| result)
+            let mut value = value;
+            crate::mutate::call(ctx, method, name, &mut value, args)
         }
         Empty => {
             member_arity(&value, name, args)?;

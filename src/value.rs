@@ -83,7 +83,7 @@ impl<T: Element> Heap<T> {
         depth: usize,
         at_max: usize,
     ) -> Result<Arc<Self>> {
-        if depth > MAX_VALUE_DEPTH {
+        if depth > ctx.depth_limit() {
             return ctx.guard(ErrorKind::Recursion, "value nesting too deep");
         }
         let mut buffer = buffer.into_container();
@@ -108,21 +108,89 @@ impl<T: Element> Heap<T> {
 }
 
 impl<T: Element + Clone> Heap<T> {
-    fn make_mut<'a>(
-        ctx: &mut CallContext,
-        heap: &'a mut Arc<Self>,
-        capacity: usize,
-    ) -> Result<&'a mut Self> {
-        if Arc::get_mut(heap).is_none() {
-            *heap = heap.copy_with_capacity(ctx, capacity)?;
-        }
-        Ok(Arc::get_mut(heap).ok_or(crate::checked::violation("array must be uniquely owned"))?)
-    }
-
     fn copy_with_capacity(&self, ctx: &mut CallContext, capacity: usize) -> Result<Arc<Self>> {
         let mut buffer = Buffer::with_capacity(ctx, capacity)?;
         buffer.extend(ctx, &self.buffer.data)?;
         Self::new(ctx, buffer, usize::from(self.depth), self.at_max as usize)
+    }
+}
+
+impl Heap<Value> {
+    pub(crate) fn may_need_depth_rescan(&self, child_depth: usize) -> bool {
+        let heap_depth = usize::from(self.depth);
+        child_depth + 1 == heap_depth && !can_decrement_depth_count(self.at_max as usize)
+    }
+
+    pub(crate) fn needs_depth_rescan(
+        &self,
+        old_child_depth: usize,
+        new_child_depth: usize,
+    ) -> bool {
+        let old = old_child_depth + 1;
+        let new = new_child_depth + 1;
+        let heap_depth = usize::from(self.depth);
+        old == heap_depth
+            && heap_depth > 1
+            && new < heap_depth
+            && !can_decrement_depth_count(self.at_max as usize)
+    }
+
+    pub(crate) fn rescan_depth_without(
+        &self,
+        ctx: &mut CallContext,
+        skip: usize,
+    ) -> Result<(usize, usize)> {
+        let mut walked = 1;
+        let mut count = 0;
+        for (i, item) in self.buffer.data.iter().enumerate() {
+            ctx.charge(1)?;
+            if i != skip {
+                let child = item.depth() + 1;
+                if child > walked {
+                    walked = child;
+                    count = 1;
+                } else if child == walked && walked > 1 {
+                    count += 1;
+                }
+            }
+        }
+        Ok((walked, count))
+    }
+
+    pub(crate) fn write_detached(
+        &mut self,
+        slot: usize,
+        value: Value,
+        old_child_depth: usize,
+        rescanned: Option<(usize, usize)>,
+    ) -> crate::checked::Access<()> {
+        let (depth, at_max) = if let Some((walked, count)) = rescanned {
+            let new = value.depth() + 1;
+            let depth = walked.max(new);
+            let at_max = if depth == walked {
+                count + usize::from(new == walked && walked > 1)
+            } else {
+                1
+            };
+            (depth, at_max)
+        } else {
+            let old = old_child_depth + 1;
+            let new = value.depth() + 1;
+            let heap_depth = usize::from(self.depth);
+            let depth = heap_depth.max(new);
+            let mut at_max = self.at_max as usize;
+            if new > heap_depth {
+                at_max = 1;
+            } else if old == heap_depth && heap_depth > 1 && new < heap_depth {
+                at_max -= 1;
+            } else if new == depth && depth > 1 && old != depth {
+                at_max += 1;
+            }
+            (depth, at_max)
+        };
+        *self.buffer.at_mut(slot)? = value;
+        (self.depth, self.at_max) = pack_depth_count(depth, at_max);
+        Ok(())
     }
 }
 
@@ -623,17 +691,19 @@ impl Value {
         Ok(Self(Kind::Hash(hash.into_arc(ctx)?)))
     }
     pub(crate) fn set_hash_index(
-        self,
+        &mut self,
         ctx: &mut CallContext,
         key: Value,
         value: Value,
         detached_depth: Option<usize>,
-    ) -> Result<Self> {
-        let Kind::Hash(mut hash) = self.0 else {
+    ) -> Result<()> {
+        let Kind::Hash(hash) = &mut self.0 else {
             return Err(Error::new(ErrorKind::Type, "expected hash"));
         };
-        Hash::make_mut(ctx, &mut hash)?.write(ctx, key, value, detached_depth)?;
-        Ok(Self(Kind::Hash(hash)))
+        if let Some(old) = Hash::write_preserving(ctx, hash, key, value, detached_depth)? {
+            ctx.depth_drop_backup = Some(Self(Kind::Hash(old)));
+        }
+        Ok(())
     }
     pub(crate) fn push(mut self, ctx: &mut CallContext, values: &[Value]) -> Result<Self> {
         self.extend_array(ctx, values)?;
@@ -643,13 +713,12 @@ impl Value {
     /// Appends at the end of a loop body, limiting speculative growth to
     /// one additional slot per remaining iteration.
     pub(crate) fn push_loop(
-        mut self,
+        &mut self,
         ctx: &mut CallContext,
         values: &[Value],
         remaining: usize,
-    ) -> Result<Self> {
-        self.push_capacity(ctx, values, remaining)?;
-        Ok(self)
+    ) -> Result<()> {
+        self.push_capacity(ctx, values, remaining)
     }
 
     /// Extends an array, preserving its contents if metering interrupts the append.
@@ -678,7 +747,7 @@ impl Value {
                 at_max += 1;
             }
         }
-        if depth > MAX_VALUE_DEPTH {
+        if depth > ctx.depth_limit() {
             return ctx.guard(ErrorKind::Recursion, "value nesting too deep");
         }
         if !values.is_empty() {
@@ -724,31 +793,28 @@ impl Value {
         Ok(())
     }
     pub(crate) fn keep_array_range(
-        self,
+        &mut self,
         ctx: &mut CallContext,
         start: usize,
         end: usize,
-    ) -> Result<Self> {
-        let Kind::Array(mut heap) = self.0 else {
+    ) -> Result<()> {
+        let Kind::Array(heap) = &mut self.0 else {
             return Err(crate::checked::internal("array slicing requires an array"));
         };
         let length = end - start;
         if start == 0 && end == heap.buffer.data.len() {
-            return Ok(Self(Kind::Array(heap)));
+            return Ok(());
         }
-        if length == 0
-            || length < heap.buffer.data.capacity() / 4
-            || Arc::get_mut(&mut heap).is_none()
-        {
+        if length == 0 || length < heap.buffer.data.capacity() / 4 || Arc::get_mut(heap).is_none() {
             let mut buffer = Buffer::with_capacity(ctx, length)?;
             buffer.extend(ctx, heap.buffer.span(start, end)?)?;
-            return Self::from_array(ctx, buffer);
+            let updated = Self::from_array(ctx, buffer)?;
+            ctx.replace_value(self, updated);
+            return Ok(());
         }
-        let writable = Arc::get_mut(&mut heap).ok_or(crate::checked::violation(
-            "array slice must be uniquely owned",
-        ))?;
-        let heap_depth = usize::from(writable.depth);
-        let mut at_max = writable.at_max as usize;
+        let len = heap.buffer.data.len();
+        let heap_depth = usize::from(heap.depth);
+        let mut at_max = heap.at_max as usize;
         let mut needs_rescan = false;
         let mut remove_depth = |child_depth: usize| {
             if heap_depth > 1 && child_depth + 1 == heap_depth {
@@ -759,52 +825,66 @@ impl Value {
                 }
             }
         };
+        for item in heap.buffer.span(0, start)? {
+            remove_depth(item.depth());
+        }
+        for item in heap.buffer.span(end, len)? {
+            remove_depth(item.depth());
+        }
         if start != 0 {
-            for i in 0..length {
+            for _ in 0..length {
                 ctx.charge(1)?;
-                let moved = std::mem::take(writable.buffer.at_mut(start + i)?);
-                let overwritten = std::mem::replace(writable.buffer.at_mut(i)?, moved);
-                if i < start {
-                    remove_depth(overwritten.depth());
-                }
             }
         }
-        while writable.buffer.data.len() > length {
+        for _ in 0..(len - length) {
             ctx.charge(1)?;
-            let idx = writable.buffer.data.len() - 1;
-            if let Some(popped) = writable.buffer.data.pop()
-                && (idx < start || idx >= end)
-            {
-                remove_depth(popped.depth());
-            }
         }
-        if needs_rescan {
-            let (depth, count) = depth_count(ctx, &writable.buffer.data)?;
-            (writable.depth, writable.at_max) = pack_depth_count(depth, count);
-        } else if heap_depth > 1 {
-            (writable.depth, writable.at_max) = pack_depth_count(heap_depth, at_max);
+        let (new_depth, new_at_max) = if needs_rescan {
+            depth_count(ctx, heap.buffer.span(start, end)?)?
+        } else {
+            (heap_depth, at_max)
+        };
+        if ctx.preserve_on_depth_drop() && new_depth < heap_depth {
+            let mut buffer = Buffer::with_capacity(ctx, length)?;
+            buffer.extend(ctx, heap.buffer.span(start, end)?)?;
+            let updated = Self::from_array(ctx, buffer)?;
+            ctx.replace_value(self, updated);
+            return Ok(());
+        }
+        let writable = Arc::get_mut(heap).ok_or(crate::checked::violation(
+            "array slice must be uniquely owned",
+        ))?;
+        writable.buffer.data.truncate(end);
+        if start != 0 {
+            writable.buffer.data.drain(..start);
+        }
+        if needs_rescan || heap_depth > 1 {
+            (writable.depth, writable.at_max) = pack_depth_count(new_depth, new_at_max);
         }
         ctx.grown_arrays |= length < writable.buffer.data.capacity() / 2;
-        Ok(Self(Kind::Array(heap)))
+        Ok(())
     }
-    pub(crate) fn delete_hash(self, ctx: &mut CallContext, key: &Value) -> Result<(Self, Self)> {
-        let Kind::Hash(mut hash) = self.0 else {
+    pub(crate) fn delete_hash(&mut self, ctx: &mut CallContext, key: &Value) -> Result<Self> {
+        let Kind::Hash(hash) = &mut self.0 else {
             return Err(crate::checked::internal("hash deletion requires a hash"));
         };
         let Some(index) = hash.find(ctx, key.require_bytes()?)? else {
-            return Ok((Self(Kind::Hash(hash)), Self::nil()));
+            return Ok(Self::nil());
         };
-        let removed = Hash::make_mut(ctx, &mut hash)?.remove(ctx, index)?;
-        Ok((Self(Kind::Hash(hash)), removed))
+        let (removed, old) = Hash::remove_preserving(ctx, hash, index)?;
+        if let Some(old) = old {
+            ctx.depth_drop_backup = Some(Self(Kind::Hash(old)));
+        }
+        Ok(removed)
     }
     pub(crate) fn set_array_index(
-        self,
+        &mut self,
         ctx: &mut CallContext,
         index: usize,
         value: Value,
         detached_depth: Option<usize>,
-    ) -> Result<Self> {
-        let Kind::Array(mut heap) = self.0 else {
+    ) -> Result<()> {
+        let Kind::Array(heap) = &mut self.0 else {
             return Err(Error::new(ErrorKind::Type, "expected array"));
         };
         let old = detached_depth.unwrap_or(heap.buffer.at(index)?.depth()) + 1;
@@ -823,23 +903,7 @@ impl Value {
             if can_decrement_depth_count(at_max) {
                 at_max -= 1;
             } else {
-                let (walked, count) = {
-                    let mut walked = 1;
-                    let mut count = 0;
-                    for (i, item) in heap.buffer.data.iter().enumerate() {
-                        ctx.charge(1)?;
-                        if i != index {
-                            let child = item.depth() + 1;
-                            if child > walked {
-                                walked = child;
-                                count = 1;
-                            } else if child == walked && walked > 1 {
-                                count += 1;
-                            }
-                        }
-                    }
-                    (walked, count)
-                };
+                let (walked, count) = heap.rescan_depth_without(ctx, index)?;
                 depth = walked.max(new);
                 at_max = if depth == walked {
                     count + usize::from(new == walked && walked > 1)
@@ -852,14 +916,23 @@ impl Value {
             // one there.
             at_max += 1;
         }
-        if depth > MAX_VALUE_DEPTH {
+        if depth > ctx.depth_limit() {
             return ctx.guard(ErrorKind::Recursion, "value nesting too deep");
         }
         let len = heap.buffer.data.len();
-        let writable = Heap::make_mut(ctx, &mut heap, len)?;
+        if Arc::get_mut(heap).is_none() || (ctx.preserve_on_depth_drop() && depth < heap_depth) {
+            let mut buffer = Buffer::with_capacity(ctx, len)?;
+            buffer.extend(ctx, &heap.buffer.data)?;
+            *buffer.at_mut(index)? = value;
+            let updated = Self(Kind::Array(Heap::new(ctx, buffer, depth, at_max)?));
+            ctx.replace_value(self, updated);
+            return Ok(());
+        }
+        let writable =
+            Arc::get_mut(heap).ok_or(crate::checked::violation("array must be uniquely owned"))?;
         *writable.buffer.at_mut(index)? = value;
         (writable.depth, writable.at_max) = pack_depth_count(depth, at_max);
-        Ok(Self(Kind::Array(heap)))
+        Ok(())
     }
     /// Returns a container's address when more owners than the source and
     /// the walk's own handles exist. The source must stay live for the walk.
@@ -1083,10 +1156,10 @@ mod tests {
         // push_loop still caps speculative growth by remaining iterations under a limit.
         let mut ctx = CallContext::new(CallOptions::default());
         let initial = vec![Value::int(1); 100];
-        let items = ctx.array(&initial).unwrap();
+        let mut items = ctx.array(&initial).unwrap();
         ctx.options.limits.memory_bytes =
             Some(Heap::<Value>::header_bytes() + 260 * size_of::<Value>());
-        let items = items.push_loop(&mut ctx, &[Value::int(2)], 4).unwrap();
+        items.push_loop(&mut ctx, &[Value::int(2)], 4).unwrap();
         let Kind::Array(heap) = &items.0 else {
             panic!("expected array");
         };
@@ -1148,15 +1221,15 @@ mod tests {
         while items.as_array().unwrap().len() > 32 {
             items = items.push(&mut ctx, &[Value::int(0)]).unwrap();
             let len = items.as_array().unwrap().len();
-            items = items.keep_array_range(&mut ctx, 0, len - 1).unwrap();
+            items.keep_array_range(&mut ctx, 0, len - 1).unwrap();
             let len = items.as_array().unwrap().len();
-            items = items.keep_array_range(&mut ctx, 0, len - 1).unwrap();
+            items.keep_array_range(&mut ctx, 0, len - 1).unwrap();
             assert_eq!(items.as_array().unwrap().as_ptr(), ptr_after_grow);
         }
         assert_eq!(items.as_array().unwrap().len(), 32);
 
         // One more pop crosses len < cap / 4 (31 < 32) and shrinks to exact length.
-        items = items.keep_array_range(&mut ctx, 0, 31).unwrap();
+        items.keep_array_range(&mut ctx, 0, 31).unwrap();
         let Kind::Array(heap) = &items.0 else {
             panic!("expected array");
         };
@@ -1171,7 +1244,7 @@ mod tests {
         let initial: Vec<Value> = (0..16).map(Value::int).collect();
         let mut items = ctx.array(&initial).unwrap();
         assert!(!ctx.grown_arrays);
-        items = items.keep_array_range(&mut ctx, 0, 6).unwrap();
+        items.keep_array_range(&mut ctx, 0, 6).unwrap();
         assert!(ctx.grown_arrays);
         items.shrink_grown_buffers(&ctx);
         assert_eq!(

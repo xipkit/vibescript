@@ -418,3 +418,140 @@ m.state
         }
     }
 }
+
+#[test]
+fn same_frame_rescue_and_ensure_preserve_flat_and_nested_locals_on_errors() {
+    // Same-frame locals with >= 32 elements (triggering in-place CoW and Hop::detach
+    // on nested paths) preserve exact container state across rescue and ensure on
+    // runtime errors, block exceptions, and depth-limit (LimitError) unwinds.
+    let expected_32: Vec<i64> = (0..32).collect();
+    for (source, expected) in [
+        (
+            "def run -> array<int>\n  a = (0...32).to_a\n  begin\n    a.insert(-99, 1)\n  rescue\n    a\n  end\nend\nrun",
+            serde_json::json!(expected_32),
+        ),
+        (
+            "def run -> array<int>\n  a = (0...32).to_a\n  begin\n    a.pop(-1)\n  rescue\n    a\n  end\nend\nrun",
+            serde_json::json!(expected_32),
+        ),
+        (
+            "def run -> array<int>\n  a = (0...32).to_a\n  begin\n    a.shift(-1)\n  rescue\n    a\n  end\nend\nrun",
+            serde_json::json!(expected_32),
+        ),
+        (
+            "def run -> array<int>\n  a = (0...32).to_a\n  begin\n    a.delete_if { |v| raise \"stop\" if v == 16; v < 8 }\n  rescue\n    a\n  end\nend\nrun",
+            serde_json::json!(expected_32),
+        ),
+        (
+            "def run -> array<int>\n  h = { items: (0...32).to_a }\n  begin\n    h[\"items\"].insert(-99, 1)\n  rescue\n    h.fetch(\"items\")\n  end\nend\nrun",
+            serde_json::json!(expected_32),
+        ),
+        (
+            "def run -> array<int>\n  h = { items: (0...32).to_a }\n  begin\n    h[\"items\"][99] = 1\n    h.fetch(\"items\")\n  rescue\n    h.fetch(\"items\")\n  end\nend\nrun",
+            serde_json::json!(expected_32),
+        ),
+        (
+            "def run -> array<int>\n  h = { items: (0...32).to_a }\n  begin\n    h[\"items\"].delete_if { |v| raise \"stop\" if v == 16; v < 8 }\n  rescue\n    h.fetch(\"items\")\n  end\nend\nrun",
+            serde_json::json!(expected_32),
+        ),
+        (
+            "def run -> array<int>\n  outer = { inner: (0...32).to_a.to_h { |i| [\"k\" + i.to_s, i] } }\n  begin\n    outer[\"inner\"].delete_if { |_, v| raise \"stop\" if v == 16; v < 8 }\n  rescue\n    nil\n  end\n  [outer.fetch(\"inner\").keys.length, outer.fetch(\"inner\").fetch(\"k0\"), outer.fetch(\"inner\").fetch(\"k31\")]\nend\nrun",
+            serde_json::json!([32, 0, 31]),
+        ),
+        (
+            "def run -> array<int>\n  outer = { inner: (0...32).to_a.to_h { |i| [\"k\" + i.to_s, i] } }\n  begin\n    outer[\"inner\"][\"k0\"] = begin\n      raise \"stop\"\n    end\n  rescue\n    nil\n  end\n  [outer.fetch(\"inner\").keys.length, outer.fetch(\"inner\").fetch(\"k0\")]\nend\nrun",
+            serde_json::json!([32, 0]),
+        ),
+        (
+            "def run -> array<any>\n  nested_elems: array<any> = [[1]]\n  for i in 1...32\n    nested_elems.push(i)\n  end\n  outer = [nested_elems]\n  begin\n    outer[0].delete_if { |v| raise \"stop\" if v == 16; v != 16 }\n  rescue\n    nil\n  end\n  [outer.fetch(0).length, outer.fetch(0).fetch(0), outer.fetch(0).fetch(31)]\nend\nrun",
+            serde_json::json!([32, [1], 31]),
+        ),
+        (
+            "def run -> array<int>\n  outer = { a: (0...32).to_a, b: (0...32).to_a }\n  begin\n    outer[\"a\"][begin\n      outer[\"b\"].insert(-99, 1)\n      0\n    end] = 999\n  rescue\n    nil\n  end\n  [outer.fetch(\"a\").length, outer.fetch(\"a\").fetch(0), outer.fetch(\"b\").length, outer.fetch(\"b\").fetch(0)]\nend\nrun",
+            serde_json::json!([32, 0, 32, 0]),
+        ),
+        (
+            "def run -> array<int>\n  a = (0...32).to_a\n  begin\n    a[begin\n      a.insert(-99, 1)\n      0\n    end] = 999\n  rescue\n    nil\n  end\n  a\nend\nrun",
+            serde_json::json!(expected_32),
+        ),
+    ] {
+        assert_eq!(result(source), expected, "{source}");
+    }
+
+    // `begin..ensure` on both flat and nested Hop::detach paths observes the intact
+    // container when an error propagates.
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let captured = recorded.clone();
+    let mut engine = Engine::new();
+    engine.register("record_arr", move |_, args| {
+        let items = args[0].as_array().unwrap();
+        captured.lock().unwrap().push((
+            items.len(),
+            items.first().and_then(Value::as_int).unwrap(),
+            items.last().and_then(Value::as_int).unwrap(),
+        ));
+        Ok(Value::nil())
+    });
+    for source in [
+        "a = (0...32).to_a\nbegin\n  a.insert(-99, 1)\nensure\n  record_arr(a)\nend",
+        "h = { a: (0...32).to_a }\nbegin\n  h[\"a\"].insert(-99, 1)\nensure\n  record_arr(h.fetch(\"a\"))\nend",
+    ] {
+        let error = engine
+            .compile(source)
+            .unwrap()
+            .run(CallOptions::default())
+            .unwrap_err();
+        assert!(error.message.contains("insert"), "{source}: {error}");
+    }
+    assert_eq!(*recorded.lock().unwrap(), vec![(32, 0, 31), (32, 0, 31)]);
+
+    // Depth-limit (`LimitError`) on a nested `Hop::detach` leaf rejects before mutating
+    // the detached array in place and restores it into the parent container.
+    let mut deep = Value::int(1);
+    for _ in 0..9999 {
+        deep = Value::array(vec![deep]);
+    }
+    let mut engine = Engine::new();
+    engine.register("make_deep", move |ctx, _| ctx.import(&deep));
+    let output = engine
+        .compile(
+            r#"
+def run -> array<any>
+  a: array<array<any>> = [[1, 2, 3, 4, 5]]
+  d = make_deep()
+  msg = begin
+    a[0].push(d)
+    "ok"
+  rescue LimitError => e
+    e.message
+  end
+  [msg, a.fetch(0)]
+end
+run
+"#,
+        )
+        .unwrap()
+        .run(CallOptions::default())
+        .unwrap();
+    let encoded = stringify_json(&output.value, CallOptions::default()).unwrap();
+    let parsed: serde_json::Value =
+        serde_json::from_slice(encoded.value.as_bytes().unwrap()).unwrap();
+    assert_eq!(
+        parsed,
+        serde_json::json!(["value nesting too deep", [1, 2, 3, 4, 5]])
+    );
+
+    // Same-frame `begin..rescue` with flat depth >= 2 local inside pending assignment selector.
+    assert_eq!(
+        result(
+            "def run -> array<any>\n  a = [[1]]\n  b = [0]\n  begin\n    b[begin\n      a.clear\n      0\n    end] = 1\n  rescue\n    nil\n  end\n  a\nend\nrun"
+        ),
+        serde_json::json!([])
+    );
+    assert_eq!(
+        result(
+            "def run -> array<any>\n  a = [[1]]\n  b = [0]\n  begin\n    b[begin\n      a.delete_if { |v| raise \"stop\" if v[0] == 1; true }\n      0\n    end] = 1\n  rescue\n    nil\n  end\n  a\nend\nrun"
+        ),
+        serde_json::json!([[1]])
+    );
+}

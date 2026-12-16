@@ -328,8 +328,8 @@ fn invoke(
             |ctx, receiver| members::call_keywords(ctx, site, name, receiver, &args),
         )?
     } else {
-        let receiver = stack.pop()?;
-        members::call_keywords(ctx, site, name, receiver, &args)?.1
+        let mut receiver = stack.pop()?;
+        members::call_keywords(ctx, site, name, &mut receiver, &args)?
     };
     stack.push(ctx, value)?;
     Ok(())

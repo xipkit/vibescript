@@ -159,6 +159,30 @@ fn array_writes_grow_linearly(engine: &Engine) {
         "def build(n: int) -> array<int>\n out: array<int> = []\n for i in 1..n\n out << i\n end\n out\nend\ndef run(n: int) -> int\n begin\n build(n).sum\n rescue\n 0\n end\nend",
         |n| n * (n + 1) / 2,
     );
+    for body in [
+        "out: array<int> = []\n begin\n for i in 1..n\n out << i\n end\n rescue\n nil\n end\n out.sum",
+        "out: array<int> = []\n begin\n for i in 1..n\n out << i\n end\n ensure\n nil\n end\n out.sum",
+        r#"groups: hash<string, array<int>> = {"k":[]}
+           begin
+             for i in 1..n
+               groups["k"] << i
+             end
+           rescue
+             nil
+           end
+           groups.fetch("k").sum"#,
+        r#"groups: hash<string, array<array<int>>> = {"k":[[]]}
+           begin
+             for i in 1..n
+               groups["k"][0] << i
+             end
+           rescue
+             nil
+           end
+           groups.fetch("k").fetch(0).sum"#,
+    ] {
+        check_array_growth(engine, body);
+    }
     check_growth(
         engine,
         "def run(n: int) -> int\n (1..n).reduce(\"\") { |s, _| s += \"a\" }.length\nend",

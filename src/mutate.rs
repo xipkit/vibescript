@@ -18,9 +18,9 @@ pub(crate) fn call(
     ctx: &mut CallContext,
     method: Method,
     name: &str,
-    receiver: Value,
+    receiver: &mut Value,
     args: &[Value],
-) -> Result<(Value, Value)> {
+) -> Result<Value> {
     use Method::*;
     if matches!(&receiver.0, Kind::Hash(hash) if hash.tag.protected()) {
         let Kind::Hash(hash) = &receiver.0 else {
@@ -29,13 +29,12 @@ pub(crate) fn call(
         return Err(hash.tag.mutation_error(name));
     }
     if matches!(receiver.0, Kind::Bytes(_)) {
-        let result = string(ctx, method, &receiver, args)?;
-        return Ok((receiver, result));
+        return string(ctx, method, receiver, args);
     }
     match (&receiver.0, method) {
         (Kind::Array(_), Push) => {
-            let receiver = receiver.push(ctx, args)?;
-            Ok((receiver.clone(), receiver))
+            receiver.extend_array(ctx, args)?;
+            Ok(receiver.clone())
         }
         (Kind::Array(_), Pop | Shift) => remove_end(ctx, receiver, args, matches!(method, Shift)),
         (Kind::Array(array), Prepend | Insert) => {
@@ -49,7 +48,7 @@ pub(crate) fn call(
                     error.with_message("array.insert index must be integer".to_owned())
                 })?);
                 if args.len() == 1 {
-                    return Ok((receiver.clone(), receiver));
+                    return Ok(receiver.clone());
                 }
                 let at = if index < 0 {
                     index + array.buffer.data.len() as i128 + 1
@@ -66,7 +65,7 @@ pub(crate) fn call(
                 (size(ctx, at)?, values)
             };
             if values.is_empty() {
-                return Ok((receiver.clone(), receiver));
+                return Ok(receiver.clone());
             }
             let source = &array.buffer.data;
             let length = size(ctx, at.max(source.len()) as i128 + values.len() as i128)?;
@@ -80,14 +79,16 @@ pub(crate) fn call(
             out.extend(ctx, values)?;
             out.extend(ctx, after)?;
             let result = Value::from_array(ctx, out)?;
-            Ok((result.clone(), result))
+            ctx.replace_value(receiver, result.clone());
+            Ok(result)
         }
         (Kind::Array(_), Clear) => {
             if !args.is_empty() {
                 return Err(argument("array.clear does not take arguments"));
             }
             let value = Value::from_array(ctx, Buffer::empty())?;
-            Ok((value.clone(), value))
+            ctx.replace_value(receiver, value.clone());
+            Ok(value)
         }
         (Kind::Hash(original), Clear) => {
             if !args.is_empty() {
@@ -96,7 +97,8 @@ pub(crate) fn call(
             let mut hash = Hash::empty();
             hash.object = original.object;
             let value = Value::from_hash(ctx, hash)?;
-            Ok((value.clone(), value))
+            ctx.replace_value(receiver, value.clone());
+            Ok(value)
         }
         (Kind::Array(array), Delete) => {
             let [wanted] = args else {
@@ -115,9 +117,11 @@ pub(crate) fn call(
                 }
             }
             if let Some(removed) = removed {
-                Ok((Value::from_array(ctx, out)?, removed))
+                let updated = Value::from_array(ctx, out)?;
+                ctx.replace_value(receiver, updated);
+                Ok(removed)
             } else {
-                Ok((receiver, Value::nil()))
+                Ok(Value::nil())
             }
         }
         (Kind::Hash(_), Delete) => {
@@ -134,13 +138,17 @@ pub(crate) fn call(
             if !matches!(value.0, Kind::Hash(_)) {
                 return Err(argument("hash.replace expects a single hash argument"));
             }
+            if value.depth() > ctx.depth_limit() {
+                return ctx.guard(ErrorKind::Recursion, "value nesting too deep");
+            }
             let mut value = value.clone();
             if let Kind::Hash(hash) = &mut value.0
                 && hash.object != original.object
             {
                 Hash::make_mut(ctx, hash)?.object = original.object;
             }
-            Ok((value.clone(), value))
+            ctx.replace_value(receiver, value.clone());
+            Ok(value)
         }
         (Kind::Array(array), Fill) => {
             let Some((value, selectors)) = args.split_first() else {
@@ -149,7 +157,7 @@ pub(crate) fn call(
             let source = &array.buffer.data;
             let (start, end, length) = fill_span(ctx, selectors, source.len())?;
             if start == end && length == source.len() {
-                return Ok((receiver.clone(), receiver));
+                return Ok(receiver.clone());
             }
             let mut out = Buffer::empty();
             for i in 0..length {
@@ -162,7 +170,8 @@ pub(crate) fn call(
                 out.push(ctx, next)?;
             }
             let value = Value::from_array(ctx, out)?;
-            Ok((value.clone(), value))
+            ctx.replace_value(receiver, value.clone());
+            Ok(value)
         }
         _ => Err(Error::new(ErrorKind::Type, "unsupported mutating method")),
     }
@@ -170,10 +179,10 @@ pub(crate) fn call(
 
 fn remove_end(
     ctx: &mut CallContext,
-    receiver: Value,
+    receiver: &mut Value,
     args: &[Value],
     front: bool,
-) -> Result<(Value, Value)> {
+) -> Result<Value> {
     let member = if front { "array.shift" } else { "array.pop" };
     if args.len() > 1 {
         return Err(argument(&format!("{member} accepts at most one argument")));
@@ -207,7 +216,8 @@ fn remove_end(
             source.tail(end)?
         })?
     };
-    Ok((receiver.keep_array_range(ctx, start, end)?, removed))
+    receiver.keep_array_range(ctx, start, end)?;
+    Ok(removed)
 }
 
 /// The window `array.fill` overwrites, from its start and length or range
