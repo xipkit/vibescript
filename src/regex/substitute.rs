@@ -108,7 +108,7 @@ impl Location {
 
 struct Matcher {
     method: &'static str,
-    pattern: Value,
+    literal: Option<ops::LiteralSearch>,
     regex: Option<Arc<Regex>>,
     search: Option<Search>,
     cursor: Cursor,
@@ -137,7 +137,7 @@ impl Matcher {
         }
         Ok(Self {
             method: spec.method(),
-            pattern: spec.pattern.clone(),
+            literal: (!spec.regex).then(|| ops::LiteralSearch::new(spec.pattern.clone())),
             regex,
             search,
             cursor: Cursor::default(),
@@ -175,15 +175,18 @@ impl Matcher {
         if self.done {
             return Ok(None);
         }
-        let pattern = self.pattern.require_bytes()?;
-        let Some(found) = ops::find(ctx, text.tail(self.position)?, pattern, false)? else {
+        let literal = self
+            .literal
+            .as_mut()
+            .ok_or(violation("literal matcher must have a pattern"))?;
+        let Some(found) = literal.next(ctx, text.tail(self.position)?)? else {
             self.done = true;
             return Ok(None);
         };
-        let start = self.position + found;
-        let end = start + pattern.len();
+        let start = self.position + found.start;
+        let end = self.position + found.end;
         self.position = end;
-        if pattern.is_empty() {
+        if start == end {
             if end == text.len() {
                 self.done = true;
             } else {
