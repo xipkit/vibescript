@@ -1,4 +1,4 @@
-"""Verify that toolchain, MSRV and WASI tool pins stay aligned across Cargo manifests, local scripts, CI and README."""
+"""Verify that toolchain, MSRV, fuzz and WASI tool pins stay aligned across Cargo manifests, local scripts, CI and docs."""
 
 from __future__ import annotations
 
@@ -19,6 +19,17 @@ CARGO_MANIFESTS = (
 )
 _RUSTUP_TOOLCHAIN_RE = re.compile(
     r"^RUSTUP_TOOLCHAIN:\s*['\"]?([^'\"\s#]+)['\"]?\s*(?:#.*)?$"
+)
+_FUZZING_DOC_TOOLCHAIN_RE = re.compile(
+    r"""(?:\brustup[ \t]+toolchain[ \t]+install[ \t]+|\bRUSTUP_TOOLCHAIN=)['"]?(?!-)([^\s'"`;)&|]+)['"]?"""
+    r"""|\b(nightly-\d{4}-\d{2}-\d{2}(?:-[0-9A-Za-z_]+)*)\b"""
+)
+_FUZZING_DOC_CARGO_FUZZ_RE = re.compile(
+    r"""(?<![/\w-])cargo-fuzz(?![/\w-])(?:\\\n|[^\n;&|])*?--version(?:=|[ \t]+)['"]?([^\s'"`;)&|]+)['"]?"""
+    r"""|\bcargo[ \t]+install\b(?:\\\n|[^\n;&|])*?--version(?:=|[ \t]+)['"]?([^\s'"`;)&|]+)['"]?(?:\\\n|[^\n;&|])*?(?<![/\w-])cargo-fuzz(?![/\w-])"""
+    r"""|(?<![/\w-])cargo-fuzz@['"]?([^\s'"`;)&|]+)['"]?"""
+    r"""|\bCARGO_FUZZ_VERSION=['"]?([^\s'"`;)&|]+)['"]?"""
+    r"""|(?<![/\w-])cargo-fuzz`?(?:[ \t]+|[ \t]*\n[ \t]*)(?:version(?:[ \t]+|[ \t]*\n[ \t]*))?v?(\d+(?:\.\d+)+(?:-[0-9A-Za-z.-]+)?)\b"""
 )
 
 
@@ -81,8 +92,34 @@ def ci_rust_toolchain(text: str, source: str = "ci.yml") -> str:
     return matches[0]
 
 
-def job_rust_toolchain(text: str, job: str, source: str = "workflow") -> str:
-    """Extract jobs.<job>.env.RUSTUP_TOOLCHAIN from a workflow file."""
+def _parse_yaml_scalar(raw: str, label: str) -> str:
+    value = raw.strip()
+    if not value:
+        raise AssertionError(f"empty {label}")
+    if value[0] == "'":
+        match = re.match(r"^'((?:[^']|'')*)'\s*(?:#.*)?$", value)
+        if not match:
+            raise AssertionError(f"malformed single-quoted {label}: {raw!r}")
+        unquoted = match.group(1).replace("''", "'")
+        if not unquoted:
+            raise AssertionError(f"empty {label}")
+        return unquoted
+    if value[0] == '"':
+        match = re.match(r'^"((?:[^"\\]|\\.)*)"\s*(?:#.*)?$', value)
+        if not match:
+            raise AssertionError(f"malformed double-quoted {label}: {raw!r}")
+        unquoted = match.group(1)
+        if not unquoted:
+            raise AssertionError(f"empty {label}")
+        return unquoted
+    uncommented = re.sub(r"(?:^|\s+)#.*$", "", value).strip()
+    if not uncommented:
+        raise AssertionError(f"empty {label}")
+    return uncommented
+
+
+def job_env(text: str, job: str, key: str, source: str = "workflow") -> str:
+    """Extract jobs.<job>.env.<key> from a workflow file."""
     in_jobs = False
     job_indent: int | None = None
     in_job = False
@@ -90,6 +127,7 @@ def job_rust_toolchain(text: str, job: str, source: str = "workflow") -> str:
     in_job_env = False
     env_key_indent: int | None = None
     job_re = re.compile(rf"^{re.escape(job)}:\s*(?:#.*)?$")
+    key_re = re.compile(rf"^{re.escape(key)}:(?:\s+(.*))?$")
     matches: list[str] = []
     for line in text.splitlines():
         stripped = line.lstrip()
@@ -127,40 +165,24 @@ def job_rust_toolchain(text: str, job: str, source: str = "workflow") -> str:
         if env_key_indent is None:
             env_key_indent = indent
         if indent == env_key_indent:
-            match = _RUSTUP_TOOLCHAIN_RE.match(stripped)
+            match = key_re.match(stripped)
             if match:
-                matches.append(match.group(1))
+                matches.append(
+                    _parse_yaml_scalar(
+                        match.group(1) or "",
+                        f"jobs.{job}.env.{key} in {source}",
+                    )
+                )
     if len(matches) != 1:
         raise AssertionError(
-            f"expected exactly one jobs.{job}.env.RUSTUP_TOOLCHAIN in {source}, found {matches!r}"
+            f"expected exactly one jobs.{job}.env.{key} in {source}, found {matches!r}"
         )
     return matches[0]
 
 
-def _parse_yaml_scalar(raw: str, label: str) -> str:
-    value = raw.strip()
-    if not value:
-        raise AssertionError(f"empty {label}")
-    if value[0] == "'":
-        match = re.match(r"^'((?:[^']|'')*)'\s*(?:#.*)?$", value)
-        if not match:
-            raise AssertionError(f"malformed single-quoted {label}: {raw!r}")
-        unquoted = match.group(1).replace("''", "'")
-        if not unquoted:
-            raise AssertionError(f"empty {label}")
-        return unquoted
-    if value[0] == '"':
-        match = re.match(r'^"((?:[^"\\]|\\.)*)"\s*(?:#.*)?$', value)
-        if not match:
-            raise AssertionError(f"malformed double-quoted {label}: {raw!r}")
-        unquoted = match.group(1)
-        if not unquoted:
-            raise AssertionError(f"empty {label}")
-        return unquoted
-    uncommented = re.sub(r"(?:^|\s+)#.*$", "", value).strip()
-    if not uncommented:
-        raise AssertionError(f"empty {label}")
-    return uncommented
+def job_rust_toolchain(text: str, job: str, source: str = "workflow") -> str:
+    """Extract jobs.<job>.env.RUSTUP_TOOLCHAIN from a workflow file."""
+    return job_env(text, job, "RUSTUP_TOOLCHAIN", source)
 
 
 def job_name(text: str, job: str, source: str = "workflow") -> str:
@@ -335,6 +357,32 @@ def readme_additional_ci_rust_versions(text: str) -> list[str]:
     return _markdown_rust_versions(subsection)
 
 
+def fuzzing_doc_nightly_toolchains(
+    text: str, source: str = "docs/fuzzing.md"
+) -> list[str]:
+    """Extract every nightly toolchain pin named in docs/fuzzing.md."""
+    matches = [
+        next(group for group in match.groups() if group is not None)
+        for match in _FUZZING_DOC_TOOLCHAIN_RE.finditer(text)
+    ]
+    if not matches:
+        raise AssertionError(f"expected at least one nightly toolchain pin in {source}")
+    return matches
+
+
+def fuzzing_doc_cargo_fuzz_versions(
+    text: str, source: str = "docs/fuzzing.md"
+) -> list[str]:
+    """Extract every cargo-fuzz version pin named in docs/fuzzing.md."""
+    matches = [
+        next(group for group in match.groups() if group is not None)
+        for match in _FUZZING_DOC_CARGO_FUZZ_RE.finditer(text)
+    ]
+    if not matches:
+        raise AssertionError(f"expected at least one cargo-fuzz version pin in {source}")
+    return matches
+
+
 class WasiToolPinsTests(unittest.TestCase):
     def _ci_text(self) -> str:
         return (wasi_tools.ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
@@ -357,6 +405,24 @@ class WasiToolPinsTests(unittest.TestCase):
         self.assertEqual(
             job_rust_toolchain(fuzz_text, "checker", "fuzz.yml"),
             self._ci_rust_toolchain(),
+        )
+
+    def test_fuzzing_doc_pins_match_fuzz_workflow(self) -> None:
+        fuzz_text = (wasi_tools.ROOT / ".github/workflows/fuzz.yml").read_text(
+            encoding="utf-8"
+        )
+        doc_text = (wasi_tools.ROOT / "docs/fuzzing.md").read_text(encoding="utf-8")
+        expected_toolchain = job_rust_toolchain(fuzz_text, "coverage", "fuzz.yml")
+        expected_cargo_fuzz = job_env(
+            fuzz_text, "coverage", "CARGO_FUZZ_VERSION", "fuzz.yml"
+        )
+        self.assertEqual(
+            fuzzing_doc_nightly_toolchains(doc_text),
+            [expected_toolchain, expected_toolchain],
+        )
+        self.assertEqual(
+            fuzzing_doc_cargo_fuzz_versions(doc_text),
+            [expected_cargo_fuzz],
         )
 
     def test_json_placement_rust_toolchain_matches_ci(self) -> None:
@@ -617,6 +683,112 @@ class WasiToolPinsTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             readme_additional_ci_rust_versions(
                 "## Other\n### Additional CI checks\nRust 1.88.0\n\n## Validation\nRust 1.88\n"
+            )
+
+    def test_job_env_parser_reads_named_job_and_key_only(self) -> None:
+        sample = (
+            "env:\n"
+            "  CARGO_FUZZ_VERSION: 0.12.0\n"
+            "jobs:\n"
+            "  coverage:\n"
+            "    env:\n"
+            "      RUSTUP_TOOLCHAIN: 'nightly-2026-10-02' # pin\n"
+            '      CARGO_FUZZ_VERSION: "0.13.2" # pin\n'
+            "    steps:\n"
+            "      - name: Override\n"
+            "        env:\n"
+            "          CARGO_FUZZ_VERSION: 0.11.0\n"
+            "  checker:\n"
+            "    env:\n"
+            "      CARGO_FUZZ_VERSION: 0.10.0\n"
+        )
+        self.assertEqual(
+            job_env(sample, "coverage", "RUSTUP_TOOLCHAIN", "fuzz.yml"),
+            "nightly-2026-10-02",
+        )
+        self.assertEqual(
+            job_env(sample, "coverage", "CARGO_FUZZ_VERSION", "fuzz.yml"),
+            "0.13.2",
+        )
+        with self.assertRaises(AssertionError):
+            job_env(sample, "coverage", "MISSING_KEY", "fuzz.yml")
+        with self.assertRaises(AssertionError):
+            job_env(
+                "jobs:\n  coverage:\n    env:\n      CARGO_FUZZ_VERSION: # empty\n",
+                "coverage",
+                "CARGO_FUZZ_VERSION",
+                "fuzz.yml",
+            )
+        with self.assertRaises(AssertionError):
+            job_env(
+                "jobs:\n  coverage:\n    env:\n      CARGO_FUZZ_VERSION: '0.13.2\"\n",
+                "coverage",
+                "CARGO_FUZZ_VERSION",
+                "fuzz.yml",
+            )
+        with self.assertRaises(AssertionError):
+            job_env(
+                "jobs:\n  coverage:\n    env:\n      CARGO_FUZZ_VERSION: 0.13.2\n      CARGO_FUZZ_VERSION: 0.13.3\n",
+                "coverage",
+                "CARGO_FUZZ_VERSION",
+                "fuzz.yml",
+            )
+
+    def test_fuzzing_doc_parsers(self) -> None:
+        sample = (
+            "# Fuzzing\n"
+            "Nightly coverage corpora run with nightly Rust.\n"
+            "The fuzz toolchain and `cargo-fuzz` version are pinned:\n"
+            "```sh\n"
+            "rustup toolchain install nightly-2026-10-02 --profile minimal --component clippy\n"
+            './scripts/cargo install cargo-fuzz --version 0.13.2 --locked --root "$PWD/.cache/cargo-fuzz"\n'
+            'export PATH="$PWD/.cache/cargo-fuzz/bin:$PATH"\n'
+            "export RUSTUP_TOOLCHAIN=nightly-2026-10-02\n"
+            './scripts/cargo install other-tool --version 1.0.0 --root "$PWD/.cache/cargo-fuzz"\n'
+            "```\n"
+        )
+        self.assertEqual(
+            fuzzing_doc_nightly_toolchains(sample),
+            ["nightly-2026-10-02", "nightly-2026-10-02"],
+        )
+        self.assertEqual(fuzzing_doc_cargo_fuzz_versions(sample), ["0.13.2"])
+
+        extra_toolchains = (
+            "rustup toolchain install nightly\n"
+            "rustup toolchain install --profile minimal nightly-2026-09-01\n"
+            'RUSTUP_TOOLCHAIN="nightly-2026-10-02" cargo +nightly-2026-08-01 fuzz run parser\n'
+            "Uses `nightly-2026-07-01`.\n"
+        )
+        self.assertEqual(
+            fuzzing_doc_nightly_toolchains(extra_toolchains),
+            [
+                "nightly",
+                "nightly-2026-09-01",
+                "nightly-2026-10-02",
+                "nightly-2026-08-01",
+                "nightly-2026-07-01",
+            ],
+        )
+
+        extra_cargo_fuzz = (
+            "cargo install --locked --version=0.13.1 cargo-fuzz\n"
+            "cargo install cargo-fuzz@0.13.0 --locked\n"
+            "export CARGO_FUZZ_VERSION='0.12.9'\n"
+            "Install `cargo-fuzz` 0.12.8 or cargo-fuzz version v0.12.7.\n"
+            "cargo install foo --version 1.0.0 && cargo install cargo-fuzz --version 0.12.6\n"
+        )
+        self.assertEqual(
+            fuzzing_doc_cargo_fuzz_versions(extra_cargo_fuzz),
+            ["0.13.1", "0.13.0", "0.12.9", "0.12.8", "0.12.7", "0.12.6"],
+        )
+
+        with self.assertRaises(AssertionError):
+            fuzzing_doc_nightly_toolchains("# Fuzzing\nUses nightly Rust.\n")
+        with self.assertRaises(AssertionError):
+            fuzzing_doc_cargo_fuzz_versions(
+                "# Fuzzing\n"
+                "The `cargo-fuzz` version is pinned.\n"
+                './scripts/cargo install cargo-fuzz --locked --root "$PWD/.cache/cargo-fuzz"\n'
             )
 
 
