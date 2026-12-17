@@ -1,14 +1,22 @@
-"""Verify that toolchain and WASI tool pins stay aligned across local scripts, CI and README."""
+"""Verify that toolchain, MSRV and WASI tool pins stay aligned across Cargo manifests, local scripts, CI and README."""
 
 from __future__ import annotations
 
 from pathlib import Path
 import re
+import tomllib
 import unittest
 
 import wasi_tools
 
 VERSION = r"\d+\.\d+\.\d+"
+CARGO_MANIFESTS = (
+    "Cargo.toml",
+    "cli/Cargo.toml",
+    "tools/Cargo.toml",
+    "tests/checker-footprint/Cargo.toml",
+    "tests/platforms/wasi/Cargo.toml",
+)
 _RUSTUP_TOOLCHAIN_RE = re.compile(
     r"^RUSTUP_TOOLCHAIN:\s*['\"]?([^'\"\s#]+)['\"]?\s*(?:#.*)?$"
 )
@@ -129,6 +137,107 @@ def job_rust_toolchain(text: str, job: str, source: str = "workflow") -> str:
     return matches[0]
 
 
+def _parse_yaml_scalar(raw: str, label: str) -> str:
+    value = raw.strip()
+    if not value:
+        raise AssertionError(f"empty {label}")
+    if value[0] == "'":
+        match = re.match(r"^'((?:[^']|'')*)'\s*(?:#.*)?$", value)
+        if not match:
+            raise AssertionError(f"malformed single-quoted {label}: {raw!r}")
+        unquoted = match.group(1).replace("''", "'")
+        if not unquoted:
+            raise AssertionError(f"empty {label}")
+        return unquoted
+    if value[0] == '"':
+        match = re.match(r'^"((?:[^"\\]|\\.)*)"\s*(?:#.*)?$', value)
+        if not match:
+            raise AssertionError(f"malformed double-quoted {label}: {raw!r}")
+        unquoted = match.group(1)
+        if not unquoted:
+            raise AssertionError(f"empty {label}")
+        return unquoted
+    uncommented = re.sub(r"(?:^|\s+)#.*$", "", value).strip()
+    if not uncommented:
+        raise AssertionError(f"empty {label}")
+    return uncommented
+
+
+def job_name(text: str, job: str, source: str = "workflow") -> str:
+    """Extract jobs.<job>.name from a workflow file."""
+    in_jobs = False
+    job_indent: int | None = None
+    in_job = False
+    job_key_indent: int | None = None
+    job_re = re.compile(rf"^{re.escape(job)}:\s*(?:#.*)?$")
+    matches: list[str] = []
+    for line in text.splitlines():
+        stripped = line.lstrip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(stripped)
+        if indent == 0:
+            in_jobs = bool(re.match(r"^jobs:\s*(?:#.*)?$", line))
+            job_indent = None
+            in_job = False
+            job_key_indent = None
+            continue
+        if not in_jobs:
+            continue
+        if job_indent is None:
+            job_indent = indent
+        if indent == job_indent:
+            in_job = bool(job_re.match(stripped))
+            job_key_indent = None
+            continue
+        if indent < job_indent or not in_job:
+            continue
+        if job_key_indent is None:
+            job_key_indent = indent
+        if indent == job_key_indent:
+            match = re.match(r"^name:(?:\s+(.*))?$", stripped)
+            if match:
+                matches.append(
+                    _parse_yaml_scalar(match.group(1) or "", f"jobs.{job}.name in {source}")
+                )
+    if len(matches) != 1:
+        raise AssertionError(
+            f"expected exactly one jobs.{job}.name in {source}, found {matches!r}"
+        )
+    return matches[0]
+
+
+def job_name_rust_version(name: str, job: str = "msrv", source: str = "ci.yml") -> str:
+    """Extract the Rust version from a workflow job's display name."""
+    return _single(
+        r"\bRust\s+(\d+(?:\.\d+)+(?:-[0-9A-Za-z.-]+)?)\b",
+        name,
+        f"Rust version in jobs.{job}.name ({source})",
+    )
+
+
+def cargo_rust_version(text: str, source: str = "Cargo.toml") -> str:
+    """Extract [package].rust-version from a Cargo manifest."""
+    data = tomllib.loads(text)
+    package = data.get("package")
+    if not isinstance(package, dict):
+        raise AssertionError(f"missing [package] table in {source}")
+    version = package.get("rust-version")
+    if not isinstance(version, str) or not re.fullmatch(r"\d+\.\d+(?:\.\d+)?", version):
+        raise AssertionError(
+            f"expected string [package].rust-version in {source}, found {version!r}"
+        )
+    return version
+
+
+def rust_major_minor(version: str, label: str = "Rust version") -> str:
+    """Return the major.minor prefix of a three-part Rust version."""
+    match = re.fullmatch(r"(\d+\.\d+)\.\d+", version)
+    if not match:
+        raise AssertionError(f"expected three-part {label}, found {version!r}")
+    return match.group(1)
+
+
 def action_wasmtime_versions(text: str) -> dict[str, str]:
     """Extract every Wasmtime version pin from setup-wasmtime/action.yml."""
     return {
@@ -157,14 +266,15 @@ def readme_wasmtime_versions(text: str) -> list[str]:
     return re.findall(r"\bWasmtime (\d+(?:\.\d+)+(?:-[0-9A-Za-z.-]+)?)\b", text)
 
 
-def _markdown_section_intro(text: str, heading: str) -> str:
-    """Return the body of a markdown section up to its first subsection or next heading."""
+def _markdown_section_intro(text: str, heading: str, stop_level: int = 6) -> str:
+    """Return the body of a markdown section up to the next heading at or above stop_level."""
     lines: list[str] = []
     in_section = False
     found = 0
     fence_char: str | None = None
     fence_len = 0
     heading_re = re.compile(rf"^{re.escape(heading)}\s*$")
+    stop_re = re.compile(rf"^#{{1,{stop_level}}}\s+")
     for line in text.splitlines():
         stripped = line.lstrip()
         if fence_char is not None:
@@ -183,7 +293,7 @@ def _markdown_section_intro(text: str, heading: str) -> str:
             in_section = True
             continue
         if in_section:
-            if re.match(r"^#{1,6}\s+", line):
+            if stop_re.match(line):
                 in_section = False
                 continue
             lines.append(line)
@@ -201,10 +311,40 @@ def readme_validation_rust_versions(text: str) -> list[str]:
     )
 
 
+def _markdown_rust_versions(body: str) -> list[str]:
+    return re.findall(
+        r"\bRust(?:[ \t]+|[ \t]*\n[ \t]*)(\d+(?:\.\d+)+(?:-[0-9A-Za-z.-]+)?)\b",
+        body,
+    )
+
+
+def readme_validation_msrv_versions(text: str) -> list[str]:
+    """Extract two-part MSRV Rust mentions from README.md's Validation intro."""
+    intro = _markdown_section_intro(text, "## Validation")
+    return [
+        version
+        for version in _markdown_rust_versions(intro)
+        if version.split("-", 1)[0].count(".") == 1
+    ]
+
+
+def readme_additional_ci_rust_versions(text: str) -> list[str]:
+    """Extract Rust version mentions from Validation's Additional CI checks subsection."""
+    validation = _markdown_section_intro(text, "## Validation", stop_level=2)
+    subsection = _markdown_section_intro(validation, "### Additional CI checks")
+    return _markdown_rust_versions(subsection)
+
+
 class WasiToolPinsTests(unittest.TestCase):
+    def _ci_text(self) -> str:
+        return (wasi_tools.ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+
     def _ci_rust_toolchain(self) -> str:
-        ci_text = (wasi_tools.ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        return ci_rust_toolchain(ci_text)
+        return ci_rust_toolchain(self._ci_text())
+
+    def _root_rust_version(self) -> str:
+        manifest = (wasi_tools.ROOT / "Cargo.toml").read_text(encoding="utf-8")
+        return cargo_rust_version(manifest, "Cargo.toml")
 
     def test_rust_toolchain_matches_ci(self) -> None:
         local = toolchain_version(wasi_tools.TOOLCHAIN)
@@ -234,6 +374,49 @@ class WasiToolPinsTests(unittest.TestCase):
         self.assertEqual(
             readme_validation_rust_versions(readme_text),
             [expected, expected],
+        )
+
+    def test_cargo_manifests_agree_on_rust_version(self) -> None:
+        root_text = (wasi_tools.ROOT / "Cargo.toml").read_text(encoding="utf-8")
+        expected = cargo_rust_version(root_text, "Cargo.toml")
+        root_data = tomllib.loads(root_text)
+        workspace_members = {
+            f"{member}/Cargo.toml" for member in root_data["workspace"]["members"]
+        }
+        self.assertTrue(
+            workspace_members.issubset(CARGO_MANIFESTS),
+            f"workspace members missing from CARGO_MANIFESTS: {sorted(workspace_members - set(CARGO_MANIFESTS))}",
+        )
+        for manifest in CARGO_MANIFESTS[1:]:
+            with self.subTest(manifest=manifest):
+                text = (wasi_tools.ROOT / manifest).read_text(encoding="utf-8")
+                self.assertEqual(cargo_rust_version(text, manifest), expected)
+
+    def test_ci_msrv_job_matches_cargo_rust_version(self) -> None:
+        ci_text = self._ci_text()
+        manifest_msrv = self._root_rust_version()
+        msrv_toolchain = job_rust_toolchain(ci_text, "msrv", "ci.yml")
+        self.assertEqual(
+            rust_major_minor(msrv_toolchain, "jobs.msrv.env.RUSTUP_TOOLCHAIN in ci.yml"),
+            manifest_msrv,
+        )
+        msrv_name = job_name(ci_text, "msrv", "ci.yml")
+        self.assertEqual(
+            job_name_rust_version(msrv_name, "msrv", "ci.yml"),
+            msrv_toolchain,
+        )
+
+    def test_readme_msrv_matches_manifests_and_ci(self) -> None:
+        manifest_msrv = self._root_rust_version()
+        msrv_toolchain = job_rust_toolchain(self._ci_text(), "msrv", "ci.yml")
+        readme_text = (wasi_tools.ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertEqual(
+            readme_validation_msrv_versions(readme_text),
+            [manifest_msrv, manifest_msrv],
+        )
+        self.assertEqual(
+            readme_additional_ci_rust_versions(readme_text),
+            [msrv_toolchain],
         )
 
     def test_wasmtime_matches_setup_action(self) -> None:
@@ -330,6 +513,111 @@ class WasiToolPinsTests(unittest.TestCase):
         )
         with self.assertRaises(AssertionError):
             wasmtime_version(mismatched)
+
+    def test_cargo_rust_version_parser(self) -> None:
+        self.assertEqual(
+            cargo_rust_version('[package]\nname = "a"\nrust-version = "1.88"\n'),
+            "1.88",
+        )
+        self.assertEqual(
+            cargo_rust_version('[package]\nname = "a"\nrust-version = "1.88.0"\n'),
+            "1.88.0",
+        )
+        for bad in (
+            '[workspace]\nmembers = ["cli"]\n',
+            '[package]\nname = "a"\n',
+            '[package]\nrust-version = { workspace = true }\n',
+            "[package]\nrust-version = 1.88\n",
+            '[package]\nrust-version = "1.88-beta.1"\n',
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(AssertionError):
+                    cargo_rust_version(bad)
+
+    def test_rust_major_minor_parser(self) -> None:
+        self.assertEqual(rust_major_minor("1.88.0"), "1.88")
+        self.assertEqual(rust_major_minor("1.880.0"), "1.880")
+        for bad in ("1.88", "1.88.0-beta.1", "nightly-2026-10-02"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(AssertionError):
+                    rust_major_minor(bad)
+
+    def test_job_name_parser_reads_named_job_only(self) -> None:
+        sample = (
+            "name: CI\n"
+            "jobs:\n"
+            "  lint:\n"
+            "    name: Lint\n"
+            "  msrv:\n"
+            "    name: MSRV (Rust 1.88.0) # pin\n"
+            "    steps:\n"
+            "      - name: Check with Rust 1.99.0\n"
+            "  other:\n"
+            "    name: Other (Rust 1.90.0)\n"
+        )
+        self.assertEqual(job_name(sample, "msrv", "ci.yml"), "MSRV (Rust 1.88.0)")
+        self.assertEqual(
+            job_name_rust_version(job_name(sample, "msrv", "ci.yml")),
+            "1.88.0",
+        )
+        self.assertEqual(
+            job_name("jobs:\n  msrv:\n    name: 'MSRV #1 (Rust 1.88.0)' # c\n", "msrv"),
+            "MSRV #1 (Rust 1.88.0)",
+        )
+        self.assertEqual(
+            job_name('jobs:\n  msrv:\n    name: "MSRV #1 (Rust 1.88.0)" # c\n', "msrv"),
+            "MSRV #1 (Rust 1.88.0)",
+        )
+        with self.assertRaises(AssertionError):
+            job_name(sample, "missing", "ci.yml")
+        with self.assertRaises(AssertionError):
+            job_name("jobs:\n  msrv:\n    runs-on: ubuntu-latest\n", "msrv")
+        with self.assertRaises(AssertionError):
+            job_name("jobs:\n  msrv:\n    name: A\n    name: B\n", "msrv")
+        with self.assertRaises(AssertionError):
+            job_name("jobs:\n  msrv:\n    name: # empty\n", "msrv")
+        with self.assertRaises(AssertionError):
+            job_name_rust_version("MSRV")
+        with self.assertRaises(AssertionError):
+            job_name_rust_version("MSRV (Rust 1.88.0 / Rust 1.89.0)")
+
+    def test_readme_msrv_parsers(self) -> None:
+        sample = (
+            "## Overview\n"
+            "Requires Rust 1.80.\n\n"
+            "### Additional CI checks\n"
+            "Runs with Rust 1.80.0.\n\n"
+            "## Validation\n"
+            "Requires **Rust 1.88** or later. CI tests **Rust 1.98.1**.\n"
+            "```toml\n"
+            "# Not a heading; Rust 1.70\n"
+            "opt-level = 1\n"
+            "```\n"
+            "WASI debug builds on Rust\n1.88 need opt-level 1.\n\n"
+            "### Additional CI checks\n"
+            "```sh\n"
+            "# Rust 1.70.0\n"
+            "```\n"
+            "Runs with **Rust 1.88.0**.\n"
+        )
+        self.assertEqual(readme_validation_msrv_versions(sample), ["1.88", "1.88"])
+        self.assertEqual(readme_additional_ci_rust_versions(sample), ["1.88.0"])
+        self.assertEqual(
+            readme_validation_msrv_versions("## Validation\nUses Rust 1.88-beta.1.\n"),
+            ["1.88-beta.1"],
+        )
+        self.assertEqual(
+            readme_additional_ci_rust_versions(
+                "## Validation\n\n### Additional CI checks\nUses Rust 1.88.\n"
+            ),
+            ["1.88"],
+        )
+        with self.assertRaises(AssertionError):
+            readme_validation_msrv_versions("## Other\nRust 1.88\n")
+        with self.assertRaises(AssertionError):
+            readme_additional_ci_rust_versions(
+                "## Other\n### Additional CI checks\nRust 1.88.0\n\n## Validation\nRust 1.88\n"
+            )
 
 
 if __name__ == "__main__":
