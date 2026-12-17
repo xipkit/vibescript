@@ -28,7 +28,7 @@ crossterm = { version = "0.29", default-features = false, features = ["bracketed
 # request write rights through a directory that is not a preopen.
 [target.'cfg(target_os = "wasi")'.dependencies]
 rustix = { version = "1", default-features = false, features = ["std", "fs"] }
-wasi = "0.11"
+wasi = "0.14"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
