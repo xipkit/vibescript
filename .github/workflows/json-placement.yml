@@ -8,6 +8,8 @@ on:
       - 'benchmarks/escape-layout/isolate.py'
       - 'benchmarks/escape-layout/validate.py'
       - 'benchmarks/mixed-text-placement/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
       - 'examples/compare.rs'
       - 'src/json/writer.rs'
 
