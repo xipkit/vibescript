@@ -240,8 +240,8 @@ pub(super) fn data(
     // Every participating group starts on a rune boundary inside the whole
     // match. Count a long common prefix only once for all start/end offsets.
     let base = if first >= BYTES_PER_STEP { first } else { 0 };
-    let prefix = if base == 0 {
-        0
+    let prefix = if base == 0 || subject.require_byte_storage()?.known_ascii() {
+        base
     } else {
         ops::runes(ctx, text.span(0, base)?)?.0
     };

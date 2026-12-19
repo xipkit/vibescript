@@ -69,7 +69,7 @@ pub(crate) fn call(
     }
     let value = match name {
         "concat" => concat_in_place(ctx, receiver, args)?,
-        "index" | "rindex" => super::index::call(ctx, bytes.data(), args, name == "rindex")?,
+        "index" | "rindex" => super::index::call(ctx, bytes, args, name == "rindex")?,
         "hex" | "oct" => {
             if !args.is_empty() {
                 return Err(argument(&format!("string.{name} does not take arguments")));

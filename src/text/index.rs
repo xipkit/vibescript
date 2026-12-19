@@ -2,7 +2,10 @@ use crate::budget::CHUNK;
 use crate::checked::Checked;
 use crate::numeric::{to_i64, to_usize};
 use crate::{
-    CallContext, Error, ErrorKind, Result, Value, budget::Buffer, ops, scan, sequence, value::Kind,
+    CallContext, Error, ErrorKind, Result, Value,
+    budget::Buffer,
+    ops, scan, sequence,
+    value::{Bytes, Kind},
 };
 
 fn string<'a>(value: &'a Value, member: &str) -> Result<&'a [u8]> {
@@ -17,7 +20,7 @@ fn string<'a>(value: &'a Value, member: &str) -> Result<&'a [u8]> {
 
 pub(super) fn call(
     ctx: &mut CallContext,
-    text: &[u8],
+    storage: &Bytes,
     args: &[Value],
     reverse: bool,
 ) -> Result<Value> {
@@ -48,7 +51,8 @@ pub(super) fn call(
     if !reverse {
         string(args.at(0)?, member)?;
     }
-    let (length, valid) = ops::runes(ctx, text)?;
+    let text = storage.data();
+    let (length, valid) = storage.runes(ctx)?;
     let offset = if offset < 0 {
         length as i128 + i128::from(offset)
     } else {
@@ -84,6 +88,9 @@ pub(super) fn call(
         pattern.data.push(rune);
         position += width;
     }
+    if reverse {
+        pattern.data.reverse();
+    }
     table.data.push(0usize);
     let mut matched = 0;
     for rune in pattern.data.iter().skip(1) {
@@ -97,23 +104,32 @@ pub(super) fn call(
         }
         table.data.push(matched);
     }
-    let start = if reverse { 0 } else { offset };
-    let end = if reverse {
-        offset.saturating_add(count).min(length)
-    } else {
-        length
-    };
-    let found = if valid && length == text.len() && end - start >= 16 && pattern.at(0)?.is_ascii() {
-        // Preserve the offset scan's charge even though ASCII byte and rune offsets agree.
-        sequence::rune_offset(ctx, text, start)?;
+    let ascii = valid && length == text.len();
+    let found = if reverse {
+        let end = offset.saturating_add(count).min(length);
+        let position = if ascii {
+            end
+        } else if end == length {
+            text.len()
+        } else {
+            sequence::rune_offset(ctx, text, end)?
+        };
+        search_backwards(
+            ctx,
+            text.span(0, position)?,
+            &pattern.data,
+            &table.data,
+            end,
+            &mut pending,
+        )?
+    } else if ascii {
         search_ascii(
             ctx,
             text,
             &pattern.data,
             &table.data,
-            start..end,
+            offset..length,
             &mut pending,
-            reverse,
         )?
     } else {
         search_runes(
@@ -121,13 +137,52 @@ pub(super) fn call(
             text,
             &pattern.data,
             &table.data,
-            start..end,
+            offset..length,
             &mut pending,
-            reverse,
         )?
     };
     ctx.settle_bytes(&mut pending)?;
     Ok(found)
+}
+
+fn search_backwards(
+    ctx: &mut CallContext,
+    mut text: &[u8],
+    pattern: &[char],
+    table: &[usize],
+    end: usize,
+    pending: &mut usize,
+) -> Result<Value> {
+    let mut matched = 0;
+    for index in (0..end).rev() {
+        let last = *text.top()?;
+        let mut width = 1;
+        let mut rune = char::from(last);
+        if !last.is_ascii() {
+            rune = char::REPLACEMENT_CHARACTER;
+            for size in 2..=4.min(text.len()) {
+                let (candidate, len, valid) = scan::rune(text.tail(text.len() - size)?);
+                if valid && len == size {
+                    width = size;
+                    rune = candidate;
+                    break;
+                }
+            }
+        }
+        text = text.span(0, text.len() - width)?;
+        ctx.scan_bytes(pending, width)?;
+        while matched > 0 && rune != *pattern.at(matched)? {
+            ctx.scan_bytes(pending, 1)?;
+            matched = *table.at(matched - 1)?;
+        }
+        if rune == *pattern.at(matched)? {
+            matched += 1;
+        }
+        if matched == pattern.len() {
+            return Ok(Value::int(to_i64(index)));
+        }
+    }
+    Ok(Value::nil())
 }
 
 // The rune loop needs its own registers for the same reason as the ASCII loop.
@@ -139,11 +194,9 @@ fn search_runes(
     table: &[usize],
     range: std::ops::Range<usize>,
     pending: &mut usize,
-    reverse: bool,
 ) -> Result<Value> {
     let mut position = sequence::rune_offset(ctx, text, range.start)?;
     let mut matched = 0;
-    let mut found = Value::nil();
     for index in range {
         let (rune, width) = scan::code_point(text.tail(position)?);
         ctx.scan_bytes(pending, width)?;
@@ -156,14 +209,10 @@ fn search_runes(
             matched += 1;
         }
         if matched == pattern.len() {
-            found = Value::int(to_i64(index + 1 - pattern.len()));
-            if !reverse {
-                break;
-            }
-            matched = *table.at(matched - 1)?;
+            return Ok(Value::int(to_i64(index + 1 - pattern.len())));
         }
     }
-    Ok(found)
+    Ok(Value::nil())
 }
 
 // A function of its own, so the per-byte loop's registers are not shared
@@ -176,12 +225,10 @@ fn search_ascii(
     table: &[usize],
     range: std::ops::Range<usize>,
     pending: &mut usize,
-    reverse: bool,
 ) -> Result<Value> {
     let text = text.span(0, range.end)?;
     let mut index = range.start;
     let mut matched = 0;
-    let mut found = Value::nil();
     while index < text.len() {
         let remaining = text.tail(index)?;
         if matched == 0 && remaining.len() >= 16 {
@@ -203,21 +250,50 @@ fn search_ascii(
             matched += 1;
         }
         if matched == pattern.len() {
-            found = Value::int(to_i64(index + 1 - pattern.len()));
-            if !reverse {
-                break;
-            }
-            matched = *table.at(matched - 1)?;
+            return Ok(Value::int(to_i64(index + 1 - pattern.len())));
         }
         index += 1;
     }
-    Ok(found)
+    Ok(Value::nil())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::CallOptions;
+
+    #[test]
+    fn cached_ascii_searches_skip_the_prefix_in_both_directions() {
+        let mut ctx = CallContext::new(CallOptions::default());
+        let mut data = vec![b'a'; 65536];
+        data.extend_from_slice(b"aba");
+        let text = Bytes::shared_from_parts(data, None, None);
+        assert_eq!(text.runes(&mut ctx).unwrap(), (65539, true));
+        ctx.options.limits.steps = Some(ctx.stats().steps + 32);
+        for reverse in [false, true] {
+            let args = [Value::bytes_from_slice(b"aba"), Value::int(65536)];
+            let found = call(&mut ctx, &text, &args, reverse).unwrap();
+            assert_eq!(found.as_int(), Some(65536));
+        }
+        assert_eq!(text.rune_offset(&mut ctx, 65536).unwrap(), 65536);
+    }
+
+    #[test]
+    fn reverse_search_decodes_multibyte_and_broken_sequences_from_the_end() {
+        let mut data = "🍏é🍏é🍏é".as_bytes().to_vec();
+        data.extend_from_slice(&[0xf0, 0x9f]);
+        let text = Bytes::shared_from_parts(data, None, None);
+        let mut ctx = CallContext::new(CallOptions::default());
+        for (needle, offset, expected) in [("🍏é🍏", 3, 2), ("é🍏", -6, 1), ("é��", 7, 5)]
+        {
+            let args = [
+                Value::bytes_from_slice(needle.as_bytes()),
+                Value::int(offset),
+            ];
+            let found = call(&mut ctx, &text, &args, true).unwrap();
+            assert_eq!(found.as_int(), Some(expected));
+        }
+    }
 
     #[test]
     fn invalid_ascii_search_ranges_and_tables_return_internal_errors() {
@@ -231,7 +307,6 @@ mod tests {
                 table,
                 0..end,
                 &mut pending,
-                false,
             )
             .unwrap_err();
             assert_eq!(error.kind, ErrorKind::Internal);
@@ -246,7 +321,13 @@ mod tests {
         for reverse in [false, true] {
             let mut ctx = CallContext::new(CallOptions::default());
             let needle = ctx.bytes("a\u{fffd}".as_bytes()).unwrap();
-            let output = call(&mut ctx, &text, &[needle], reverse).unwrap();
+            let output = call(
+                &mut ctx,
+                &Bytes::shared_from_parts(text.clone(), None, None),
+                &[needle],
+                reverse,
+            )
+            .unwrap();
             assert_eq!(output.as_int(), Some(if reverse { 36 } else { 32 }));
         }
     }
@@ -273,7 +354,7 @@ mod tests {
                         let needle = ctx.bytes(needle.as_bytes()).unwrap();
                         let output = call(
                             &mut ctx,
-                            text.as_bytes(),
+                            &Bytes::shared_from_parts(text.as_bytes().to_vec(), None, None),
                             &[needle, Value::int(to_i64(offset))],
                             reverse,
                         )
@@ -295,9 +376,14 @@ mod tests {
                 let baseline = ctx.stats();
                 ctx.options.limits.steps = Some(baseline.steps + allowance);
                 assert_eq!(
-                    call(&mut ctx, &text, std::slice::from_ref(&needle), reverse)
-                        .unwrap_err()
-                        .kind,
+                    call(
+                        &mut ctx,
+                        &Bytes::shared_from_parts(text.clone(), None, None),
+                        std::slice::from_ref(&needle),
+                        reverse
+                    )
+                    .unwrap_err()
+                    .kind,
                     ErrorKind::Steps
                 );
                 assert_eq!(
@@ -319,7 +405,12 @@ mod tests {
             let storage = 2 * (size_of::<char>() + size_of::<usize>());
             ctx.options.limits.memory_bytes =
                 Some(baseline.retained_memory_bytes + storage - usize::from(short));
-            let output = call(&mut ctx, &text, std::slice::from_ref(&needle), true);
+            let output = call(
+                &mut ctx,
+                &Bytes::shared_from_parts(text.clone(), None, None),
+                std::slice::from_ref(&needle),
+                true,
+            );
             if short {
                 assert_eq!(output.unwrap_err().kind, ErrorKind::Memory);
                 assert_eq!(ctx.stats().peak_memory_bytes, baseline.peak_memory_bytes);
@@ -349,9 +440,14 @@ mod tests {
         // Reads and table transitions cost about 2,000 steps.
         ctx.options.limits.steps = Some(baseline.steps + 1000);
         assert_eq!(
-            call(&mut ctx, &text, std::slice::from_ref(&needle), false)
-                .unwrap_err()
-                .kind,
+            call(
+                &mut ctx,
+                &Bytes::shared_from_parts(text.clone(), None, None),
+                std::slice::from_ref(&needle),
+                false
+            )
+            .unwrap_err()
+            .kind,
             ErrorKind::Steps
         );
         assert_eq!(

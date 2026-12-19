@@ -484,8 +484,8 @@ fn scalar_runs_import_at_one_step_per_element_under_every_quota() {
     ) else {
         panic!("expected heap-backed bytes between scalar runs");
     };
-    assert!(host_bytes.charge().is_none());
-    assert!(ctx.owns(imported_bytes.charge()));
+    assert!(host_bytes.owner().is_none());
+    assert!(imported_bytes.owned_by(&ctx));
     drop(imported);
     let boundaries = [CHUNK as u64, CHUNK as u64 + 1, stats.steps - 1, stats.steps];
     for limit in (0..=stats.steps).step_by(97).chain(boundaries) {

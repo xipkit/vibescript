@@ -196,6 +196,16 @@ impl fmt::Debug for Memory {
 }
 
 impl Memory {
+    pub(crate) fn release(&self, bytes: usize) {
+        if !self.accounting {
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        self.released.fetch_add(bytes, Ordering::Relaxed);
+        #[cfg(not(target_arch = "x86_64"))]
+        self.used.fetch_sub(bytes, Ordering::Relaxed);
+    }
+
     fn new(accounting: bool) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         // The counter reaches zero only after 2^64 invocations.
@@ -265,6 +275,22 @@ pub(crate) struct Charge {
 }
 
 impl Charge {
+    pub(crate) fn into_owner(mut self, bytes: usize) -> Arc<Memory> {
+        debug_assert_eq!(self.bytes, if self.is_tracked() { bytes } else { 0 });
+        self.bytes = 0;
+        self.memory.clone()
+    }
+
+    pub(crate) fn replace_capacity(mut self, old: usize, actual: usize) {
+        if self.is_tracked() {
+            if actual > self.bytes {
+                let peak = self.memory.reserve(actual - self.bytes);
+                self.memory.publish_peak(peak);
+            }
+            self.bytes = old;
+        }
+    }
+
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
     }
@@ -291,10 +317,7 @@ impl Charge {
         }
         assert!(bytes <= self.bytes);
         self.bytes -= bytes;
-        #[cfg(target_arch = "x86_64")]
-        self.memory.released.fetch_add(bytes, Ordering::Relaxed);
-        #[cfg(not(target_arch = "x86_64"))]
-        self.memory.used.fetch_sub(bytes, Ordering::Relaxed);
+        self.memory.release(bytes);
     }
 
     pub(crate) fn merge(into: &mut Option<Self>, other: Option<Self>) {
@@ -315,12 +338,7 @@ impl Drop for Charge {
         if self.bytes == 0 {
             return;
         }
-        #[cfg(target_arch = "x86_64")]
-        self.memory
-            .released
-            .fetch_add(self.bytes, Ordering::Relaxed);
-        #[cfg(not(target_arch = "x86_64"))]
-        self.memory.used.fetch_sub(self.bytes, Ordering::Relaxed);
+        self.memory.release(self.bytes);
     }
 }
 
@@ -871,6 +889,10 @@ impl CallContext {
 
     pub(crate) fn owns_charge(&self, charge: &Charge) -> bool {
         Arc::ptr_eq(&charge.memory, &self.memory)
+    }
+
+    pub(crate) fn owns_memory(&self, memory: &Arc<Memory>) -> bool {
+        Arc::ptr_eq(memory, &self.memory)
     }
 
     pub(crate) fn identity(&self) -> Arc<Memory> {
