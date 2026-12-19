@@ -86,9 +86,11 @@ fn arguments(
     Ok((pattern(ctx, args.at(0)?, method)?, offset))
 }
 
-fn offset(ctx: &mut CallContext, text: &[u8], offset: i64) -> Result<Option<usize>> {
+fn offset(ctx: &mut CallContext, subject: &Value, offset: i64) -> Result<Option<usize>> {
+    let storage = subject.require_byte_storage()?;
+    let text = storage.data();
     let offset = if offset < 0 {
-        let length = ops::runes(ctx, text)?.0;
+        let length = storage.runes(ctx)?.0;
         let Ok(effective) = u64::try_from(length as i128 + i128::from(offset)) else {
             return Ok(None);
         };
@@ -96,14 +98,10 @@ fn offset(ctx: &mut CallContext, text: &[u8], offset: i64) -> Result<Option<usiz
     } else {
         offset.unsigned_abs()
     };
-    let mut position = 0;
-    let mut remaining = offset;
-    while remaining != 0 && position < text.len() {
-        ctx.charge(1)?;
-        position += scan::rune(text.tail(position)?).1;
-        remaining -= 1;
-    }
-    Ok(Some(position))
+    let count = usize::try_from(offset)
+        .unwrap_or(usize::MAX)
+        .min(text.len());
+    storage.rune_offset(ctx, count).map(Some)
 }
 
 pub(super) fn first(
@@ -115,7 +113,7 @@ pub(super) fn first(
 ) -> Result<Value> {
     let text = subject.require_bytes()?;
     super::text_limit(ctx, text, method, "text")?;
-    let Some(start) = offset(ctx, text, start)? else {
+    let Some(start) = offset(ctx, subject, start)? else {
         return Ok(Value::nil());
     };
     let program = regex.view()?;
@@ -313,7 +311,7 @@ impl Driver {
         let (regex, start) = arguments(ctx, name, receiver, args, keywords)?;
         let single = name == "match";
         let position = if single {
-            offset(ctx, receiver.require_bytes()?, start)?
+            offset(ctx, receiver, start)?
         } else {
             Some(0)
         };

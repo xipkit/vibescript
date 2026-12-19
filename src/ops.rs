@@ -864,7 +864,7 @@ pub(crate) fn index(ctx: &mut CallContext, value: &Value, index: &Value) -> Resu
             let bytes = h.data();
             let n = index_selector(index)?;
             let n = if n < 0 {
-                let (count, _) = runes(ctx, bytes)?;
+                let (count, _) = h.runes(ctx)?;
                 normalized(n, count)
             } else {
                 usize::try_from(n).ok()
@@ -872,22 +872,20 @@ pub(crate) fn index(ctx: &mut CallContext, value: &Value, index: &Value) -> Resu
             let Some(n) = n else {
                 return Ok(Value::nil());
             };
-            let mut pos = 0;
-            let mut count = 0;
-            while pos < bytes.len() {
-                ctx.charge(1)?;
-                let (ch, len, valid) = scan::rune(bytes.tail(pos)?);
-                if count == n {
-                    if !valid {
-                        let mut encoded = [0; 4];
-                        return ctx.bytes(ch.encode_utf8(&mut encoded).as_bytes());
-                    }
-                    return ctx.bytes(bytes.span(pos, pos + len)?);
-                }
-                count += 1;
-                pos += len;
+            if n >= bytes.len() {
+                return Ok(Value::nil());
             }
-            Ok(Value::nil())
+            let pos = h.rune_offset(ctx, n)?;
+            if pos == bytes.len() {
+                return Ok(Value::nil());
+            }
+            ctx.charge(1)?;
+            let (ch, len, valid) = scan::rune(bytes.tail(pos)?);
+            if !valid {
+                let mut encoded = [0; 4];
+                return ctx.bytes(ch.encode_utf8(&mut encoded).as_bytes());
+            }
+            ctx.bytes(bytes.span(pos, pos + len)?)
         }
         _ => Err(cannot_index(value)),
     }
@@ -1099,7 +1097,7 @@ pub(crate) fn method(
         Length => {
             member_arity(&value, name, args)?;
             let n = match &value.0 {
-                Kind::Bytes(h) => runes(ctx, h.data())?.0,
+                Kind::Bytes(h) => h.runes(ctx)?.0,
                 Kind::Array(h) => h.len(),
                 Kind::Hash(h) => h.buffer.data.len(),
                 _ => return Err(type_error()),

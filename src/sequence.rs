@@ -112,12 +112,20 @@ fn window(
 
 pub(crate) fn rune_offset(ctx: &mut CallContext, bytes: &[u8], count: usize) -> Result<usize> {
     let mut offset = 0;
-    for _ in 0..count {
-        ctx.charge(1)?;
-        if offset == bytes.len() {
-            break;
+    let mut remaining = count;
+    while remaining > 0 && offset < bytes.len() {
+        let rest = bytes.tail(offset)?;
+        let limit = remaining.min(rest.len()).min(crate::budget::CHUNK);
+        let ascii = scan::ascii_prefix(rest.span(0, limit)?);
+        if ascii > 0 {
+            ctx.work_bytes(ascii)?;
+            offset += ascii;
+            remaining -= ascii;
+        } else {
+            ctx.charge(1)?;
+            offset += scan::rune_width(rest).0;
+            remaining -= 1;
         }
-        offset += scan::rune(bytes.tail(offset)?).1;
     }
     Ok(offset)
 }
@@ -146,7 +154,8 @@ pub(crate) fn slice(
             "slice requires an array or string",
         ));
     };
-    let bytes = bytes.data();
+    let storage = bytes;
+    let bytes = storage.data();
     if let [substring] = args
         && !byte_slice
         && matches!(substring.0, Kind::Bytes(_))
@@ -159,15 +168,15 @@ pub(crate) fn slice(
             },
         );
     }
-    let length = if byte_slice {
-        bytes.len()
+    let (length, valid) = if byte_slice {
+        (bytes.len(), true)
     } else {
-        ops::runes(ctx, bytes)?.0
+        storage.runes(ctx)?
     };
     let Some((start, end, _)) = window(args, length, member)? else {
         return Ok(Value::nil());
     };
-    let (start, end) = if byte_slice {
+    let (start, end) = if valid && length == bytes.len() {
         (start, end)
     } else {
         let from = rune_offset(ctx, bytes, start)?;
@@ -175,7 +184,7 @@ pub(crate) fn slice(
         (from, to)
     };
     let selected = bytes.span(start, end)?;
-    if byte_slice || ops::runes(ctx, selected)?.1 {
+    if valid || ops::runes(ctx, selected)?.1 {
         return ctx.bytes(selected);
     }
     let mut out = Buffer::empty();

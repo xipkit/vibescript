@@ -1,10 +1,13 @@
 use crate::{
     CallContext, ErrorKind, Result,
-    budget::{Buffer, CHUNK, Charge},
+    budget::{Buffer, CHUNK, Charge, Memory},
 };
 use std::{
     ops::Deref,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 /// A byte-aligned payload leaves one byte for Kind's discriminant. The full
@@ -135,7 +138,8 @@ unsafe impl<T: Send + Sync> Sync for PackedArc<T> {}
 #[derive(Debug)]
 struct Owned {
     data: Data,
-    charge: Option<Charge>,
+    owner: Option<Arc<Memory>>,
+    runes: AtomicUsize,
 }
 
 /// The allocation behind bytes that have crossed budgets.
@@ -148,10 +152,75 @@ type SharedBuffer = Arc<Vec<u8>>;
 #[derive(Debug)]
 struct Shared {
     data: SharedBuffer,
-    charge: Option<Charge>,
+    owner: Option<Arc<Memory>>,
+    runes: AtomicUsize,
+}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        if let Some(owner) = &self.owner {
+            owner.release(self.data.capacity() + Bytes::header_bytes());
+        }
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        if let Some(owner) = &self.owner {
+            owner.release(self.data.capacity() + Bytes::shared_header_bytes());
+        }
+    }
 }
 
 impl Bytes {
+    const INVALID: usize = 1 << (usize::BITS - 1);
+
+    fn cache(&self) -> Option<(&AtomicUsize, usize)> {
+        match &self.0 {
+            Repr::Owned(bytes, _) => Some((&bytes.runes, bytes.data.len())),
+            Repr::Shared(bytes, _) => Some((&bytes.runes, bytes.data.len())),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn known_ascii(&self) -> bool {
+        self.cache()
+            .is_some_and(|(cache, len)| cache.load(Ordering::Relaxed) == len)
+    }
+
+    pub(crate) fn rune_offset(&self, ctx: &mut CallContext, count: usize) -> Result<usize> {
+        let text = self.data();
+        if self.known_ascii()
+            || (count >= crate::budget::BYTES_PER_STEP && self.runes(ctx)? == (text.len(), true))
+        {
+            return Ok(count.min(text.len()));
+        }
+        crate::sequence::rune_offset(ctx, text, count)
+    }
+
+    pub(crate) fn runes(&self, ctx: &mut CallContext) -> Result<(usize, bool)> {
+        let data = self.data();
+        let Some((cache, len)) = self.cache() else {
+            return crate::ops::runes(ctx, data);
+        };
+        let state = cache.load(Ordering::Relaxed);
+        if state == len {
+            return Ok((data.len(), true));
+        }
+        if data.len() != len {
+            return crate::ops::runes(ctx, data);
+        }
+        if state != 0 {
+            return Ok((state & !Self::INVALID, state & Self::INVALID == 0));
+        }
+        let (count, valid) = crate::ops::runes(ctx, data)?;
+        cache.store(
+            if valid { count } else { count | Self::INVALID },
+            Ordering::Relaxed,
+        );
+        Ok((count, valid))
+    }
+
     pub(crate) const INLINE_CAPACITY: usize = 14;
 
     #[inline]
@@ -302,8 +371,10 @@ impl Bytes {
         Charge::merge(&mut storage, header);
         Self(Repr::Owned(
             PackedArc::new(Owned {
+                owner: storage
+                    .map(|charge| charge.into_owner(data.capacity() + Self::header_bytes())),
+                runes: AtomicUsize::new(0),
                 data: Data::new(data),
-                charge: storage,
             }),
             Bounds::FULL,
         ))
@@ -318,8 +389,10 @@ impl Bytes {
         Charge::merge(&mut storage, header);
         Self(Repr::Shared(
             PackedArc::new(Shared {
+                owner: storage
+                    .map(|charge| charge.into_owner(data.capacity() + Self::shared_header_bytes())),
+                runes: AtomicUsize::new(0),
                 data: Arc::new(data),
-                charge: storage,
             }),
             Bounds::FULL,
         ))
@@ -355,7 +428,7 @@ impl Bytes {
     /// once and bound retention by its actual capacity, including spare space.
     pub(crate) fn view(&self, ctx: &CallContext, start: usize, end: usize) -> Option<Self> {
         let len = end.checked_sub(start)?;
-        if len < CHUNK || end > self.data().len() || !ctx.owns(self.charge()) {
+        if len < CHUNK || end > self.data().len() || !self.owned_by(ctx) {
             return None;
         }
         let base = match &self.0 {
@@ -377,17 +450,21 @@ impl Bytes {
     }
 
     pub(super) fn compiler_constant(&self) -> Self {
-        if self.charge().is_none() {
+        if self.owner().is_none() {
             return self.clone();
         }
         self.share(None)
     }
 
-    pub(super) fn charge(&self) -> &Option<Charge> {
+    pub(super) fn owned_by(&self, ctx: &CallContext) -> bool {
+        self.owner().is_some_and(|owner| ctx.owns_memory(owner))
+    }
+
+    pub(super) fn owner(&self) -> Option<&Arc<Memory>> {
         match &self.0 {
-            Repr::Owned(bytes, _) => &bytes.charge,
-            Repr::Shared(bytes, _) => &bytes.charge,
-            _ => &None,
+            Repr::Owned(bytes, _) => bytes.owner.as_ref(),
+            Repr::Shared(bytes, _) => bytes.owner.as_ref(),
+            _ => None,
         }
     }
 
@@ -398,7 +475,12 @@ impl Bytes {
             _ => return self.clone(),
         };
         Self(Repr::Shared(
-            PackedArc::new(Shared { data, charge }),
+            PackedArc::new(Shared {
+                owner: charge
+                    .map(|charge| charge.into_owner(data.capacity() + Self::shared_header_bytes())),
+                runes: AtomicUsize::new(0),
+                data,
+            }),
             bounds,
         ))
     }
@@ -406,7 +488,7 @@ impl Bytes {
     /// Shares the backing allocation while keeping each call's charges independent.
     #[inline]
     pub(crate) fn import(ctx: &mut CallContext, bytes: &Self) -> Result<Self> {
-        if bytes.is_inline() || ctx.owns(bytes.charge()) {
+        if bytes.is_inline() || bytes.owned_by(ctx) {
             return Ok(bytes.clone());
         }
         let capacity = match &bytes.0 {
@@ -460,7 +542,13 @@ impl Bytes {
         };
         let mut arc = packed.into_arc();
         let result = match Arc::get_mut(&mut arc) {
-            Some(owned) if owned.data.shared.get().is_none() && ctx.owns(&owned.charge) => {
+            Some(owned)
+                if owned.data.shared.get().is_none()
+                    && owned
+                        .owner
+                        .as_ref()
+                        .is_some_and(|owner| ctx.owns_memory(owner)) =>
+            {
                 Self::append_slices(owned, ctx, suffixes).map(|()| true)
             }
             _ => Ok(false),
@@ -497,7 +585,7 @@ impl Bytes {
                     target = new_len + headroom.saturating_sub(new_len) / 2;
                 }
             }
-            let mut storage = ctx.reserve(target)?;
+            let storage = ctx.reserve(target)?;
             if owned
                 .data
                 .original
@@ -507,13 +595,12 @@ impl Bytes {
                 return ctx.fail(ErrorKind::Memory, "allocation failed");
             }
             let actual_cap = owned.data.original.capacity();
-            if actual_cap != target {
-                storage = ctx.reserve(actual_cap)?;
+            if let Some(charge) = storage {
+                charge.replace_capacity(old_cap, actual_cap);
             }
-            if let Some(charge) = &mut owned.charge {
-                charge.release(old_cap);
+            if actual_cap > target {
+                ctx.check_memory(0)?;
             }
-            Charge::merge(&mut owned.charge, storage);
         }
         for suffix in suffixes {
             for chunk in suffix.chunks(CHUNK) {
@@ -524,6 +611,7 @@ impl Bytes {
                 owned.data.original.extend_from_slice(chunk);
             }
         }
+        *owned.runes.get_mut() = 0;
         if owned.data.original.capacity() > owned.data.original.len() {
             ctx.mark_grown_string();
         }
@@ -552,7 +640,10 @@ impl Bytes {
         let mut arc = packed.into_arc();
         if let Some(owned) = Arc::get_mut(&mut arc)
             && owned.data.shared.get().is_none()
-            && ctx.owns(&owned.charge)
+            && owned
+                .owner
+                .as_ref()
+                .is_some_and(|owner| ctx.owns_memory(owner))
         {
             Self::shrink_owned_to_exact(owned, ctx);
         }
@@ -567,11 +658,11 @@ impl Bytes {
         {
             owned.data.original.shrink_to_fit();
             let new_cap = owned.data.original.capacity();
-            if let Some(charge) = &mut owned.charge
+            if let Some(owner) = &owned.owner
                 && let Some(freed) = old_cap.checked_sub(new_cap)
                 && freed > 0
             {
-                charge.release(freed);
+                owner.release(freed);
             }
             drop(temporary);
         }
@@ -661,6 +752,44 @@ impl Drop for Data {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rune_cache_is_shared_by_clones_but_not_partial_views() {
+        let mut ctx = CallContext::new(Default::default());
+        let mut data = vec![b'a'; 2 * CHUNK];
+        data.extend_from_slice("é".as_bytes());
+        let mut buffer = Buffer::with_capacity(&mut ctx, data.len()).unwrap();
+        buffer.extend(&mut ctx, &data).unwrap();
+        let owned = Bytes::new(&mut ctx, buffer).unwrap();
+        let shared = Bytes::import(&mut ctx, &Bytes::from_slice(&data)).unwrap();
+        for bytes in [owned, shared] {
+            let view = bytes.view(&ctx, 0, 2 * CHUNK).unwrap();
+            assert_eq!(view.runes(&mut ctx).unwrap(), (2 * CHUNK, true));
+            assert_eq!(bytes.runes(&mut ctx).unwrap(), (2 * CHUNK + 1, true));
+            let steps = ctx.stats().steps;
+            assert_eq!(
+                bytes.clone().runes(&mut ctx).unwrap(),
+                (2 * CHUNK + 1, true)
+            );
+            assert_eq!(ctx.stats().steps, steps);
+            assert_eq!(view.runes(&mut ctx).unwrap(), (2 * CHUNK, true));
+        }
+    }
+
+    #[test]
+    fn append_can_complete_an_invalid_cached_rune() {
+        let mut ctx = CallContext::new(Default::default());
+        let mut buffer = Buffer::with_capacity(&mut ctx, 16).unwrap();
+        buffer.extend(&mut ctx, b"0123456789abcdef").unwrap();
+        let mut bytes = Bytes::new(&mut ctx, buffer).unwrap();
+        assert_eq!(bytes.runes(&mut ctx).unwrap(), (16, true));
+        assert!(bytes.known_ascii());
+        assert!(bytes.try_append_in_place(&mut ctx, &[0xc3]).unwrap());
+        assert_eq!(bytes.runes(&mut ctx).unwrap(), (17, false));
+        assert!(!bytes.known_ascii());
+        assert!(bytes.try_append_in_place(&mut ctx, &[0xa9]).unwrap());
+        assert_eq!(bytes.runes(&mut ctx).unwrap(), (17, true));
+    }
 
     #[test]
     fn key_comparisons_preserve_byte_equality_and_work_charges() {

@@ -184,6 +184,12 @@ The [differential tests](../../docs/checker-diff.md), extended to hosts, nested 
 
 ## Counter log
 
+- Cache heap string rune counts and skip known ASCII prefixes (VIBE-293).
+  Against `4ffe80f0`, 421 cases charge fewer steps; 205 charge one to
+  three more to locate the end of a bounded non-ASCII reverse search.
+  Applied only the 626 step deltas (34 conformance, 475 language, 117
+  replay). No peak or retained byte counters, observations or pre-existing
+  offsets were changed.
 - Skip object mapping, marking, export checks and snapshot walks when the
   container summary proves the work unnecessary. Against `4746ff56`, 365
   stable cases charge fewer steps and 211 use fewer peak bytes. Neither
