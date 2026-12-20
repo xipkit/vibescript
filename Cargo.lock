@@ -443,7 +443,7 @@ checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
 
 [[package]]
 name = "vibes"
-version = "0.101.0"
+version = "0.102.0"
 dependencies = [
  "cap-fs-ext",
  "cap-std",
@@ -460,7 +460,7 @@ dependencies = [
 
 [[package]]
 name = "vibescript"
-version = "0.101.0"
+version = "0.102.0"
 dependencies = [
  "cap-fs-ext",
  "cap-std",
@@ -484,7 +484,7 @@ dependencies = [
 
 [[package]]
 name = "vibescript-tools"
-version = "0.101.0"
+version = "0.102.0"
 dependencies = [
  "serde",
  "serde_json",
