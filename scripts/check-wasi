@@ -94,7 +94,7 @@ def main():
     parser.add_argument("--toolchain", type=Path, help="Rust install prefix with the wasm32-wasip1 standard library")
     parser.add_argument("--wasmtime", help="Wasmtime executable")
     parser.add_argument("--node", action="store_true", help="also run the suite, CLI and witness under Node")
-    parser.add_argument("--smoke", action="store_true", help="only build and run one case per debug binary")
+    parser.add_argument("--smoke", action="store_true", help="only build and smoke-test the debug binaries")
     args = parser.parse_args()
 
     env = {
@@ -191,6 +191,16 @@ def main():
         result = guest(runtime, [], vibes, ["-e", "1 + 2"], stdout=subprocess.PIPE, text=True)
         print(result.stdout, end="")
         assert result.stdout.strip() == "3", result.stdout
+
+        # Opening a child for writing needs explicit rights below a preopen.
+        tree = out / f"{runtime}-fmt"
+        source = tree / "nested" / "main.vibe"
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b"1 + 2  \r\n")
+        with source.open("rb") as original:
+            guest(runtime, [(tree, "/app")], vibes, ["fmt", "-w", "/app"])
+            assert os.path.samefile(original.fileno(), source), source
+            assert original.read() == b"1 + 2\n", source
 
         root, other = overlap_fixtures(out / f"{runtime}-overlap")
         guest(runtime, [(root, "/sandbox"), (other, "/sandbox/real")], witness, ["--overlap"])

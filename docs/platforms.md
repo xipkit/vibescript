@@ -56,7 +56,7 @@ Both default features and `--no-default-features` compile for WASI. The explicit
 
 ### Verification
 
-`scripts/check-wasi --smoke` builds and runs all three debug binaries under Wasmtime. It checks CLI evaluation without preopens, overlapping preopens in the filesystem witness and a host callback that re-enters the VM in the comparison binary. CI runs these checks on Rust 1.88.0 with `--node` to exercise both hosts.
+`scripts/check-wasi --smoke` builds and runs all three debug binaries under Wasmtime. It checks CLI evaluation without preopens, an in-place rewrite below a preopen, overlapping preopens in the filesystem witness and a host callback that re-enters the VM in the comparison binary. CI runs these checks on Rust 1.88.0 with `--node` to exercise both hosts.
 
 `scripts/check-wasi` also checks formatting and runs Clippy on both binaries in the standalone witness crate. It runs Clippy on the workspace for `wasm32-wasip1` in both feature configurations, then runs the full test suite, CLI checks and the filesystem witness under Wasmtime. The CLI checks include a module import and recursive `fmt` and `fix` walks.
 
