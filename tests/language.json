@@ -1104276,7 +1104276,7 @@
   {
     "name": "string_completion_number_19",
     "source": "def run(input: any) -> float\n\"\\x2d\\x30\\x2e\\x30\".to_f\nend\n",
-    "expected": 0
+    "expected": -0
   },
   {
     "name": "string_completion_number_21",
