@@ -682,17 +682,17 @@ mod dir {
                 // The raw import takes the name's bytes, which need not be
                 // UTF-8 on every host; the typed wrapper requires a `str`.
                 let leaf = leaf.as_bytes();
-                let rights = wasi::RIGHTS_FD_WRITE
-                    | wasi::RIGHTS_FD_FILESTAT_GET
-                    | wasi::RIGHTS_FD_FILESTAT_SET_SIZE;
+                let rights = wasip1::RIGHTS_FD_WRITE
+                    | wasip1::RIGHTS_FD_FILESTAT_GET
+                    | wasip1::RIGHTS_FD_FILESTAT_SET_SIZE;
                 let length = i32::try_from(leaf.len()).map_err(io::Error::other)?;
                 let rights = i64::try_from(rights).map_err(io::Error::other)?;
-                let mut fd = std::mem::MaybeUninit::<wasi::Fd>::uninit();
+                let mut fd = std::mem::MaybeUninit::<wasip1::Fd>::uninit();
                 // SAFETY: `parent` is a live descriptor and `leaf` a live
                 // buffer of the given length for the call, and `fd` has room
                 // for the descriptor the host writes on success.
                 let errno = unsafe {
-                    wasi::wasi_snapshot_preview1::path_open(
+                    wasip1::wasi_snapshot_preview1::path_open(
                         parent.as_raw_fd(),
                         0,
                         leaf.as_ptr() as i32,

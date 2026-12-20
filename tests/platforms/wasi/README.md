@@ -5,9 +5,12 @@ The main test suite runs on `wasm32-wasip1` with the repository mapped into the 
 Run it with the rest of the WASI checks from the repository root:
 
 ```sh
-scripts/check-wasi          # Wasmtime
-scripts/check-wasi --node   # Wasmtime, then Node
+scripts/check-wasi                 # Wasmtime
+scripts/check-wasi --node          # Wasmtime, then Node
+scripts/check-wasi --smoke --node  # Debug binaries on both hosts, as in the MSRV job
 ```
+
+The smoke checks run `vibes fmt -w` on a directory with a nested source file. The host verifies that the CLI shortened the file in place. This exercises the Preview 1 write rights needed when the file's parent is below the preopened directory.
 
 The script builds fixtures for each host, maps them at `/sandbox` and `/nested/sandbox`, and checks that module-loading counters agree between hosts. It uses normal stack limits. `node.mjs` runs any WASI command under Node with the same `--dir HOST::GUEST` mappings as Wasmtime.
 
