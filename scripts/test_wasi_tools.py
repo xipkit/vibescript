@@ -1,4 +1,4 @@
-"""Verify that toolchain, MSRV, fuzz, WASI tool and string casing pins stay aligned across manifests, scripts, CI, docs and notices."""
+"""Verify that toolchain, MSRV, fuzz, WASI tool, string casing and gate command pins stay aligned across manifests, scripts, CI, docs and notices."""
 
 from __future__ import annotations
 
@@ -33,6 +33,51 @@ _CASING_NOTICE_RE = re.compile(
     rf"golang\.org/x/text\s+({GO_MODULE_VERSION}),\s+"
     rf"both\s+using\s+Unicode\s+({VERSION})\."
 )
+GATE_JOBS = ("lint", "tests", "golden")
+_CHECK_PREAMBLE = (
+    "set -eu",
+    'repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)',
+    'cd "$repo"',
+    'if [ "$#" -gt 0 ]; then',
+    'echo "usage: scripts/check" >&2',
+    "exit 2",
+    "fi",
+)
+_CHECK_GOLDEN_CACHE_RE = re.compile(
+    r"""(?<![^\s'"=])\.cache/check-golden(?=/|\s|$|['"])"""
+)
+_CI_GOLDEN_CACHE_RE = re.compile(
+    r"""(?<![^\s'"=])\.cache/ci-golden(?=/|\s|$|['"])"""
+)
+_YAML_BLOCK_SCALAR_RE = re.compile(r"^([|>])([+-]?[1-9]?|[1-9]?[+-]?)\s*(?:#.*)?$")
+_YAML_STEP_KEY_RE = re.compile(r"^([A-Za-z0-9_-]+):(?:\s+(.*))?$")
+_CARGO_NO_FAIL_FAST_RE = re.compile(r" --no-fail-fast(?=\s|$)")
+_RUN_STEP_ALLOWED_KEYS = frozenset({"name", "run", "working-directory", "if"})
+_VERIFY_ARCH_STEP = {
+    "name": "Verify runner architecture",
+    "env": {"EXPECTED_ARCH": "${{ matrix.arch }}"},
+    "run": 'test "$(uname -m)" = "$EXPECTED_ARCH"',
+}
+_YAML_DOUBLE_ESCAPES = {
+    "0": "\0",
+    "a": "\a",
+    "b": "\b",
+    "t": "\t",
+    "\t": "\t",
+    "n": "\n",
+    "v": "\v",
+    "f": "\f",
+    "r": "\r",
+    "e": "\x1b",
+    " ": " ",
+    '"': '"',
+    "/": "/",
+    "\\": "\\",
+    "N": "\u0085",
+    "_": "\u00a0",
+    "L": "\u2028",
+    "P": "\u2029",
+}
 _RUSTUP_TOOLCHAIN_RE = re.compile(
     r"^RUSTUP_TOOLCHAIN:\s*['\"]?([^'\"\s#]+)['\"]?\s*(?:#.*)?$"
 )
@@ -664,6 +709,543 @@ def casing_notice_pins(
         )
     go_version, text_version, unicode_version = matches[0]
     return {"go": go_version, "text": text_version, "unicode": unicode_version}
+
+
+def _yaml_indent(line: str, index: int, source: str) -> int:
+    leading_ws = len(line) - len(line.lstrip())
+    indent = len(line) - len(line.lstrip(" "))
+    if leading_ws != indent:
+        raise AssertionError(
+            f"tab indentation is not valid YAML at line {index + 1} in {source}"
+        )
+    return indent
+
+
+def _unescape_yaml_double_quoted(inner: str, label: str) -> str:
+    out: list[str] = []
+    i = 0
+    while i < len(inner):
+        ch = inner[i]
+        if ch != "\\":
+            out.append(ch)
+            i += 1
+            continue
+        i += 1
+        if i >= len(inner):
+            raise AssertionError(f"trailing escape in double-quoted {label}")
+        esc = inner[i]
+        if esc in _YAML_DOUBLE_ESCAPES:
+            out.append(_YAML_DOUBLE_ESCAPES[esc])
+            i += 1
+        elif esc in ("x", "u", "U"):
+            width = {"x": 2, "u": 4, "U": 8}[esc]
+            hex_digits = inner[i + 1 : i + 1 + width]
+            if len(hex_digits) != width:
+                raise AssertionError(
+                    f"truncated \\{esc} escape in double-quoted {label}"
+                )
+            try:
+                out.append(chr(int(hex_digits, 16)))
+            except ValueError as exc:
+                raise AssertionError(
+                    f"invalid \\{esc} escape {hex_digits!r} in double-quoted {label}"
+                ) from exc
+            i += 1 + width
+        else:
+            raise AssertionError(
+                f"unsupported escape \\{esc} in double-quoted {label}"
+            )
+    return "".join(out)
+
+
+def _parse_step_yaml_scalar(raw: str, label: str) -> str:
+    value = raw.strip()
+    if value.startswith('"'):
+        match = re.match(r'^"((?:[^"\\]|\\.)*)"\s*(?:#.*)?$', value)
+        if not match:
+            raise AssertionError(f"malformed double-quoted {label}: {raw!r}")
+        unquoted = _unescape_yaml_double_quoted(match.group(1), label)
+        if not unquoted:
+            raise AssertionError(f"empty {label}")
+        return unquoted
+    return _parse_yaml_scalar(raw, label)
+
+
+def _consume_yaml_block_scalar(
+    lines: list[str],
+    idx: int,
+    key_indent: int,
+    header: str,
+    source: str,
+    label: str,
+) -> tuple[str, int]:
+    match = _YAML_BLOCK_SCALAR_RE.fullmatch(header)
+    if not match:
+        raise AssertionError(
+            f"malformed block scalar header for {label} in {source}: {header!r}"
+        )
+    style, modifiers = match.group(1), match.group(2)
+    chomp = ""
+    explicit_indent: int | None = None
+    for ch in modifiers:
+        if ch in "+-":
+            chomp = ch
+        else:
+            explicit_indent = int(ch)
+    block_indent = key_indent + explicit_indent if explicit_indent is not None else None
+    leading_blanks: list[str] = []
+    raw_lines: list[str] = []
+    while idx < len(lines):
+        line = lines[idx]
+        if line.strip(" ") == "":
+            if block_indent is None:
+                leading_blanks.append(line)
+            elif len(line) > block_indent:
+                raw_lines.append(line[block_indent:])
+            else:
+                raw_lines.append("")
+            idx += 1
+            continue
+        indent = _yaml_indent(line, idx, source)
+        if block_indent is None:
+            if indent <= key_indent:
+                break
+            for blank in leading_blanks:
+                if len(blank) > indent:
+                    raise AssertionError(
+                        f"leading blank line exceeds block scalar indent at line {idx + 1} in {source}"
+                    )
+                raw_lines.append("")
+            leading_blanks.clear()
+            block_indent = indent
+        elif indent < block_indent:
+            if indent <= key_indent or line.lstrip(" ").startswith("#"):
+                break
+            raise AssertionError(
+                f"inconsistent block scalar indentation at line {idx + 1} in {source}: {line!r}"
+            )
+        raw_lines.append(line[block_indent:])
+        idx += 1
+    if block_indent is None:
+        return ("\n" * len(leading_blanks) if chomp == "+" else ""), idx
+    body_lines = list(raw_lines)
+    if chomp != "+":
+        while body_lines and body_lines[-1] == "":
+            body_lines.pop()
+    if not body_lines:
+        return ("\n" * len(raw_lines) if chomp == "+" else ""), idx
+    trailing = "" if chomp == "-" else "\n"
+    if style == "|":
+        return "\n".join(body_lines) + trailing, idx
+    parts: list[str] = []
+    for i, current in enumerate(body_lines):
+        if i == 0:
+            parts.append(current)
+            continue
+        prev = body_lines[i - 1]
+        if current == "" or prev == "" or current[0] in (" ", "\t") or prev[0] in (" ", "\t"):
+            parts.append("\n" + current)
+        else:
+            parts.append(" " + current)
+    return "".join(parts) + trailing, idx
+
+
+def _parse_step_env_block(
+    lines: list[str], idx: int, env_key_indent: int, source: str
+) -> tuple[dict[str, str], int]:
+    env_map: dict[str, str] = {}
+    item_indent: int | None = None
+    while idx < len(lines):
+        line = lines[idx]
+        stripped = line.lstrip(" ")
+        if not stripped or stripped.startswith("#"):
+            idx += 1
+            continue
+        indent = _yaml_indent(line, idx, source)
+        if indent <= env_key_indent:
+            break
+        if item_indent is None:
+            item_indent = indent
+        elif indent != item_indent:
+            raise AssertionError(
+                f"unexpected env indentation at line {idx + 1} in {source}: {line!r}"
+            )
+        match = _YAML_STEP_KEY_RE.match(stripped)
+        if not match:
+            raise AssertionError(
+                f"expected env mapping entry at line {idx + 1} in {source}: {stripped!r}"
+            )
+        env_key = match.group(1)
+        raw_val = (match.group(2) or "").strip()
+        if env_key in env_map:
+            raise AssertionError(f"duplicate env key {env_key!r} in {source}")
+        env_map[env_key] = _parse_step_yaml_scalar(raw_val, f"env.{env_key} in {source}")
+        idx += 1
+    if not env_map:
+        raise AssertionError(f"empty env mapping in {source}")
+    return env_map, idx
+
+
+def _skip_indented_block(
+    lines: list[str], idx: int, key_indent: int, source: str
+) -> int:
+    while idx < len(lines):
+        line = lines[idx]
+        stripped = line.lstrip(" ")
+        if not stripped or stripped.startswith("#"):
+            idx += 1
+            continue
+        if _yaml_indent(line, idx, source) <= key_indent:
+            break
+        idx += 1
+    return idx
+
+
+def _parse_step_entry(
+    lines: list[str],
+    idx: int,
+    key_line: str,
+    key_indent: int,
+    step: dict[str, object],
+    source: str,
+) -> int:
+    match = _YAML_STEP_KEY_RE.match(key_line)
+    if not match:
+        raise AssertionError(
+            f"expected step mapping entry at line {idx + 1} in {source}: {key_line!r}"
+        )
+    key = match.group(1)
+    raw_val = (match.group(2) or "").strip()
+    if key in step:
+        raise AssertionError(f"duplicate step key {key!r} at line {idx + 1} in {source}")
+    idx += 1
+    if not raw_val or raw_val.startswith("#"):
+        if key == "env":
+            env_map, idx = _parse_step_env_block(lines, idx, key_indent, source)
+            step[key] = env_map
+            return idx
+        if key == "with":
+            step[key] = True
+            return _skip_indented_block(lines, idx, key_indent, source)
+        raise AssertionError(
+            f"empty or unsupported nested mapping for step key {key!r} at line {idx} in {source}"
+        )
+    if _YAML_BLOCK_SCALAR_RE.fullmatch(raw_val):
+        block_text, idx = _consume_yaml_block_scalar(
+            lines, idx, key_indent, raw_val, source, f"step {key}"
+        )
+        if not block_text.strip():
+            raise AssertionError(f"empty block scalar for step {key!r} in {source}")
+        step[key] = block_text
+        return idx
+    step[key] = _parse_step_yaml_scalar(raw_val, f"step {key} in {source}")
+    while idx < len(lines):
+        next_line = lines[idx]
+        stripped = next_line.lstrip(" ")
+        if not stripped or stripped.startswith("#"):
+            idx += 1
+            continue
+        if _yaml_indent(next_line, idx, source) > key_indent:
+            raise AssertionError(
+                f"unexpected continuation line for step {key!r} at line {idx + 1} in {source}: {next_line!r}"
+            )
+        break
+    return idx
+
+
+def _parse_steps_block(
+    lines: list[str], idx: int, steps_key_indent: int, source: str
+) -> tuple[list[dict[str, object]], int]:
+    steps: list[dict[str, object]] = []
+    dash_indent: int | None = None
+    while idx < len(lines):
+        line = lines[idx]
+        stripped = line.lstrip(" ")
+        if not stripped or stripped.startswith("#"):
+            idx += 1
+            continue
+        indent = _yaml_indent(line, idx, source)
+        if indent < steps_key_indent or (
+            indent == steps_key_indent and not stripped.startswith("-")
+        ):
+            break
+        if dash_indent is None:
+            dash_indent = indent
+        elif indent != dash_indent:
+            raise AssertionError(
+                f"unexpected step indentation at line {idx + 1} in {source}: {line!r}"
+            )
+        if stripped != "-" and not stripped.startswith("- "):
+            raise AssertionError(
+                f"expected step sequence item at line {idx + 1} in {source}: {line!r}"
+            )
+        step: dict[str, object] = {}
+        step_key_indent: int | None = None
+        if stripped == "-":
+            idx += 1
+        else:
+            after_dash = stripped[2:]
+            extra = len(after_dash) - len(after_dash.lstrip(" "))
+            first_text = after_dash.lstrip(" ")
+            if not first_text or first_text.startswith("#"):
+                idx += 1
+            else:
+                step_key_indent = dash_indent + 2 + extra
+                idx = _parse_step_entry(
+                    lines, idx, first_text, step_key_indent, step, source
+                )
+        while idx < len(lines):
+            next_line = lines[idx]
+            next_stripped = next_line.lstrip(" ")
+            if not next_stripped or next_stripped.startswith("#"):
+                idx += 1
+                continue
+            next_indent = _yaml_indent(next_line, idx, source)
+            if next_indent <= dash_indent:
+                break
+            if step_key_indent is None:
+                step_key_indent = next_indent
+            elif next_indent != step_key_indent:
+                raise AssertionError(
+                    f"unexpected step key indentation at line {idx + 1} in {source}: {next_line!r}"
+                )
+            idx = _parse_step_entry(
+                lines, idx, next_stripped, step_key_indent, step, source
+            )
+        if not step:
+            raise AssertionError(f"empty step in {source}")
+        steps.append(step)
+    return steps, idx
+
+
+def job_steps(
+    text: str, job: str, source: str = "ci.yml"
+) -> list[dict[str, object]]:
+    """Extract jobs.<job>.steps mappings from a GitHub Actions workflow file."""
+    lines = text.splitlines()
+    in_jobs = False
+    jobs_sections = 0
+    job_indent: int | None = None
+    in_job = False
+    found_jobs = 0
+    job_key_indent: int | None = None
+    found_steps = 0
+    steps: list[dict[str, object]] = []
+    job_re = re.compile(rf"^{re.escape(job)}:\s*(?:#.*)?$")
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
+        stripped = line.lstrip(" ")
+        if not stripped or stripped.startswith("#"):
+            idx += 1
+            continue
+        indent = _yaml_indent(line, idx, source)
+        if indent == 0:
+            in_jobs = bool(re.match(r"^jobs:\s*(?:#.*)?$", line))
+            if in_jobs:
+                jobs_sections += 1
+            job_indent = None
+            in_job = False
+            job_key_indent = None
+            idx += 1
+            continue
+        if not in_jobs:
+            idx += 1
+            continue
+        if job_indent is None:
+            job_indent = indent
+        if indent == job_indent:
+            in_job = bool(job_re.match(stripped))
+            if in_job:
+                found_jobs += 1
+            job_key_indent = None
+            idx += 1
+            continue
+        if indent < job_indent or not in_job:
+            idx += 1
+            continue
+        if job_key_indent is None:
+            job_key_indent = indent
+        if indent == job_key_indent and re.match(r"^steps:\s*(?:#.*)?$", stripped):
+            found_steps += 1
+            parsed_steps, idx = _parse_steps_block(
+                lines, idx + 1, job_key_indent, source
+            )
+            steps.extend(parsed_steps)
+            continue
+        idx += 1
+    if jobs_sections != 1:
+        raise AssertionError(
+            f"expected exactly one top-level jobs section in {source}, found {jobs_sections}"
+        )
+    if found_jobs != 1:
+        raise AssertionError(
+            f"expected exactly one jobs.{job} in {source}, found {found_jobs}"
+        )
+    if found_steps != 1 or not steps:
+        raise AssertionError(
+            f"expected exactly one non-empty jobs.{job}.steps in {source}, found {found_steps} with {len(steps)} steps"
+        )
+    return steps
+
+
+def split_shell_commands(text: str, source: str = "shell") -> list[str]:
+    """Split shell script text into logical non-comment command lines."""
+    commands: list[str] = []
+    pending: str | None = None
+    for line in text.splitlines():
+        if pending is None:
+            stripped = line.lstrip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            current = line
+        else:
+            if pending[:-1].endswith((" ", "\t")):
+                current = f"{pending[:-1].rstrip()} {line.lstrip()}"
+            else:
+                current = pending[:-1] + line
+        trailing_backslashes = len(current) - len(current.rstrip("\\"))
+        if trailing_backslashes % 2 == 1:
+            pending = current
+        else:
+            pending = None
+            cleaned = current.strip()
+            if cleaned:
+                commands.append(cleaned)
+    if pending is not None:
+        raise AssertionError(f"unterminated line continuation in {source}: {pending!r}")
+    return commands
+
+
+def local_gate_commands(text: str, source: str = "scripts/check") -> list[str]:
+    """Extract the gate commands from scripts/check after verifying its preamble."""
+    lines = split_shell_commands(text, source)
+    if tuple(lines[: len(_CHECK_PREAMBLE)]) != _CHECK_PREAMBLE:
+        raise AssertionError(
+            f"unexpected preamble in {source}: {lines[: len(_CHECK_PREAMBLE)]!r}"
+        )
+    commands = lines[len(_CHECK_PREAMBLE) :]
+    if not commands:
+        raise AssertionError(f"expected at least one command in {source}")
+    return commands
+
+
+def _unwrap_local_cd_scripts(cmd: str) -> tuple[str | None, str]:
+    prefix = "(cd scripts && "
+    if not (cmd.startswith(prefix) and cmd.endswith(")")):
+        return None, cmd
+    depth = 0
+    in_single = False
+    in_double = False
+    escaped = False
+    for index, ch in enumerate(cmd):
+        if escaped:
+            escaped = False
+            continue
+        if in_single:
+            if ch == "'":
+                in_single = False
+            continue
+        if in_double:
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+            continue
+        if ch == "\\":
+            escaped = True
+        elif ch == "'":
+            in_single = True
+        elif ch == '"':
+            in_double = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                if index != len(cmd) - 1:
+                    return None, cmd
+                inner = cmd[len(prefix) : -1]
+                if not inner or inner != inner.strip():
+                    return None, cmd
+                return "scripts", inner
+    return None, cmd
+
+
+def normalize_local_gate_command(raw_cmd: str) -> tuple[str | None, str]:
+    """Normalize intentional local-only differences in a scripts/check command."""
+    working_dir, cmd = _unwrap_local_cd_scripts(raw_cmd)
+    cmd = _CHECK_GOLDEN_CACHE_RE.sub(".cache/golden", cmd)
+    return working_dir, cmd
+
+
+def normalize_ci_gate_command(
+    raw_cmd: str, working_dir: str | None = None
+) -> tuple[str | None, str]:
+    """Normalize intentional CI-only differences in a ci.yml gate command."""
+    cmd = _CI_GOLDEN_CACHE_RE.sub(".cache/golden", raw_cmd)
+    head, sep, tail = cmd.partition(" -- ")
+    if head.startswith("./scripts/cargo test "):
+        head = _CARGO_NO_FAIL_FAST_RE.sub("", head, count=1)
+        cmd = head + sep + tail
+    return working_dir, cmd
+
+
+def local_normalized_gate_commands(
+    text: str, source: str = "scripts/check"
+) -> list[tuple[str | None, str]]:
+    """Extract and normalize the gate command sequence from scripts/check."""
+    return [normalize_local_gate_command(cmd) for cmd in local_gate_commands(text, source)]
+
+
+def ci_gate_commands(
+    text: str,
+    jobs: tuple[str, ...] = GATE_JOBS,
+    source: str = "ci.yml",
+) -> list[tuple[str | None, str]]:
+    """Extract and normalize the gate command sequence from ci.yml jobs."""
+    commands: list[tuple[str | None, str]] = []
+    for job in jobs:
+        for step in job_steps(text, job, source):
+            if "run" not in step:
+                continue
+            if "uses" in step:
+                raise AssertionError(
+                    f"step in {job} ({source}) mixes uses and run: {step!r}"
+                )
+            if step.get("name") == _VERIFY_ARCH_STEP["name"]:
+                if step != _VERIFY_ARCH_STEP:
+                    raise AssertionError(
+                        f"unexpected Verify runner architecture step in {job} ({source}): {step!r}"
+                    )
+                continue
+            unexpected_keys = set(step) - _RUN_STEP_ALLOWED_KEYS
+            if unexpected_keys:
+                raise AssertionError(
+                    f"unsupported step keys {sorted(unexpected_keys)!r} in {job} ({source}): {step!r}"
+                )
+            if "if" in step and step["if"] != "${{ !cancelled() }}":
+                raise AssertionError(
+                    f"unexpected step condition {step['if']!r} in {job} ({source})"
+                )
+            working_dir = step.get("working-directory")
+            if working_dir is not None and not isinstance(working_dir, str):
+                raise AssertionError(
+                    f"expected string working-directory in {job} ({source}), found {working_dir!r}"
+                )
+            run_text = step["run"]
+            if not isinstance(run_text, str):
+                raise AssertionError(
+                    f"expected string run script in {job} ({source}), found {run_text!r}"
+                )
+            step_commands = split_shell_commands(run_text, f"{source} ({job})")
+            if not step_commands:
+                raise AssertionError(f"empty run step in {job} ({source}): {step!r}")
+            for raw_cmd in step_commands:
+                commands.append(normalize_ci_gate_command(raw_cmd, working_dir))
+    if not commands:
+        raise AssertionError(f"expected at least one CI gate command in {source}")
+    return commands
 
 
 class WasiToolPinsTests(unittest.TestCase):
@@ -1337,6 +1919,213 @@ class StringCasingPinsTests(unittest.TestCase):
             with self.subTest(bad=bad):
                 with self.assertRaises(AssertionError):
                     casing_notice_pins(bad)
+
+
+class GateCommandsParityTests(unittest.TestCase):
+    def _check_text(self) -> str:
+        return (wasi_tools.ROOT / "scripts/check").read_text(encoding="utf-8")
+
+    def _ci_text(self) -> str:
+        return (wasi_tools.ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+
+    def test_scripts_check_matches_ci_lint_tests_and_golden(self) -> None:
+        local = local_normalized_gate_commands(self._check_text())
+        ci = ci_gate_commands(self._ci_text())
+        self.assertEqual(local, ci)
+
+    def test_local_gate_commands_parser(self) -> None:
+        sample = "\n".join(
+            [
+                "#!/bin/sh",
+                "# Comment",
+                *_CHECK_PREAMBLE,
+                "./scripts/cargo fmt --check",
+                "# skipped comment \\",
+                "./scripts/cargo clippy \\",
+                "  --locked --workspace",
+                "(cd scripts && python3 -m unittest test_wasi_tools)",
+            ]
+        )
+        self.assertEqual(
+            local_gate_commands(sample),
+            [
+                "./scripts/cargo fmt --check",
+                "./scripts/cargo clippy --locked --workspace",
+                "(cd scripts && python3 -m unittest test_wasi_tools)",
+            ],
+        )
+        self.assertEqual(
+            local_normalized_gate_commands(sample),
+            [
+                (None, "./scripts/cargo fmt --check"),
+                (None, "./scripts/cargo clippy --locked --workspace"),
+                ("scripts", "python3 -m unittest test_wasi_tools"),
+            ],
+        )
+        for bad in (
+            "#!/bin/sh\n./scripts/cargo fmt --check\n",
+            "\n".join(["#!/bin/sh", *_CHECK_PREAMBLE]),
+            "\n".join(["#!/bin/sh", *_CHECK_PREAMBLE, "./scripts/cargo fmt \\"]),
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(AssertionError):
+                    local_gate_commands(bad)
+
+    def test_job_steps_parser(self) -> None:
+        sample = (
+            "jobs:\n"
+            "  lint:\n"
+            "    steps:\n"
+            "      - name: Checkout\n"
+            "        uses: actions/checkout@abc\n"
+            "        with:\n"
+            "          persist-credentials: false\n"
+            "      - name: Verify runner architecture\n"
+            "        env:\n"
+            "          EXPECTED_ARCH: ${{ matrix.arch }}\n"
+            "        run: 'test \"$(uname -m)\" = \"$EXPECTED_ARCH\"'\n"
+            "      - name: Multi\n"
+            "        if: ${{ !cancelled() }}\n"
+            "        run: |\n"
+            "          # shell comment\n"
+            "          mkdir -p .cache/ci-golden\n\n"
+            "          python3 scripts/golden.py --observations .cache/ci-golden/simd.jsonl\n"
+            "      -\n"
+            "        working-directory: scripts\n"
+            '        run: "python3 -m unittest \\"test_a\\""\n'
+            "      - name: Folded\n"
+            "        run: >-\n"
+            "          ./scripts/cargo test --locked\n"
+            "          --workspace --no-fail-fast\n"
+        )
+        self.assertEqual(
+            ci_gate_commands(sample, jobs=("lint",)),
+            [
+                (None, "mkdir -p .cache/golden"),
+                (None, "python3 scripts/golden.py --observations .cache/golden/simd.jsonl"),
+                ("scripts", 'python3 -m unittest "test_a"'),
+                (None, "./scripts/cargo test --locked --workspace"),
+            ],
+        )
+        for bad in (
+            "jobs:\n  other:\n    steps:\n      - run: echo ok\n",
+            "jobs:\n  lint:\n    runs-on: ubuntu-latest\n",
+            "jobs:\n  lint:\n    steps:\n\t  - run: echo tab\n",
+            "jobs:\n  lint:\n    steps:\n      - run: echo a\n        run: echo b\n",
+            "jobs:\n  lint:\n    steps:\n      - run: echo a\n        extra\n",
+            "jobs:\n  lint:\n    steps:\n      - run: |\n          # only comment\n",
+            "jobs:\n  lint:\n    steps:\n      - uses: a/b\n        run: echo both\n",
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(AssertionError):
+                    ci_gate_commands(bad, jobs=("lint",))
+
+    def test_gate_parity_mutations_fail(self) -> None:
+        check_text = self._check_text()
+        ci_text = self._ci_text()
+        baseline_local = local_normalized_gate_commands(check_text)
+        baseline_ci = ci_gate_commands(ci_text)
+        self.assertEqual(baseline_local, baseline_ci)
+
+        # Dropping a flag on either side fails.
+        for mutated_local in (
+            check_text.replace(" --locked --workspace", " --workspace", 1),
+            check_text.replace(" --exclude vibescript-checker-footprint", "", 1),
+            check_text.replace(" --no-build", "", 1),
+        ):
+            with self.subTest(dropped_local=mutated_local):
+                self.assertNotEqual(mutated_local, check_text)
+                self.assertNotEqual(local_normalized_gate_commands(mutated_local), baseline_ci)
+
+        for mutated_ci in (
+            ci_text.replace(" test_wasi_tools", "", 1),
+            ci_text.replace(" -- -D warnings", "", 1),
+            ci_text.replace(" --locked --workspace", " --workspace", 1),
+        ):
+            with self.subTest(dropped_ci=mutated_ci):
+                self.assertNotEqual(mutated_ci, ci_text)
+                self.assertNotEqual(baseline_local, ci_gate_commands(mutated_ci))
+
+        # Reordering commands fails.
+        swapped_check = check_text.replace(
+            "mkdir -p .cache/check-golden\n"
+            "python3 scripts/golden.py --observations .cache/check-golden/simd.jsonl\n"
+            'CARGO_HOME="$PWD/.cache/cargo" CARGO_NET_OFFLINE=true python3 scripts/xipkit_bench.py --validate',
+            'CARGO_HOME="$PWD/.cache/cargo" CARGO_NET_OFFLINE=true python3 scripts/xipkit_bench.py --validate\n'
+            "mkdir -p .cache/check-golden\n"
+            "python3 scripts/golden.py --observations .cache/check-golden/simd.jsonl",
+        )
+        self.assertNotEqual(swapped_check, check_text)
+        self.assertNotEqual(local_normalized_gate_commands(swapped_check), baseline_ci)
+
+        # Unrecognized differences are not normalized away.
+        for mutated_local in (
+            check_text.replace(
+                "./scripts/cargo test --locked --workspace --doc --all-features",
+                "./scripts/cargo test --locked --workspace --doc --all-features --no-fail-fast",
+            ),
+            check_text.replace(".cache/check-golden/simd.jsonl", ".cache/ci-golden/simd.jsonl", 1),
+            check_text.replace(".cache/check-golden/simd.jsonl", ".cache/check-golden-v2/simd.jsonl", 1),
+            check_text.replace("(cd scripts && ", "(cd tools && "),
+            check_text.replace(
+                "(cd scripts && python3 -m unittest test_compare test_golden test_footprint test_xipkit_bench test_wasi_tools)",
+                "python3 -m unittest test_compare test_golden test_footprint test_xipkit_bench test_wasi_tools",
+            ),
+            check_text + '\ntest "$(uname -m)" = "$EXPECTED_ARCH"\n',
+        ):
+            with self.subTest(mutated_local=mutated_local):
+                self.assertNotEqual(mutated_local, check_text)
+                self.assertNotEqual(local_normalized_gate_commands(mutated_local), baseline_ci)
+
+        for mutated_ci in (
+            ci_text.replace("-- -D warnings", "-- -D warnings --no-fail-fast", 1),
+            ci_text.replace("--no-fail-fast", "--no-fail-fast --no-fail-fast", 1),
+            ci_text.replace(
+                "--doc --all-features",
+                "--doc --all-features -- --no-fail-fast",
+            ),
+            ci_text.replace(".cache/ci-golden/simd.jsonl", ".cache/check-golden/simd.jsonl", 1),
+            ci_text.replace(".cache/ci-golden/simd.jsonl", ".cache/ci-golden-v2/simd.jsonl", 1),
+            ci_text.replace("        working-directory: scripts\n", ""),
+            ci_text.replace("working-directory: scripts", "working-directory: tools"),
+            ci_text.replace(
+                "run: python3 -m unittest",
+                "run: (cd scripts && python3 -m unittest",
+            ).replace(" test_wasi_tools", " test_wasi_tools)"),
+        ):
+            with self.subTest(mutated_ci=mutated_ci):
+                self.assertNotEqual(mutated_ci, ci_text)
+                self.assertNotEqual(baseline_local, ci_gate_commands(mutated_ci))
+
+        for rejected_ci in (
+            ci_text.replace("if: ${{ !cancelled() }}", "if: false", 1),
+            ci_text.replace(
+                "run: ./scripts/cargo fmt --check",
+                "continue-on-error: true\n        run: ./scripts/cargo fmt --check",
+            ),
+            ci_text.replace(
+                "run: ./scripts/cargo fmt --check",
+                "shell: sh\n        run: ./scripts/cargo fmt --check",
+            ),
+            ci_text.replace(
+                "run: ./scripts/cargo fmt --check",
+                "env:\n          EXTRA: 1\n        run: ./scripts/cargo fmt --check",
+            ),
+            ci_text.replace(
+                'run: test "$(uname -m)" = "$EXPECTED_ARCH"',
+                'run: test "$(uname -m)" = "$EXPECTED_ARCH" && echo extra',
+                1,
+            ),
+            ci_text.replace(
+                "EXPECTED_ARCH: ${{ matrix.arch }}",
+                "EXPECTED_ARCH: arm64",
+                1,
+            ),
+        ):
+            with self.subTest(rejected_ci=rejected_ci):
+                self.assertNotEqual(rejected_ci, ci_text)
+                with self.assertRaises(AssertionError):
+                    ci_gate_commands(rejected_ci)
 
 
 if __name__ == "__main__":

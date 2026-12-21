@@ -16,9 +16,9 @@ fi
 ./scripts/cargo test --locked --workspace --profile gate --all-targets --all-features
 ./scripts/cargo test --locked --workspace --exclude vibescript-checker-footprint --profile gate --all-targets --no-default-features
 ./scripts/cargo test --locked --workspace --doc --all-features
-CARGO_HOME="$PWD/.cache/cargo" CARGO_NET_OFFLINE=true python3 scripts/xipkit_bench.py --validate
 mkdir -p .cache/check-golden
 python3 scripts/golden.py --observations .cache/check-golden/simd.jsonl
+CARGO_HOME="$PWD/.cache/cargo" CARGO_NET_OFFLINE=true python3 scripts/xipkit_bench.py --validate
 ./scripts/cargo build --locked --offline --workspace --profile gate --no-default-features --example golden
 ./scripts/cargo build --locked --offline --workspace --profile gate --no-default-features --bin vibes
 python3 scripts/golden.py --no-build --observations .cache/check-golden/portable.jsonl
