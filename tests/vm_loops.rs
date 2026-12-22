@@ -1,7 +1,7 @@
 use vibescript::{CallOptions, Engine, ErrorKind, Limits, Value};
 
 #[test]
-fn fused_loop_work_preserves_step_boundaries_and_numeric_semantics() {
+fn fused_instructions_preserve_step_boundaries_and_values() {
     // Counts come from the unfused VM, including entry and return work.
     for (source, steps, expected) in [
         (
@@ -29,6 +29,16 @@ fn fused_loop_work_preserves_step_boundaries_and_numeric_semantics() {
             152,
             Value::int(7),
         ),
+        (
+            "def run -> string\n s = \"abcdefghijklmn\"\n s += \"o\"\n saved = s\n s += \"pqrstuv\"\n s += \"w\"\n saved + s\nend",
+            42,
+            Value::bytes("abcdefghijklmnoabcdefghijklmnopqrstuvw"),
+        ),
+        (
+            "def run -> string\n s = \"abcdefghijklmn\"\n s += \"o\"\n s += \"pqrstuv\"\n s += \"w\"\nend",
+            30,
+            Value::bytes("abcdefghijklmnopqrstuvw"),
+        ),
     ] {
         let script = Engine::new().compile(source).unwrap();
         for limit in 0..=steps {
@@ -51,6 +61,7 @@ fn fused_loop_work_preserves_step_boundaries_and_numeric_semantics() {
                 let result = result.unwrap();
                 assert_eq!(result.stats.steps, steps, "{source}");
                 assert_eq!(result.value.as_int(), expected.as_int(), "{source}");
+                assert_eq!(result.value.as_bytes(), expected.as_bytes(), "{source}");
                 assert_eq!(result.value.type_name(), expected.type_name(), "{source}");
                 assert_eq!(result.value.truthy(), expected.truthy(), "{source}");
             }
