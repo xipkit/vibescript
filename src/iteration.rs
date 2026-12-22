@@ -83,6 +83,14 @@ pub(crate) enum MethodKind {
 }
 
 impl MethodKind {
+    /// Maps produce one value per item in the driver's receiver snapshot.
+    fn output_capacity(self, length: i128) -> usize {
+        match self {
+            Self::Map | Self::MapIndex => crate::numeric::to_usize(length),
+            _ => 0,
+        }
+    }
+
     pub(crate) fn parse(name: &str) -> Option<Self> {
         Some(match name {
             "each" => Self::Each,

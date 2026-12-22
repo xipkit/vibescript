@@ -184,6 +184,12 @@ The [differential tests](../../docs/checker-diff.md), extended to hosts, nested 
 
 ## Counter log
 
+- Reserve one output slot per input for `map` and `map_with_index` (VIBE-326).
+  Against `16bf9c8b`, 4,133 cases retain fewer bytes and none retain more.
+  Peaks fall in 4,288 cases and rise by 16 to 64 bytes in 79 because the
+  reservation now overlaps the first block call. Applied only the 4,430
+  measured deltas (47 conformance, 4,138 language, one compatibility and
+  244 replay). Steps, observations and existing counter offsets are unchanged.
 - Cache heap string rune counts and skip known ASCII prefixes (VIBE-293).
   Against `4ffe80f0`, 421 cases charge fewer steps; 205 charge one to
   three more to locate the end of a bounded non-ASCII reverse search.
