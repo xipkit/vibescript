@@ -63,19 +63,22 @@ jobs:
         uses: ./.github/actions/setup
         with:
           cache-key: msrv
-          target: wasm32-wasip1
+      - name: Install both WASI targets
+        run: rustup target add wasm32-wasip1 wasm32-wasip2 --toolchain "$RUSTUP_TOOLCHAIN"
       - name: Check with all features
         run: ./scripts/cargo check --locked --workspace --all-features
       - name: Check without default features
         run: ./scripts/cargo check --locked --workspace --no-default-features
       - name: Fetch locked WASI witness dependencies
         run: ./scripts/cargo fetch --locked --manifest-path tests/platforms/wasi/Cargo.toml
-      - name: Check the WASI witness
-        run: ./scripts/cargo check --locked --manifest-path tests/platforms/wasi/Cargo.toml --target wasm32-wasip1
+      - name: Check the WASI witness on both targets
+        run: ./scripts/cargo check --locked --manifest-path tests/platforms/wasi/Cargo.toml --target wasm32-wasip1 --target wasm32-wasip2
       - name: Set up Wasmtime
         uses: ./.github/actions/setup-wasmtime
-      - name: Run the debug WASI binaries under Wasmtime and Node
+      - name: Run Preview 1 modules under Wasmtime and Node
         run: python3 scripts/check-wasi --smoke --node
+      - name: Run Preview 2 components under Wasmtime
+        run: python3 scripts/check-wasi --smoke --target wasm32-wasip2
 
   tests:
     name: Tests (${{ matrix.os }})
@@ -183,9 +186,13 @@ jobs:
         run: python3 -m unittest test_compare test_golden test_footprint test_xipkit_bench test_wasi_tools
 
   wasi:
-    name: WASI
+    name: WASI (${{ matrix.target }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [wasm32-wasip1, wasm32-wasip2]
     steps:
       - name: Check out the repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -194,14 +201,14 @@ jobs:
       - name: Set up Rust and Cargo
         uses: ./.github/actions/setup
         with:
-          cache-key: wasi
-          target: wasm32-wasip1
+          cache-key: wasi-${{ matrix.target }}
+          target: ${{ matrix.target }}
       - name: Fetch locked WASI witness dependencies
         run: ./scripts/cargo fetch --locked --manifest-path tests/platforms/wasi/Cargo.toml
       - name: Set up Wasmtime
         uses: ./.github/actions/setup-wasmtime
       - name: Check WASI Clippy, tests, CLI and filesystem witness
-        run: python3 scripts/check-wasi
+        run: python3 scripts/check-wasi --target ${{ matrix.target }}
 
   wasi-playground:
     name: WASI playground
