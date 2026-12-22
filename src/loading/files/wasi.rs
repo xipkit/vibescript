@@ -4,10 +4,9 @@ use rustix::{
     io::Errno,
 };
 use std::{
-    ffi::{OsStr, OsString},
+    ffi::OsStr,
     fs::File,
     io,
-    os::wasi::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
 };
 
@@ -44,7 +43,7 @@ impl Dir {
             ));
         }
         target.truncate(count);
-        Ok(PathBuf::from(OsString::from_vec(target)))
+        link_path(target)
     }
 
     pub(super) fn open_dir_nofollow(&self, name: &OsStr) -> io::Result<Self> {
@@ -96,10 +95,9 @@ impl Metadata {
 }
 
 pub(super) struct ReadDir(rustix::fs::Dir);
-pub(super) struct DirEntry(rustix::fs::DirEntry);
 
 impl Iterator for ReadDir {
-    type Item = io::Result<DirEntry>;
+    type Item = io::Result<rustix::fs::DirEntry>;
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
@@ -111,14 +109,22 @@ impl Iterator for ReadDir {
             {
                 continue;
             }
-            return Some(entry.map(DirEntry).map_err(Into::into));
+            return Some(entry.map_err(Into::into));
         }
     }
 }
 
-impl DirEntry {
-    pub(super) fn file_name(&self) -> &OsStr {
-        OsStr::from_bytes(self.0.file_name().to_bytes())
+fn link_path(bytes: Vec<u8>) -> io::Result<PathBuf> {
+    #[cfg(target_env = "p1")]
+    {
+        use std::{ffi::OsString, os::wasi::ffi::OsStringExt};
+        Ok(PathBuf::from(OsString::from_vec(bytes)))
+    }
+    #[cfg(target_env = "p2")]
+    {
+        let target = String::from_utf8(bytes)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        Ok(PathBuf::from(target))
     }
 }
 

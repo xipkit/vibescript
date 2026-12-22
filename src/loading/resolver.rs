@@ -325,16 +325,16 @@ fn relative_name(ctx: &mut CallContext, caller: &[u8], request: &[u8]) -> Result
     Value::from_bytes(ctx, normalized)
 }
 
-#[cfg(any(unix, target_os = "wasi"))]
+#[cfg(any(unix, target_env = "p1"))]
 fn native_path(bytes: &[u8]) -> Result<&Path> {
     #[cfg(unix)]
     use std::os::unix::ffi::OsStrExt;
-    #[cfg(target_os = "wasi")]
+    #[cfg(target_env = "p1")]
     use std::os::wasi::ffi::OsStrExt;
     Ok(Path::new(std::ffi::OsStr::from_bytes(bytes)))
 }
 
-#[cfg(not(any(unix, target_os = "wasi")))]
+#[cfg(not(any(unix, target_env = "p1")))]
 fn native_path(bytes: &[u8]) -> Result<&Path> {
     let text =
         std::str::from_utf8(bytes).map_err(|_| super::argument("module name is not UTF-8"))?;

@@ -134,8 +134,12 @@ fn spelling_from_directory(
         match entry {
             Some(Ok(entry)) => {
                 let filename = entry.file_name();
-                ctx.charge(filename.as_encoded_bytes().len() as u64)?;
-                if filename == name {
+                #[cfg(target_os = "wasi")]
+                let bytes = filename.to_bytes();
+                #[cfg(not(target_os = "wasi"))]
+                let bytes = filename.as_encoded_bytes();
+                ctx.charge(bytes.len() as u64)?;
+                if bytes == name.as_encoded_bytes() {
                     return Ok(true);
                 }
             }

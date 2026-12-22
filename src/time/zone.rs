@@ -617,15 +617,15 @@ impl Zone {
                 let tz = tz.as_encoded_bytes();
                 let tz = tz.strip_prefix(b":").unwrap_or(tz);
                 if tz.starts_with(b"/") {
-                    #[cfg(any(unix, target_os = "wasi"))]
+                    #[cfg(any(unix, target_env = "p1"))]
                     let path = {
                         #[cfg(unix)]
                         use std::os::unix::ffi::OsStrExt;
-                        #[cfg(target_os = "wasi")]
+                        #[cfg(target_env = "p1")]
                         use std::os::wasi::ffi::OsStrExt;
                         Some(Path::new(std::ffi::OsStr::from_bytes(tz)))
                     };
-                    #[cfg(not(any(unix, target_os = "wasi")))]
+                    #[cfg(not(any(unix, target_env = "p1")))]
                     let path = std::str::from_utf8(tz).ok().map(Path::new);
                     match path {
                         Some(path) => Self::file(ctx, path, &mut unreadable)?,
