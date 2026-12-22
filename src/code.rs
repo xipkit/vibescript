@@ -2,6 +2,15 @@ use crate::checked::Checked;
 use crate::{CallContext, Error, Result, bytecode::Program, capability::Registered};
 use std::{collections::BTreeMap, fmt, sync::Arc};
 
+mod modules;
+pub(crate) use modules::Dependencies;
+
+enum Unit<'a> {
+    Script,
+    File(Option<crate::loading::Origin>),
+    Pair(&'a mut Dependencies),
+}
+
 pub(crate) struct Code {
     pub program: Program,
     pub hosts: Vec<Registered>,
@@ -43,8 +52,7 @@ impl Code {
             source,
             registered.iter(),
             &Arc::default(),
-            false,
-            None,
+            Unit::Script,
             &(),
             None,
         )
@@ -63,8 +71,7 @@ impl Code {
             source,
             registered.iter(),
             declared,
-            false,
-            None,
+            Unit::Script,
             work,
             Some(loader),
         )
@@ -90,8 +97,7 @@ impl Code {
             source,
             receiving.program.hosts.iter().zip(&receiving.hosts),
             &receiving.declared,
-            true,
-            Some(origin),
+            Unit::File(Some(origin)),
             &crate::compilation::Meter::new(ctx),
             Some(loader),
         )
@@ -109,8 +115,11 @@ impl Code {
             source,
             registered,
             &Arc::default(),
-            file,
-            origin,
+            if file {
+                Unit::File(origin)
+            } else {
+                Unit::Script
+            },
             work,
             None,
         )
@@ -120,8 +129,7 @@ impl Code {
         source: &str,
         registered: impl Iterator<Item = (&'a String, &'a Registered)> + Clone,
         declared: &Arc<crate::declared::Declarations>,
-        file: bool,
-        origin: Option<crate::loading::Origin>,
+        unit: Unit<'_>,
         work: &dyn crate::compilation::Work,
         loader: Option<&crate::loading::Loader>,
     ) -> Result<Arc<Self>> {
@@ -131,6 +139,12 @@ impl Code {
             crate::syntax::host_function_name(work, crate::syntax::HostName::FUNCTION, name)?;
             names.push(name.clone());
         }
+        let file = matches!(unit, Unit::File(_));
+        let (origin, mut dependencies) = match unit {
+            Unit::Script => (None, None),
+            Unit::File(origin) => (origin, None),
+            Unit::Pair(dependencies) => (None, Some(dependencies)),
+        };
         let filename = origin.as_ref().map(crate::loading::Origin::filename);
         let parse_error =
             |error| crate::source::parse_error(source, filename.as_ref(), error, work);
@@ -154,7 +168,7 @@ impl Code {
         for host in registered.clone() {
             registered_hosts.push(work, host)?;
         }
-        let mut checked = crate::typing::check(&crate::typing::Input {
+        let input = crate::typing::Input {
             source,
             parsed: &parsed,
             tokens: &tokens,
@@ -172,7 +186,13 @@ impl Code {
             },
             observe: None,
             annotate: false,
-        })?;
+        };
+        let mut checked = match dependencies {
+            Some(ref mut dependencies) => {
+                crate::typing::check_tracking(&input, 0, Some(dependencies))?
+            }
+            None => crate::typing::check(&input)?,
+        };
         // What a required file's check exports, its type table and copies
         // of its public signatures and classes, is for a check that
         // requires it to import; the compilation reads none of it, so it
@@ -223,6 +243,9 @@ impl Code {
                 diagnostics,
                 &text,
             ));
+        }
+        if let Some(dependencies) = dependencies {
+            dependencies.warnings = checked.diagnostics;
         }
         checked.facts.keep_type_checks = loader.is_some_and(|loader| loader.keep_type_checks);
         let mut program = crate::bytecode::compile_parsed(

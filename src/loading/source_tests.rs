@@ -101,3 +101,56 @@ fn unresolved_module_stays_a_type_diagnostic() {
         assert!(error.message.contains("module not found"), "{error}");
     }
 }
+
+#[test]
+fn batch_checks_resolve_the_main_scripts_imports_once() {
+    let mut engine = Engine::new();
+    let mut files = std::collections::BTreeMap::from([
+        (format!("{MARKER}.vibe"), "def value -> int; 1; end".into()),
+        ("colors.vibe".into(), "enum Color; Red; end".into()),
+    ]);
+    let names: Vec<_> = (0..40).map(|i| format!("module{i}.vibe")).collect();
+    for name in &names {
+        files.insert(
+            name.clone(),
+            "def value -> string; 'other'; end\nenum Color; Blue; end".into(),
+        );
+    }
+    engine.set_module_sources(files).unwrap();
+    let fault = &engine.loader.faults.resolution;
+    fault.arm(1);
+    let source =
+        format!("require(\"{MARKER}\")\nrequire('colors')\nx: int = value\nc: Color = Color::Red");
+    engine
+        .check_modules(
+            &source,
+            ["colors.vibe", MARKER]
+                .into_iter()
+                .chain(names.iter().map(String::as_str)),
+        )
+        .unwrap();
+    assert_eq!(fault.left(), Some(0));
+}
+
+#[test]
+fn batch_checks_propagate_resolver_failures_in_later_modules() {
+    let mut engine = Engine::new();
+    engine
+        .set_module_sources(
+            [
+                ("first.vibe".into(), "".into()),
+                (format!("{MARKER}.vibe"), "".into()),
+            ]
+            .into(),
+        )
+        .unwrap();
+    for (fault, kind) in [
+        (&engine.loader.faults.resolution, ErrorKind::Internal),
+        (&engine.loader.faults.exhaustion, ErrorKind::Memory),
+    ] {
+        fault.arm(0);
+        let error = engine.check_modules("", ["first", MARKER]).unwrap_err();
+        assert_eq!(error.kind, kind);
+        assert!(fault.fired());
+    }
+}
