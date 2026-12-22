@@ -1,4 +1,4 @@
-"""Regression tests for recording golden cases and checking counter parity."""
+"""Regression tests for listing and recording golden cases and checking counter parity."""
 
 from __future__ import annotations
 
@@ -10,12 +10,69 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import golden
 
-
 Observation = dict[str, str | int]
+
+
+class ListingTests(unittest.TestCase):
+    """Exercise the listing CLI without a build or recorded observations."""
+
+    def setUp(self) -> None:
+        """Track which case generators the listing loads."""
+        self.generated = Mock(return_value=[{"id": "a"}, {"id": "b"}])
+        self.empty = Mock(return_value=[])
+        self.corpora = {
+            "fixture": golden.Corpus("fixture", "engine", self.generated, "generated cases"),
+            "empty": golden.Corpus("empty", "cli", self.empty, "other cases"),
+        }
+
+    def _list(self, *args: str) -> list[list[str]]:
+        """Capture columns independently of their padding."""
+        output = io.StringIO()
+        with (patch.object(golden, "CORPORA", self.corpora),
+              patch.object(golden, "build", side_effect=AssertionError("built binaries")),
+              patch.object(golden, "check_corpus", side_effect=AssertionError("ran cases")),
+              contextlib.redirect_stdout(output)):
+            self.assertEqual(golden.main(list(args)), 0)
+        return [line.split() for line in output.getvalue().splitlines()]
+
+    def test_list_skips_case_generation(self) -> None:
+        """A plain listing only needs the corpus descriptions."""
+        self.assertEqual(self._list("--list"), [
+            ["fixture", "generated", "cases"],
+            ["empty", "other", "cases"],
+        ])
+        self.generated.assert_not_called()
+        self.empty.assert_not_called()
+
+    def test_counts_all_corpora(self) -> None:
+        """The default listing includes even a corpus with no cases."""
+        self.assertEqual(self._list("--counts"), [
+            ["Corpus", "Cases", "Sources"],
+            ["fixture", "2", "generated", "cases"],
+            ["empty", "0", "other", "cases"],
+        ])
+
+    def test_counts_selected_corpus_from_definition(self) -> None:
+        """Only the selected generator supplies the count next to its source."""
+        self.assertEqual(self._list("--list", "--counts", "--corpus", "fixture"), [
+            ["Corpus", "Cases", "Sources"],
+            ["fixture", "2", "generated", "cases"],
+        ])
+        self.empty.assert_not_called()
+
+    def test_counts_selected_ids(self) -> None:
+        """The count for a partial run includes each selected case once."""
+        with tempfile.TemporaryDirectory() as directory:
+            selection = Path(directory) / "selection.json"
+            selection.write_text('{"fixture": ["b", "b"]}')
+            self.assertEqual(self._list("--counts", "--cases", str(selection)), [
+                ["Corpus", "Cases", "Sources"],
+                ["fixture", "1", "generated", "cases"],
+            ])
 
 
 class CounterParityTests(unittest.TestCase):
