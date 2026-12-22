@@ -1,11 +1,13 @@
 """Compare two release examples in alternating order. Run from a scratch directory."""
+from __future__ import annotations
+
 import argparse
 import json
 import math
 import os
+import subprocess
 from pathlib import Path
 from statistics import geometric_mean, median
-import subprocess
 
 
 def invoke(binary, enabled, mode, count):
@@ -26,7 +28,18 @@ def invoke(binary, enabled, mode, count):
     return [json.loads(line) for line in data.splitlines()]
 
 
-def measure(args):
+def check_timings(cases: list[dict], rows: list[dict], digests: dict[str, str], phase: str) -> None:
+    """Check the full batch against the requested order and validated results."""
+    for case, row in zip(cases, rows, strict=True):
+        name = case["name"]
+        if row["name"] != name:
+            raise ValueError(f"{phase} expected {name}, got {row['name']}")
+        if row["digest"] != digests[name]:
+            raise ValueError(f"{phase} output changed for {name}")
+
+
+def measure(args: argparse.Namespace) -> None:
+    """Validate the cases, size each run from the pilot and record paired timings."""
     cases = []
     groups = {}
     for suite in args.suites:
@@ -36,29 +49,29 @@ def measure(args):
                 raise ValueError(f"duplicate {name}")
             groups[name] = "models" if name.startswith("model/") else suite
             cases.append(case)
-    samples = {name: [[], []] for name in groups}
+    samples: dict[str, list[list[list[float]]]] = {name: [[], []] for name in groups}
     Path("batch.json").write_text(json.dumps(cases))
     baseline = invoke(args.stack, False, "validate", 0)
     candidate = invoke(args.prototype, True, "validate", 0)
+    digests = {}
     for case, a, b in zip(cases, baseline, candidate, strict=True):
         if a != b or a["name"] != case["name"]:
             raise ValueError((case["name"], a, b))
+        digests[case["name"]] = a["digest"]
     print(f"{len(cases)} validations match", flush=True)
     pilot = invoke(args.stack, False, "timing", 2)
+    check_timings(cases, pilot, digests, "pilot")
     for case, row in zip(cases, pilot, strict=True):
         case["iterations"] = max(1, math.ceil(args.ms * 1e6 / row["ns_per_call"]))
-    digests = {r["name"]: r["digest"] for r in baseline}
     for r in range(args.rounds):
         Path("batch.json").write_text(json.dumps(cases))
         if args.pad:
             os.environ["XIPKIT_PADDING"] = "x" * (r * 733 % 8192)
         for i in (r % 2, 1 - r % 2):
             rows = invoke([args.stack, args.prototype][i], i, "timing", 0)
-            for case, row in zip(cases, rows, strict=True):
-                name = case["name"]
-                if row["name"] != name or row["digest"] != digests[name]:
-                    raise ValueError(f"timed output changed for {name}")
-                samples[name][i].append([row["ns_per_call"], row["compile_ns"]])
+            check_timings(cases, rows, digests, "timed")
+            for row in rows:
+                samples[row["name"]][i].append([row["ns_per_call"], row["compile_ns"]])
         print("round", r + 1, flush=True)
         shift = max(1, len(cases) // args.rounds)
         cases = cases[shift:] + cases[:shift]

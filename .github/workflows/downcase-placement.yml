@@ -8,6 +8,7 @@ on:
       - 'benchmarks/escape-layout/**'
       - 'benchmarks/json-lone-escapes/**'
       - 'benchmarks/mixed-text-placement/**'
+      - 'benchmarks/typed-register/**'
       - 'examples/compare.rs'
 
 permissions:
@@ -56,8 +57,9 @@ jobs:
         run: python3 -m unittest discover -v -s benchmarks/downcase-placement -p 'test_*.py'
       # They need only Python, so they run here rather than wait for
       # json-placement.yml's macOS runner.
-      - name: Test the placement validators and measurement runner
+      - name: Test the benchmark validators and measurement runners
         run: |
           python3 -m unittest discover -v -s benchmarks/escape-layout -p 'test_*.py'
           python3 -m unittest discover -v -s benchmarks/json-lone-escapes -p 'test_*.py'
           python3 -m unittest discover -v -s benchmarks/mixed-text-placement -p 'test_*.py'
+          python3 -m unittest discover -v -s benchmarks/typed-register -p 'test_*.py'
