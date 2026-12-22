@@ -462,6 +462,9 @@ pub(crate) fn start_method(
             state.length = 1;
         }
     }
+    state
+        .output
+        .ensure(ctx, method.output_capacity(state.length))?;
     Ok(Some(Iteration::Loop(boxed(ctx, state)?)))
 }
 
