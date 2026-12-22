@@ -280,16 +280,44 @@ pub(crate) fn binary(op: &str, left: &Value, right: &Value) -> Result<Value> {
     Ok(Value::duration(seconds))
 }
 
-/// The seconds in the unit an int converts to a duration with, such as
-/// `minutes`.
-fn unit(name: &str) -> Option<i64> {
-    match name {
-        "seconds" => Some(1),
-        "minutes" => Some(60),
-        "hours" => Some(3600),
-        "days" => Some(86400),
-        "weeks" => Some(604800),
-        _ => None,
+/// An integer duration property, resolved at a call site or dynamically.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unit {
+    Seconds,
+    Minutes,
+    Hours,
+    Days,
+    Weeks,
+}
+
+impl Unit {
+    /// Resolves a duration property on an integer.
+    pub(crate) fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "seconds" => Self::Seconds,
+            "minutes" => Self::Minutes,
+            "hours" => Self::Hours,
+            "days" => Self::Days,
+            "weeks" => Self::Weeks,
+            _ => return None,
+        })
+    }
+
+    fn seconds(self) -> i64 {
+        match self {
+            Self::Seconds => 1,
+            Self::Minutes => 60,
+            Self::Hours => 3600,
+            Self::Days => 86400,
+            Self::Weeks => 604800,
+        }
+    }
+
+    /// Converts an integer amount into this unit of duration.
+    pub(crate) fn duration(self, receiver: &Value) -> Result<Value> {
+        Ok(Value::duration(
+            numeric(receiver)?.wrapping_mul(self.seconds()),
+        ))
     }
 }
 
@@ -317,15 +345,13 @@ pub(crate) fn member(
         return Ok(None);
     }
     if matches!(receiver.0, Kind::Int(_) | Kind::Big(_))
-        && let Some(factor) = unit(name)
+        && let Some(unit) = Unit::parse(name)
     {
         property(site, keywords, block)?;
         if matches!(receiver.0, Kind::Big(_)) {
             return Err(range_error(&format!("int.{name}")));
         }
-        return Ok(Some(Value::duration(
-            numeric(receiver)?.wrapping_mul(factor),
-        )));
+        return unit.duration(receiver).map(Some);
     }
     let Kind::Duration(seconds) = receiver.0 else {
         return Ok(None);
@@ -394,8 +420,8 @@ pub(crate) fn member(
             property(site, keywords, block)?;
             // A duration's parts are whole minutes and longer; `to_i` gives
             // its seconds.
-            if let Some(factor) = unit(name).filter(|&factor| factor > 1) {
-                Value::int(seconds / factor)
+            if let Some(unit) = Unit::parse(name).filter(|&u| u != Unit::Seconds) {
+                Value::int(seconds / unit.seconds())
             } else {
                 match name {
                     "in_seconds" => Value::float(seconds as f64),

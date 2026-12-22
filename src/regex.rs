@@ -85,7 +85,7 @@ fn dispatch_member(
                 substitute::member(ctx, name, receiver, args, keywords)
             }
             "match" | "scan" => operations::member(ctx, name, receiver, args, !keywords.is_empty()),
-            "match?" => match_predicate(ctx, receiver, args, !keywords.is_empty()),
+            "match?" => match_predicate(ctx, receiver, args, !keywords.is_empty()).map(Some),
             _ => Ok(None),
         },
         Kind::Regex(_) | Kind::Hash(_) => {
@@ -95,12 +95,13 @@ fn dispatch_member(
     }
 }
 
-fn match_predicate(
+/// Tests a string against the supplied pattern and optional offset.
+pub(crate) fn match_predicate(
     ctx: &mut CallContext,
     receiver: &Value,
     args: &[Value],
     keywords: bool,
-) -> Result<Option<Value>> {
+) -> Result<Value> {
     if keywords {
         return Err(Error::new(
             ErrorKind::Argument,
@@ -161,10 +162,10 @@ fn match_predicate(
         remaining -= 1;
     }
     if remaining > 0 {
-        return Ok(Some(Value::boolean(false)));
+        return Ok(Value::boolean(false));
     }
     Search::one(ctx, program, false, text, position, |_, found| {
-        Ok(Some(Value::boolean(found.is_some())))
+        Ok(Value::boolean(found.is_some()))
     })
 }
 

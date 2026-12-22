@@ -132,18 +132,7 @@ pub(super) fn check(
             no_arguments()?;
             no_keywords()
         }
-        Fetch => {
-            let ([index] | [index, _]) = args else {
-                return refuse("expects index and optional default");
-            };
-            if crate::sequence::integer(index).is_err() {
-                return Err(type_error(format!("array.{name} index must be integer")));
-            }
-            if matches!(index.0, Kind::Float(f) if f.trunc() != f) {
-                return refuse("index must be integer");
-            }
-            Ok(())
-        }
+        Fetch => check_array_fetch(args),
         Sum => {
             no_keywords()?;
             if args.len() > 1 {
@@ -176,4 +165,18 @@ pub(super) fn check(
         }
         _ => Ok(()),
     }
+}
+
+/// Checks the index before the lookup incurs its first step.
+pub(crate) fn check_array_fetch(args: &[Value]) -> Result<()> {
+    let ([index] | [index, _]) = args else {
+        return Err(argument("array.fetch expects index and optional default"));
+    };
+    if crate::sequence::integer(index).is_err() {
+        return Err(type_error("array.fetch index must be integer".to_owned()));
+    }
+    if matches!(index.0, Kind::Float(f) if f.trunc() != f) {
+        return Err(argument("array.fetch index must be integer"));
+    }
+    Ok(())
 }

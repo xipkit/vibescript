@@ -44,7 +44,7 @@ impl<'x> Compiling<'_, 'x> {
             }
         };
         let Some(target) = target else {
-            self.argument_values(args).await?;
+            self.argument_values(args, ArgumentTarget::List).await?;
             let mut c = self.c();
             let ip = c.emit(Op::Invoke(Invocation::Resolved));
             let plain = c.facts.plain(whole);
@@ -58,7 +58,7 @@ impl<'x> Compiling<'_, 'x> {
             c.emit(Op::RootCall(name, listed));
         }
         let ip = if expanded(args, self.c().work)? {
-            self.argument_values(args).await?;
+            self.argument_values(args, ArgumentTarget::List).await?;
             self.c().emit(Op::InvokeRoot(target))
         } else {
             for arg in args {
@@ -91,7 +91,7 @@ impl<'x> Compiling<'_, 'x> {
             c.emit(Op::Arguments);
         }
         self.call_target(call, args.len()).await?;
-        self.argument_values(args).await?;
+        self.argument_values(args, ArgumentTarget::List).await?;
         let mut c = self.c();
         if let Some(block) = block {
             c.emit(Op::Attach(narrow(block)?));

@@ -174,7 +174,7 @@ pub(crate) enum Op {
     /// Calls a builtin member the checker bound to the receiver's static
     /// base type ([`crate::members::direct`]), dispatching dynamically when
     /// the receiver's runtime kind is another.
-    Direct(CallSite, u32),
+    Direct(crate::members::direct::Site, u32),
     Arguments,
     RootCall(u32, bool),
     ResolveCall(u32, u32),
@@ -195,6 +195,9 @@ pub(crate) enum Op {
     Finish,
     /// Executes an outlined instruction from [`Program::extended`].
     Extended(usize),
+    /// Charges the start of a direct argument list or the completion of
+    /// one argument. The flag requests the usual export check on that value.
+    ArgumentStep(bool),
 }
 
 const _: () = assert!(std::mem::size_of::<Op>() == 16);
@@ -1419,6 +1422,12 @@ fn append_local_names(
         *names.at_mut(index)? = name.as_str().to_owned();
     }
     Ok(span)
+}
+
+#[derive(Clone, Copy)]
+enum ArgumentTarget {
+    List,
+    Stack,
 }
 
 fn expanded(args: &[Argument], work: &dyn crate::compilation::Work) -> Result<bool> {
@@ -3631,21 +3640,15 @@ impl<'a, 'x> Compiling<'a, 'x> {
                 site.iteration = Some(crate::iteration::MethodKind::Chunk);
             }
             let listed = expanded(args, c.work)?;
-            let direct = direct.filter(|&base| {
-                !mutating
-                    && name != "call"
-                    && block.is_none()
-                    && !listed
-                    && site.method.is_some_and(|method| {
-                        crate::members::direct::serves(base, method, args.len())
-                    })
-            });
-            // Preparing a member reads fields only of a hash receiver.
-            let prepared = direct.is_none_or(|base| base == crate::members::direct::Base::Hash);
+            let hash = direct == Some(crate::members::direct::Base::Hash);
+            let direct = direct
+                .filter(|_| !mutating && block.is_none() && !listed)
+                .and_then(|base| crate::members::direct::bind(base, site, name, args.len()));
+            let prepared = hash || direct.is_none_or(|bound| !bound.compact(args.len()));
             if name != "call" && (mutating || form != CallForm::Auto) && prepared {
                 let preparation = if mutating {
                     Preparation::Update
-                } else if direct == Some(crate::members::direct::Base::Hash) {
+                } else if hash && direct.is_some() {
                     Preparation::HashBuiltin
                 } else {
                     Preparation::Read
@@ -3664,29 +3667,13 @@ impl<'a, 'x> Compiling<'a, 'x> {
             }
             (c.facts.plain(whole), plain_args)
         };
-        if direct.is_some() {
-            for arg in args {
-                self.expr(&arg.value).await?;
-            }
-            let mut c = self.c();
-            let ip = c.emit(Op::Direct(site, narrow(args.len())?));
-            c.mark_plain(ip, plain);
-            if plain_args {
-                c.instructions.plain_inputs.insert(ip);
-            }
-            if let Some(skip) = skip {
-                let end = c.instructions.code.len();
-                c.patch(skip, end)?;
-            }
-            return Ok(());
-        }
         if name == "call" && form != CallForm::Auto {
             {
                 let mut c = self.c();
                 c.emit(Op::Arguments);
                 c.emit(Op::CallMember(site));
             }
-            self.argument_values(args).await?;
+            self.argument_values(args, ArgumentTarget::List).await?;
             let mut c = self.c();
             if let Some(block) = block {
                 c.emit(Op::Attach(narrow(block)?));
@@ -3698,13 +3685,35 @@ impl<'a, 'x> Compiling<'a, 'x> {
             }
             return Ok(());
         }
-        if expanded(args, self.c().work)?
-            || block.is_some()
-            || site.iteration.is_some()
-            || name == "is_type?"
-            || name == "as"
-        {
-            self.call_arguments(args).await?;
+        // Keep the argument walk and its metering for all calls that
+        // previously went through dynamic dispatch, including cold requires.
+        let compact = direct.is_some_and(|bound| bound.compact(args.len()));
+        let listed = !compact
+            && (expanded(args, self.c().work)?
+                || block.is_some()
+                || site.iteration.is_some()
+                || name == "is_type?"
+                || name == "as");
+        if listed {
+            let target = if direct.is_some() {
+                ArgumentTarget::Stack
+            } else {
+                ArgumentTarget::List
+            };
+            self.call_arguments(args, target).await?;
+        } else {
+            for arg in args {
+                self.expr(&arg.value).await?;
+            }
+        }
+        if let Some(bound) = direct {
+            let mut c = self.c();
+            let ip = c.emit(Op::Direct(bound, narrow(args.len())?));
+            c.mark_plain(ip, plain);
+            if plain_args || listed {
+                c.instructions.plain_inputs.insert(ip);
+            }
+        } else if listed {
             let mut c = self.c();
             if let Some(block) = block {
                 c.emit(Op::Attach(narrow(block)?));
@@ -3715,9 +3724,6 @@ impl<'a, 'x> Compiling<'a, 'x> {
                 c.instructions.plain_inputs.insert(ip);
             }
         } else {
-            for arg in args {
-                self.expr(&arg.value).await?;
-            }
             let mut c = self.c();
             if !mutating && let Some((function, class)) = c.method_of(whole, name)? {
                 c.emit(Op::MethodOf(
@@ -3806,7 +3812,7 @@ impl<'a, 'x> Compiling<'a, 'x> {
         };
         let args = args.unwrap_or(&[]);
         if expanded(args, self.c().work)? || block.is_some() {
-            self.call_arguments(args).await?;
+            self.call_arguments(args, ArgumentTarget::List).await?;
             let mut c = self.c();
             if let Some(block) = block {
                 c.emit(Op::Attach(narrow(block)?));
@@ -3892,7 +3898,7 @@ impl<'a, 'x> Compiling<'a, 'x> {
             }
         };
         if resolved {
-            self.argument_values(args).await?;
+            self.argument_values(args, ArgumentTarget::List).await?;
             let mut c = self.c();
             c.emit(Op::Attach(narrow(function)?));
             let ip = c.emit(Op::Invoke(Invocation::Resolved));
@@ -3944,7 +3950,7 @@ impl<'a, 'x> Compiling<'a, 'x> {
             ));
             return Ok(());
         }
-        self.argument_values(args).await?;
+        self.argument_values(args, ArgumentTarget::List).await?;
         let mut c = self.c();
         c.emit(Op::Attach(narrow(function)?));
         let ip = match target {
@@ -4040,20 +4046,30 @@ impl<'a, 'x> Compiling<'a, 'x> {
         Ok(block_arity)
     }
 
-    async fn call_arguments(&self, args: &'x [Argument]) -> Result<()> {
+    async fn call_arguments(&self, args: &'x [Argument], target: ArgumentTarget) -> Result<()> {
         {
             let mut c = self.c();
             c.work.charge(1)?;
-            c.emit(Op::Arguments);
+            c.emit(match target {
+                ArgumentTarget::List => Op::Arguments,
+                ArgumentTarget::Stack => Op::ArgumentStep(false),
+            });
         }
-        self.argument_values(args).await
+        self.argument_values(args, target).await
     }
 
-    async fn argument_values(&self, args: &'x [Argument]) -> Result<()> {
+    async fn argument_values(&self, args: &'x [Argument], target: ArgumentTarget) -> Result<()> {
         self.c().work.charge(1)?;
         for arg in args {
             self.expr(&arg.value).await?;
             let mut c = self.c();
+            let plain = c.facts.plain(&arg.value);
+            // Keep each charge and export check at its original source
+            // position when a direct call leaves its arguments on the stack.
+            if matches!(target, ArgumentTarget::Stack) {
+                c.emit(Op::ArgumentStep(!plain));
+                continue;
+            }
             let kind = match &arg.kind {
                 ArgumentKind::Positional => ArgumentOp::Positional,
                 ArgumentKind::Splat => ArgumentOp::Splat,
@@ -4061,7 +4077,6 @@ impl<'a, 'x> Compiling<'a, 'x> {
                 ArgumentKind::KeywordSplat => ArgumentOp::KeywordSplat,
             };
             let ip = c.emit(Op::Argument(kind));
-            let plain = c.facts.plain(&arg.value);
             c.mark_plain(ip, plain);
         }
         Ok(())

@@ -174,7 +174,13 @@ fn pad_bytes(ctx: &mut CallContext, pad: &[u8], runes: usize, count: u64) -> Res
     Ok(bytes)
 }
 
-fn padding(ctx: &mut CallContext, name: &str, receiver: &Value, args: &[Value]) -> Result<Value> {
+fn padding(
+    ctx: &mut CallContext,
+    member: Member,
+    name: &str,
+    receiver: &Value,
+    args: &[Value],
+) -> Result<Value> {
     if args.is_empty() || args.len() > 2 {
         return Err(argument(format!(
             "string.{name} expects width and optional pad string"
@@ -203,9 +209,9 @@ fn padding(ctx: &mut CallContext, name: &str, receiver: &Value, args: &[Value]) 
         return Ok(receiver.clone());
     }
     let count = width.unsigned_abs() - length as u64;
-    let left = match name {
-        "rjust" => count,
-        "center" => count / 2,
+    let left = match member {
+        Member::Right => count,
+        Member::Center => count / 2,
         _ => 0,
     };
     let runes = ops::runes(ctx, pad)?.0;
@@ -250,6 +256,47 @@ fn partition(ctx: &mut CallContext, receiver: &Value, part: &[u8], last: bool) -
     Value::from_array(ctx, output)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Member {
+    Center,
+    Left,
+    Right,
+    Partition,
+    Rpartition,
+    Strip,
+    Lstrip,
+    Rstrip,
+    Squish,
+    Chomp,
+    Chop,
+    DeletePrefix,
+    DeleteSuffix,
+    ReverseBang,
+}
+
+impl Member {
+    /// Resolves a string transformation, including its bang form.
+    pub(crate) fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "center" => Self::Center,
+            "ljust" => Self::Left,
+            "rjust" => Self::Right,
+            "partition" => Self::Partition,
+            "rpartition" => Self::Rpartition,
+            "strip" | "strip!" => Self::Strip,
+            "lstrip" | "lstrip!" => Self::Lstrip,
+            "rstrip" | "rstrip!" => Self::Rstrip,
+            "squish" | "squish!" => Self::Squish,
+            "chomp" | "chomp!" => Self::Chomp,
+            "chop" | "chop!" => Self::Chop,
+            "delete_prefix" | "delete_prefix!" => Self::DeletePrefix,
+            "delete_suffix" | "delete_suffix!" => Self::DeleteSuffix,
+            "reverse!" => Self::ReverseBang,
+            _ => return None,
+        })
+    }
+}
+
 pub(crate) fn call(
     ctx: &mut CallContext,
     name: &str,
@@ -257,15 +304,36 @@ pub(crate) fn call(
     args: &[Value],
     keywords: bool,
 ) -> Result<Option<Value>> {
-    let Kind::Bytes(input) = &receiver.0 else {
+    if !matches!(receiver.0, Kind::Bytes(_)) {
+        return Ok(None);
+    }
+    let Some(member) = Member::parse(name) else {
         return Ok(None);
     };
-    if matches!(
-        name,
-        "center" | "ljust" | "rjust" | "partition" | "rpartition"
-    ) {
-        ctx.charge(1)?;
-        if matches!(name, "partition" | "rpartition") {
+    method(ctx, member, name, receiver, args, keywords).map(Some)
+}
+
+/// Runs a resolved string transform.
+pub(crate) fn method(
+    ctx: &mut CallContext,
+    member: Member,
+    name: &str,
+    receiver: &Value,
+    args: &[Value],
+    keywords: bool,
+) -> Result<Value> {
+    use Member::*;
+    let bytes = receiver.require_bytes()?;
+    let bang = name.ends_with('!');
+    ctx.charge(1)?;
+    let nullary = || {
+        if args.is_empty() {
+            return Ok(());
+        }
+        Err(argument(format!("string.{name} does not take arguments")))
+    };
+    let (start, end) = match member {
+        Partition | Rpartition => {
             if keywords || args.len() != 1 {
                 return Err(argument(format!(
                     "string.{name} expects exactly one separator"
@@ -277,58 +345,32 @@ pub(crate) fn call(
                     format!("string.{name} separator must be string"),
                 )
             })?;
-            return partition(ctx, receiver, separator, name == "rpartition").map(Some);
+            return partition(ctx, receiver, separator, member == Rpartition);
         }
-        if keywords {
-            return Err(argument(format!(
-                "string.{name} does not accept keyword arguments"
-            )));
+        Center | Left | Right => {
+            if keywords {
+                return Err(argument(format!(
+                    "string.{name} does not accept keyword arguments"
+                )));
+            }
+            return padding(ctx, member, name, receiver, args);
         }
-        return padding(ctx, name, receiver, args).map(Some);
-    }
-    let full = name;
-    let bang = name.ends_with('!');
-    let name = name.strip_suffix('!').unwrap_or(name);
-    let nullary = || {
-        if args.is_empty() {
-            return Ok(());
-        }
-        Err(argument(format!("string.{full} does not take arguments")))
-    };
-    if !matches!(
-        name,
-        "strip"
-            | "lstrip"
-            | "rstrip"
-            | "squish"
-            | "chomp"
-            | "chop"
-            | "delete_prefix"
-            | "delete_suffix"
-    ) && !(name == "reverse" && bang)
-    {
-        return Ok(None);
-    }
-    ctx.charge(1)?;
-    let bytes = input.data();
-    let (start, end) = match name {
-        "strip" | "lstrip" | "rstrip" => {
+        Strip | Lstrip | Rstrip => {
             nullary()?;
-            strip(ctx, bytes, name != "rstrip", name != "lstrip")?
+            strip(ctx, bytes, member != Rstrip, member != Lstrip)?
         }
-        "squish" => {
+        Squish => {
             nullary()?;
-            return squish(ctx, receiver, bang).map(Some);
+            return squish(ctx, receiver, bang);
         }
-        "chomp" => {
+        Chomp => {
             let end = match args {
                 [] if bytes.ends_with(b"\r\n") => bytes.len() - 2,
                 [] if bytes.last().is_some_and(|b| matches!(b, b'\r' | b'\n')) => bytes.len() - 1,
                 [] | [Value(Kind::Nil)] => bytes.len(),
                 [part] => {
                     let part = string(part).map_err(|mut error| {
-                        let bang = if bang { "!" } else { "" };
-                        error.message = format!("string.chomp{bang} separator must be string");
+                        error.message = format!("string.{name} separator must be string");
                         error
                     })?;
                     if part.is_empty() {
@@ -355,15 +397,14 @@ pub(crate) fn call(
                     }
                 }
                 _ => {
-                    let bang = if bang { "!" } else { "" };
                     return Err(argument(format!(
-                        "string.chomp{bang} accepts at most one separator"
+                        "string.{name} accepts at most one separator"
                     )));
                 }
             };
             (0, end)
         }
-        "chop" => {
+        Chop => {
             nullary()?;
             let end = if bytes.ends_with(b"\r\n") {
                 bytes.len() - 2
@@ -374,17 +415,16 @@ pub(crate) fn call(
             };
             (0, end)
         }
-        "delete_prefix" | "delete_suffix" => {
-            let suffix = name == "delete_suffix";
+        DeletePrefix | DeleteSuffix => {
+            let suffix = member == DeleteSuffix;
             let part = if suffix { "suffix" } else { "prefix" };
-            let bang = if bang { "!" } else { "" };
             if args.len() != 1 {
                 return Err(argument(format!(
-                    "string.{name}{bang} expects exactly one {part}"
+                    "string.{name} expects exactly one {part}"
                 )));
             }
             let part = string(args.at(0)?).map_err(|mut error| {
-                error.message = format!("string.{name}{bang} {part} must be string");
+                error.message = format!("string.{name} {part} must be string");
                 error
             })?;
             if affix(ctx, bytes, part, suffix)? {
@@ -397,16 +437,13 @@ pub(crate) fn call(
                 (0, bytes.len())
             }
         }
-        "reverse" => {
-            let result = super::method(ctx, Method::Reverse, full, receiver.clone(), args)?;
+        ReverseBang => {
+            let result = super::method(ctx, Method::Reverse, name, receiver.clone(), args)?;
             let same = bytes::bytes_equal(ctx, bytes, result.require_bytes()?)?;
-            return Ok(Some(if same { Value::nil() } else { result }));
-        }
-        _ => {
-            return Err(crate::checked::internal("unsupported string transform"));
+            return Ok(if same { Value::nil() } else { result });
         }
     };
-    window(ctx, receiver, start, end, bang).map(Some)
+    window(ctx, receiver, start, end, bang)
 }
 
 #[cfg(test)]
@@ -458,7 +495,14 @@ mod tests {
             for pad in [" ", "é🙂a"] {
                 let mut ctx = CallContext::new(CallOptions::default());
                 let args = [Value::int(200_002), Value::bytes(pad)];
-                let result = padding(&mut ctx, method, &Value::bytes("界"), &args).unwrap();
+                let result = padding(
+                    &mut ctx,
+                    Member::parse(method).unwrap(),
+                    method,
+                    &Value::bytes("界"),
+                    &args,
+                )
+                .unwrap();
                 let side = |n| pad.chars().cycle().take(n).collect::<String>();
                 let expected = format!("{}界{}", side(left), side(right));
                 assert_eq!(result.as_bytes(), Some(expected.as_bytes()), "{method}");
