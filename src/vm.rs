@@ -200,16 +200,15 @@ impl TextStack {
             if self.nested.data.capacity() > 0 {
                 self.nested = Buffer::empty();
             }
-            if let Some(inline) = crate::value::Bytes::inline(&self.scratch.data) {
-                ctx.checkpoint()?;
+            if let Some(small) = crate::value::Bytes::small(ctx, &self.scratch.data)? {
                 self.scratch.data.clear();
                 if self.scratch.data.capacity() > MAX_TEXT_SCRATCH {
                     self.scratch = Buffer::empty();
                 }
                 return Ok(Value(if symbol {
-                    Kind::Symbol(inline)
+                    Kind::Symbol(small)
                 } else {
-                    Kind::Bytes(inline)
+                    Kind::Bytes(small)
                 }));
             }
             let len = self.scratch.data.len();

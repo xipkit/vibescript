@@ -239,7 +239,7 @@ mod tests {
         let mut driver = Driver::new(&mut ctx, "each_line", &input, &[], false, true)
             .unwrap()
             .unwrap();
-        ctx.options.limits.memory_bytes = Some(baseline + Bytes::header_bytes() + 16);
+        ctx.options.limits.memory_bytes = Some(baseline + Bytes::storage_bytes(16));
         let Progress::Yield([first, _, _], 1) = driver.advance(&mut ctx, None).unwrap() else {
             panic!()
         };
@@ -256,7 +256,7 @@ mod tests {
         assert_eq!(ctx.stats().retained_memory_bytes, baseline);
         assert_eq!(
             ctx.stats().peak_memory_bytes,
-            baseline + Bytes::header_bytes() + 16
+            baseline + Bytes::storage_bytes(16)
         );
     }
 
@@ -268,7 +268,7 @@ mod tests {
         let mut driver = Driver::new(&mut ctx, "each_line", &input, &[], false, true)
             .unwrap()
             .unwrap();
-        ctx.options.limits.memory_bytes = Some(baseline + Bytes::header_bytes() + 16);
+        ctx.options.limits.memory_bytes = Some(baseline + Bytes::storage_bytes(16));
         let Progress::Yield([first, _, _], 1) = driver.advance(&mut ctx, None).unwrap() else {
             panic!()
         };
@@ -276,7 +276,7 @@ mod tests {
         assert_eq!(error.kind, ErrorKind::Memory);
         assert_eq!(
             ctx.stats().retained_memory_bytes,
-            baseline + Bytes::header_bytes() + 16
+            baseline + Bytes::storage_bytes(16)
         );
         drop(first);
         assert_eq!(ctx.stats().retained_memory_bytes, baseline);

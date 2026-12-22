@@ -669,22 +669,17 @@ impl Value {
     }
 
     pub(crate) fn copy_bytes(ctx: &mut CallContext, bytes: &[u8], symbol: bool) -> Result<Self> {
-        if let Some(inline) = Bytes::inline(bytes) {
-            ctx.checkpoint()?;
-            ctx.work_bytes(bytes.len())?;
-            return Ok(Self(if symbol {
-                Kind::Symbol(inline)
-            } else {
-                Kind::Bytes(inline)
-            }));
-        }
-        let mut buf = Buffer::with_capacity(ctx, bytes.len())?;
-        buf.extend(ctx, bytes)?;
-        let heap = Bytes::new(ctx, buf)?;
-        Ok(Self(if symbol {
-            Kind::Symbol(heap)
+        let data = if let Some(small) = Bytes::copy_small(ctx, bytes)? {
+            small
         } else {
-            Kind::Bytes(heap)
+            let mut buf = Buffer::with_capacity(ctx, bytes.len())?;
+            buf.extend(ctx, bytes)?;
+            Bytes::new(ctx, buf)?
+        };
+        Ok(Self(if symbol {
+            Kind::Symbol(data)
+        } else {
+            Kind::Bytes(data)
         }))
     }
     pub(crate) fn from_bytes(ctx: &mut CallContext, bytes: Buffer<u8>) -> Result<Self> {

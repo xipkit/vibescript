@@ -463,11 +463,9 @@ mod tests {
                 panic!("unexpected test fixture")
             };
             assert!(Arc::ptr_eq(&a.code, &b.code));
-            let savings = usize::from(flags != 0)
-                * (crate::value::Bytes::header_bytes()
-                    - crate::value::Bytes::shared_header_bytes());
+            // The flagged pattern fits in one compact allocation in both calls.
             assert_eq!(
-                first.stats().retained_memory_bytes - savings,
+                first.stats().retained_memory_bytes,
                 second.stats().retained_memory_bytes
             );
             drop(original);
