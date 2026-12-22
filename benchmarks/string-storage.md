@@ -81,7 +81,98 @@ The retention case improved in 21 of 24 rounds. JSON and string building
 each slowed in 18. Both also slowed in a separate 32-round paired run.
 The JSON fixture retained the same bytes in both builds. Its product
 names exceed 22 bytes, while its short keys and SKU values stay inline.
-The timing differences warrant a check across binary placements.
+The follow-up below checks how much these timings depend on code placement.
+
+### Compact strings across placements (VIBE-332)
+
+The slowdown survived relinking. These are release builds of `16bf9c8b`
+and `d067eef8` with SIMD on OTIS (Apple M4, Rust 1.100.1). The repeat
+column compares two launches of the **same** pre-compact executable.
+Positive changes mean slower. The three core cases use metering.
+
+| Case | Compact | Slower placements | Repeat | Retired instructions per call, before → compact |
+| --- | ---: | ---: | ---: | ---: |
+| `retain-json` | +13.21% | 32/32 | +0.10% | 7,617,236 → 7,948,419 |
+| `loop_string_build` | +4.41% | 30/32 | −0.13% | 2,144,410 → 2,215,485 |
+| `string_concat` | +4.11% | 31/32 | +0.09% | 896,071 → 923,535 |
+| `retain-strings-20` | −20.21% | 0/32 | −0.03% | 35,822,658 → 30,370,167 |
+| `string-interpolate` | +3.19% | 31/32 | −0.26% | 26,633,457 → 26,983,259 |
+| `hash_lookup` | +0.55% | 25/32 | 0.00% | 2,239,838 → 2,229,892 |
+
+On the stock binaries, `scripts/compare.py --rounds 32 --target-ms 19`
+timed the three metered core cases. Its first pass flagged both SIMD
+builds for load. All four reliability checks passed on the repeat.
+String building and concatenation slowed 4.44% and 5.26% with SIMD,
+4.57% and 5.63% with the portable scanner. Both passes matched all
+107,717 shared expectations in each build.
+
+Sampling the compact build at 1 ms intervals showed JSON spending time
+in both `Bytes::copy_small` and `Bytes::small`. The disassembly showed
+separate calls even for inline tokens. Keeping the size checks and copy
+charge together lets those tokens return without going through the
+cleanup path for a heap string. Compact strings still reserve memory
+before charging copy work.
+
+Both append profiles showed time in `Kind::clone` and string destruction.
+A local addition already stores the result in its slot. When the next
+instruction discards the result, the VM can charge that pop at its own
+source location and leave the value in the slot. Only callers that keep
+the result need a copy.
+
+After these changes (`9719fb18`), JSON improved 10.14% against the
+merged compact build (`2d7b07a9`) but still took 1.72% longer than
+`16bf9c8b`. The parser already checks whether a token fits inline.
+Using that check to copy it directly through the metered byte helper
+avoids the general string constructor.
+
+The final sweep compared `2d7b07a9` with `71d8be4f`. It included a
+repeat of the merged build and one launch of `16bf9c8b` in each group.
+Times are medians of 192 batches per build. The last column compares
+the revised time directly with that group's pre-compact launch. It
+includes the intervening changes on master.
+
+| Case | Before → revised (µs) | Change | Repeat | Revised vs. pre-compact |
+| --- | ---: | ---: | ---: | ---: |
+| `retain-json` | 462.82 → 411.97 | −11.59% | +0.31% | +0.10% |
+| `loop_string_build` | 117.59 → 110.88 | −6.18% | −0.19% | −1.07% |
+| `string_concat` | 44.49 → 40.32 | −9.61% | −0.34% | −5.18% |
+| `retain-strings-20` | 1,390.99 → 1,376.11 | −1.24% | +0.06% | −21.09% |
+| `string-interpolate` | 1,286.74 → 1,277.80 | −1.25% | −0.10% | −0.21% |
+| `hash_lookup` | 84.52 → 83.28 | −0.79% | −1.15% | −5.00% |
+
+JSON and concatenation improved at all 32 placements against the merged
+build, and loop string building improved at 31. They retired 5.42%,
+6.09% and 3.96% fewer instructions per call, respectively. The remaining
+0.10% JSON difference from the pre-compact build is smaller than the
+0.31% repeat difference. Load varied on this shared machine. Compare
+paired changes within a sweep, since absolute times shifted between runs.
+
+The merged and revised builds both charged 640,088 retained bytes for
+10,000 strings and 424,570 for JSON. Across 233,906 engine and parser
+cases, all steps, diagnostics and stable observations matched. Four
+clock and UUID results varied. In replay `call10334`, one fewer timestamp
+digit reduced both peak and retained memory by one byte. Repeating it
+with equal timestamp widths restored both counts.
+
+#### Measurement method
+
+The [Mach-O relinker](mixed-text-placement/README.md) used
+`--front-only --front-step 64 --count 32` and checked every text symbol
+with `nm`. Each of six rounds visited all placements in shuffled order.
+Each placement saw all six orders of baseline, identical repeat and
+candidate, with the same environment padding within a group. For each
+group, divide the candidate time by the mean of the two baseline times.
+Take the median of these ratios at each placement, then the median over
+placements. The repeat uses the second baseline label divided by the
+first. No samples were excluded.
+
+For instruction counts, subtract the shorter process total reported by
+`/usr/bin/time -l` from the longer one and divide by the difference in
+calls. Both lengths warm up 32 times. Counts are medians of four
+differences per stock binary, alternating which build runs first.
+[Samples, orders, hashes, profiles and counters](results/string-storage/arm64-compact.json.gz)
+include the iteration counts for the three [ordinary programs](ordinary-programs/cases.json)
+and three [core fixtures](../scripts/fixtures.py).
 
 ## Earlier vector storage
 
