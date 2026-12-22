@@ -3671,65 +3671,75 @@ impl Run {
                         stack.data.truncate(base);
                     }
                 }
-                Op::Direct(site, n) => {
-                    let base = stack.data.len() - n as usize - 1;
-                    let name = program.members.at(site.name as usize)?;
+                Op::ArgumentStep(check) => {
+                    if check && ctx.has_exports {
+                        crate::exports::check(ctx, stack.top()?)?;
+                    }
+                }
+                Op::Direct(bound, n) => {
+                    let end = stack.data.len();
+                    let base = end - n as usize - 1;
+                    let name = || program.members.at(bound.name as usize);
                     let ip = frames.at(current)?.ip - 1;
-                    // A member that can iterate took its arguments through a
-                    // list, whose checks the direct call makes too unless
-                    // the checker proved them plain.
-                    let listed = site.iteration.is_some();
-                    if listed && !function.plain_input(program, ip) {
+                    // Single-argument fetch checks its argument at the call.
+                    // Longer lists have already checked each argument in turn.
+                    if bound.fetch() && !function.plain_input(program, ip) {
                         for arg in stack.tail(base + 1)? {
                             crate::exports::check(ctx, arg)?;
                         }
                     }
-                    let direct = members::direct::call(
-                        ctx,
-                        site.method
-                            .ok_or(violation("direct call site must have a method"))?,
-                        name,
-                        stack.at(base)?,
-                        stack.tail(base + 1)?,
-                    )?;
-                    if let Some(value) = direct {
-                        stack.data.truncate(base);
-                        stack.push(ctx, value)?;
-                    } else if listed {
-                        let args = Arguments::from_values(ctx, stack.tail(base + 1)?)?;
+                    if bound.accepts(stack.at(base)?) {
+                        bound.call(ctx, stack.data.span_mut(base, end)?, name)?;
                         stack.data.truncate(base + 1);
-                        dispatch::member(
-                            program,
-                            ctx,
-                            frames,
-                            storage,
-                            stack,
-                            dispatch::Call {
-                                site,
-                                name,
-                                mutating: false,
-                                args,
-                                access: namespaces::Access {
-                                    program: program.index,
-                                    caller: namespace,
-                                    implicit: false,
-                                    instance: caller_instance,
-                                },
-                                plain_yields: false,
-                                plain_result: function.plain_value(program, ip),
-                            },
-                        )?;
                     } else {
-                        method(
-                            program,
-                            ctx,
-                            frames,
-                            storage,
-                            stack,
-                            site,
-                            n as usize,
-                            (namespace, caller_instance),
-                        )?;
+                        let name = name()?;
+                        let site = bound.dynamic(name);
+                        if site.iteration.is_some() {
+                            let args = if bound.compact(n as usize) {
+                                Arguments::from_values(ctx, stack.tail(base + 1)?)?
+                            } else {
+                                // Move the already checked arguments as Op::Argument
+                                // would. Copying them would incur another byte charge.
+                                let mut args = Arguments::empty();
+                                for arg in stack.data.span_mut(base + 1, end)? {
+                                    args.positional.push(ctx, std::mem::take(arg))?;
+                                }
+                                args
+                            };
+                            stack.data.truncate(base + 1);
+                            dispatch::member(
+                                program,
+                                ctx,
+                                frames,
+                                storage,
+                                stack,
+                                dispatch::Call {
+                                    site,
+                                    name,
+                                    mutating: false,
+                                    args,
+                                    access: namespaces::Access {
+                                        program: program.index,
+                                        caller: namespace,
+                                        implicit: false,
+                                        instance: caller_instance,
+                                    },
+                                    plain_yields: false,
+                                    plain_result: function.plain_value(program, ip),
+                                },
+                            )?;
+                        } else {
+                            method(
+                                program,
+                                ctx,
+                                frames,
+                                storage,
+                                stack,
+                                site,
+                                n as usize,
+                                (namespace, caller_instance),
+                            )?;
+                        }
                     }
                 }
                 Op::JumpNil(target) => {
