@@ -4,7 +4,7 @@ The Rust implementation is the reference. These files record what it observably 
 
 ```sh
 python3 scripts/golden.py                          # build, then check every corpus
-python3 scripts/golden.py --corpus replay,cli      # check some corpora; --list names them
+python3 scripts/golden.py --corpus replay,cli      # check some corpora
 python3 scripts/golden.py --record --corpus parse  # accept a deliberate change
 ```
 
@@ -12,16 +12,20 @@ It builds `examples/golden.rs`, the engine harness, and the `vibes` binary with 
 
 To check or re-record only affected cases, pass `--cases FILE`, where the JSON file maps corpus names to lists of exact case ids, for example `{"conformance": ["case_id"]}`. Use it with `--record --corpus conformance` to preserve every unselected observation and counter. Selected recordings still run twice, validate independent fixture expectations, and preserve the contents of unselected LSP replies when their shared table is renumbered.
 
-| Corpus | Cases | Sources |
-| --- | ---: | --- |
-| `conformance` | 1,326 | generated cases in `scripts/fixtures.py` and the host-binding, required-file, capability, block and signature generators; the site and upstream programs; the benchmark cases |
-| `language` | 106,389 | `tests/language.json` |
-| `rejections` | 33,125 | runtime errors in `tests/language-errors.json` and compile errors in `tests/syntax-errors.json`, and the static rejections among them that carry a `static_error` |
-| `compatibility` | 219 | the selected differences from Go: `docs/compatibility-cases.json`, the generators' policy cases and the sources in `docs/*-differences.json` and `docs/computed-call-gaps.json` |
-| `replay` | 56,827 | the calls and compiles Go v0.70.0's test suite made, in `replay/` |
-| `parse` | 35,965 | the site and upstream programs with a token deleted, duplicated or inserted, or cut after a line, as `scripts/mutations.py` makes them; parsed only |
-| `cli` | 2,867 | `vibes` help and flag errors, the bundled language guide, `run`, `analyze` and `fmt` on each program in `tests/site`, `tests/upstream` and `examples`, `fmt` on generated whitespace files and whole trees, and `test` on a small suite |
-| `lsp` | 216 sessions, 291,062 messages | `vibes lsp` over `tests/site`, `tests/upstream/examples` and `tests/lsp`, in the sessions of `scripts/lsp_sessions.py`, plus its malformed-message session |
+## Case counts and sources
+
+Run `python3 scripts/golden.py --counts` to see the current case count for each corpus alongside its sources. The runner reads the case definitions without building or running the harness or `vibes`. To compare totals with a partial run, pass the same `--corpus` and `--cases` filters. Use `--list` for names and sources alone.
+
+| Corpus | Sources |
+| --- | --- |
+| `conformance` | Generated cases in `scripts/fixtures.py` and the host-binding, required-file, capability, block and signature generators, site and upstream programs, and benchmark cases |
+| `language` | `tests/language.json` |
+| `rejections` | Runtime errors in `tests/language-errors.json` and compile errors in `tests/syntax-errors.json`, including static rejections marked with `static_error` |
+| `compatibility` | Selected differences from Go in `docs/compatibility-cases.json`, the generators' policy cases, `docs/*-differences.json` and `docs/computed-call-gaps.json` |
+| `replay` | Calls and compiles recorded from Go v0.70.0's test suite in `replay/` |
+| `parse` | Parse-only cases from `scripts/mutations.py`, which deletes, duplicates or inserts a token in a site or upstream program, or cuts it after a line |
+| `cli` | `vibes` help and flag errors, the bundled language guide, `run`, `analyze` and `fmt` on each program in `tests/site`, `tests/upstream` and `examples`, `fmt` on generated whitespace files and whole trees, and `test` on a small suite |
+| `lsp` | One case per `vibes lsp` session from `scripts/lsp_sessions.py` over `tests/site`, `tests/upstream/examples` and `tests/lsp`, plus the malformed-message session |
 
 ## Format
 
