@@ -615,42 +615,8 @@ fn check_metered(input: &Input<'_>, depth: usize, meter: std::sync::Arc<meter::M
             ..Checked::default()
         };
     }
-    let mut checker = Checker {
-        source: input.source,
-        parsed: input.parsed,
-        spans,
-        types: ty::Types::metered(std::sync::Arc::clone(&meter)),
-        program: program::Program::new(&meter),
-        converter: sigs::Converter::default(),
-        diagnostics: CountedVec::new(),
-        calls: CountedVec::new(),
-        constants: CountedMap::new(),
-        frame: check::Frame::new(&meter, None, false, None, String::new()),
-        purposes: counted::ScratchVec::new(&meter),
-        mute: 0,
-        modules: modules::Required::new(input, depth),
-        memo: meter::MemoSlot::default(),
-        write_chain: CountedSet::new(),
-        fetch_receivers: CountedMap::new(),
-        session: None,
-        annotate: input.annotate,
-        too_deep: false,
-        facts: Facts::default(),
-        construction: construction::Construction::default(),
-        self_receiver: false,
-        symbols_stay: None,
-        annotating: 0,
-        storing_self: None,
-        assigns: assigns::Assigns::default(),
-        meter: std::sync::Arc::clone(&meter),
-        stopped: false,
-        grown: 0,
-        declared_bytes: 0,
-        declared_count: 0,
-        saved: 0,
-        scratch: 0,
-        defaults: None,
-    };
+    let mut checker = Checker::new(input, spans, depth, &meter);
+    checker.annotate = input.annotate;
     for (name, host) in input.hosts {
         let function = crate::signatures::host::function(name, host);
         let sig = std::sync::Arc::new(sigs::host_function(&mut checker.types, &function).host());
@@ -918,42 +884,7 @@ pub(crate) fn entry_arguments(
         std::sync::Arc::clone(&meter),
     );
     meter.outside(spans.bytes());
-    let mut checker = Checker {
-        source: input.source,
-        parsed: input.parsed,
-        spans,
-        types: ty::Types::metered(std::sync::Arc::clone(&meter)),
-        program: program::Program::new(&meter),
-        converter: sigs::Converter::default(),
-        diagnostics: CountedVec::new(),
-        calls: CountedVec::new(),
-        constants: CountedMap::new(),
-        frame: check::Frame::new(&meter, None, false, None, String::new()),
-        purposes: counted::ScratchVec::new(&meter),
-        mute: 0,
-        modules: modules::Required::new(input, 0),
-        memo: meter::MemoSlot::default(),
-        write_chain: CountedSet::new(),
-        fetch_receivers: CountedMap::new(),
-        session: None,
-        annotate: false,
-        too_deep: false,
-        facts: Facts::default(),
-        construction: construction::Construction::default(),
-        self_receiver: false,
-        symbols_stay: None,
-        annotating: 0,
-        storing_self: None,
-        assigns: assigns::Assigns::default(),
-        meter: std::sync::Arc::clone(&meter),
-        stopped: false,
-        grown: 0,
-        declared_bytes: 0,
-        declared_count: 0,
-        saved: 0,
-        scratch: 0,
-        defaults: None,
-    };
+    let mut checker = Checker::new(input, spans, 0, &meter);
     checker.declare_hosts(input.declared);
     checker.declare_program(input.parsed);
     checker.check_retained_declarations(input.declared, input.parsed);
@@ -1006,6 +937,52 @@ fn annotated(
             .map(|(name, ty)| (name, written.get(&ty).cloned().unwrap_or_default())),
     );
     (locals, Some(result), false)
+}
+
+impl<'a> Checker<'a> {
+    fn new(
+        input: &Input<'a>,
+        spans: spans::Spans<'a>,
+        depth: usize,
+        meter: &std::sync::Arc<meter::Meter>,
+    ) -> Self {
+        Self {
+            source: input.source,
+            parsed: input.parsed,
+            spans,
+            types: ty::Types::metered(std::sync::Arc::clone(meter)),
+            program: program::Program::new(meter),
+            converter: sigs::Converter::default(),
+            diagnostics: CountedVec::new(),
+            calls: CountedVec::new(),
+            constants: CountedMap::new(),
+            frame: check::Frame::new(meter, None, false, None, String::new()),
+            purposes: counted::ScratchVec::new(meter),
+            mute: 0,
+            modules: modules::Required::new(input, depth),
+            memo: meter::MemoSlot::default(),
+            write_chain: CountedSet::new(),
+            fetch_receivers: CountedMap::new(),
+            session: None,
+            annotate: false,
+            too_deep: false,
+            facts: Facts::default(),
+            construction: construction::Construction::default(),
+            self_receiver: false,
+            symbols_stay: None,
+            annotating: 0,
+            storing_self: None,
+            assigns: assigns::Assigns::default(),
+            meter: std::sync::Arc::clone(meter),
+            stopped: false,
+            grown: 0,
+            declared_bytes: 0,
+            declared_count: 0,
+            saved: 0,
+            scratch: 0,
+            defaults: None,
+        }
+    }
 }
 
 /// The state of one check.
