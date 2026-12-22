@@ -6,7 +6,7 @@ case. It was measured at `de3e259e` on an Apple M4 with Rust 1.100.0.
 
 ## Baseline
 
-`python3 scripts/xipkit_bench.py --tag baseline` runs the 300 programs. One call
+`python3 scripts/xipkit_bench.py` runs the 300 programs. One call
 of each takes 1,420.6 ms in total, and compiling them takes 365.6 ms. Together
 the calls run 261.8 million steps, at 3.7 to 12.0 ns per step between the first
 and last deciles.
