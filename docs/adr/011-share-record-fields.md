@@ -1,4 +1,4 @@
-# ADR-010: Share field names only on stable records
+# ADR-011: Share field names only on stable records
 
 ## Status
 

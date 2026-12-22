@@ -1,0 +1,30 @@
+diff --git a/src/vm.rs b/src/vm.rs
+index 60453cf..ef4dc22 100644
+--- a/src/vm.rs
++++ b/src/vm.rs
+@@ -807,6 +807,25 @@ impl Run {
+             }
+             let instructions = function.instructions(program)?;
+             let op = *instructions.at(frame.ip)?;
++            if let Op::Call(index, count) = op {
++                let callee = program.functions.at(index as usize)?;
++                let reason = if storage.loops.data.len() == frame.loop_base() {
++                    "outside caller loop"
++                } else if frame.parent().is_some() {
++                    "in block"
++                } else if !(1..=2).contains(&count) {
++                    "arity"
++                } else if callee.proven.is_none() || callee.locals != count {
++                    "binding or extra locals"
++                } else if !stack.data.iter().rev().take(count as usize).all(|v| matches!(v.0, Kind::Int(_))) {
++                    "non-int argument"
++                } else if inline::Plan::call(program, index as usize, count as usize, 0).is_none() {
++                    "unsupported body"
++                } else {
++                    "eligible shape on stack"
++                };
++                typed::WHY.with(|counts| *counts.borrow_mut().entry(reason).or_default() += 1);
++            }
+             let frame = frames.at_mut(current)?;
+             frame.ip += 1;
+             // Returns, and calls without host bindings, need nothing from the

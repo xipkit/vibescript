@@ -2,7 +2,7 @@
 
 Sharing an ordered description saves 36–41% of retained bytes on the three
 [VIBE-316 cases](https://github.com/xipkit/vibescript/pull/1570). The
-[proposed decision](../../docs/adr/010-share-record-fields.md) keeps the
+[proposed decision](../../docs/adr/011-share-record-fields.md) keeps the
 experiment outside the runtime.
 
 ## What the probe measures
