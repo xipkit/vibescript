@@ -21,6 +21,10 @@ script.run(CallOptions {
 
 Roots are opened when configured. Non-relative requests search those roots in order. Relative requests such as `require("./helpers")` resolve from the executing required file's origin. The loader confines filesystem access through directory handles, validates filename spelling, applies allow/deny patterns and reads only bounded regular files. The default source limit is one MiB per file and the compilation cache holds at most 1,000 modules. Zero selects these defaults.
 
+To validate files a script may never load, call `engine.check_modules(source, ["counter", "lib/totals.vibe"])?`. The engine checks each name independently, in order, and stops at the first failure. The result matches compiling the script with a newline, one `require("name")` and a final newline appended. A missing file points to that extra line. Errors inside a file keep its filename and spans. Names are literal, including any `#{...}` in a filename.
+
+The engine shares the check of the main script across independent imports. An export that could change an earlier lookup in the script causes that pair to be checked in full. No code runs, and an empty list skips compilation entirely.
+
 On both WASI targets, configure roots with the guest paths of directories exposed by the host. Under Wasmtime, handles preserve root identity through path replacement and overlapping preopens. See [platform support](platforms.md) for host restrictions and verification.
 
 Strict effects is disabled by default. Enable it with `Engine::set_strict_effects(true)` to require each invocation to set `CallOptions::allow_require`. Compiled scripts and their clones retain their engine mode; every call supplies its own permission, including concurrent calls and calls through the Tokio runner. The receiving script's mode and call permission also govern `require` inside imported functions, methods and host-returned modules. Permission applies to cached files as well as new loads, and operates within the configured roots, allow/deny rules and resource limits.

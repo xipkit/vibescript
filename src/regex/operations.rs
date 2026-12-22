@@ -34,17 +34,17 @@ pub(super) fn pattern(ctx: &mut CallContext, value: &Value, method: &str) -> Res
 
 fn arguments(
     ctx: &mut CallContext,
-    name: &str,
+    single: bool,
     receiver: &Value,
     args: &[Value],
     keywords: bool,
 ) -> Result<(Arc<Regex>, i64)> {
-    let method = if name == "match" {
+    let method = if single {
         "string.match"
     } else {
         "string.scan"
     };
-    let valid = if name == "match" {
+    let valid = if single {
         (1..=2).contains(&args.len())
     } else {
         args.len() == 1
@@ -58,7 +58,7 @@ fn arguments(
     if !valid {
         return Err(Error::new(
             ErrorKind::Argument,
-            if name == "match" {
+            if single {
                 "string.match expects a pattern and optional offset"
             } else {
                 "string.scan expects exactly one pattern"
@@ -133,11 +133,22 @@ pub(crate) fn member(
     if !matches!(receiver.0, Kind::Bytes(_)) || !matches!(name, "match" | "scan") {
         return Ok(None);
     }
-    let (regex, start) = arguments(ctx, name, receiver, args, keywords)?;
-    if name == "match" {
-        first(ctx, &regex, receiver, start, "string.match").map(Some)
+    search(ctx, name == "match", receiver, args, keywords).map(Some)
+}
+
+/// Runs the blockless match or scan operation.
+pub(crate) fn search(
+    ctx: &mut CallContext,
+    single: bool,
+    receiver: &Value,
+    args: &[Value],
+    keywords: bool,
+) -> Result<Value> {
+    let (regex, start) = arguments(ctx, single, receiver, args, keywords)?;
+    if single {
+        first(ctx, &regex, receiver, start, "string.match")
     } else {
-        materialize(ctx, &regex, receiver).map(Some)
+        materialize(ctx, &regex, receiver)
     }
 }
 
@@ -308,8 +319,8 @@ impl Driver {
         if !block || !matches!(name, "match" | "scan") || !matches!(receiver.0, Kind::Bytes(_)) {
             return Ok(None);
         }
-        let (regex, start) = arguments(ctx, name, receiver, args, keywords)?;
         let single = name == "match";
+        let (regex, start) = arguments(ctx, single, receiver, args, keywords)?;
         let position = if single {
             offset(ctx, receiver, start)?
         } else {

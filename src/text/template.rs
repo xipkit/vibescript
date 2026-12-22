@@ -18,6 +18,16 @@ pub(crate) fn call(
     if name != "template" || !matches!(receiver.0, Kind::Bytes(_)) {
         return Ok(None);
     }
+    method(ctx, receiver, args, keywords).map(Some)
+}
+
+/// Renders a string template with the supplied context.
+pub(crate) fn method(
+    ctx: &mut CallContext,
+    receiver: &Value,
+    args: &[Value],
+    keywords: &[(Value, Value)],
+) -> Result<Value> {
     if args.len() != 1 {
         return Err(Error::new(
             ErrorKind::Argument,
@@ -48,7 +58,7 @@ pub(crate) fn call(
             ));
         }
     };
-    render(ctx, receiver, args.at(0)?, strict).map(Some)
+    render(ctx, receiver, args.at(0)?, strict)
 }
 
 fn render(ctx: &mut CallContext, receiver: &Value, context: &Value, strict: bool) -> Result<Value> {

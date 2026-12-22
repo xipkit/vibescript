@@ -185,10 +185,10 @@ The [differential tests](../../docs/checker-diff.md), extended to hosts, nested 
 ## Counter log
 
 - Store 15–22 byte strings and symbols in one allocation (VIBE-325).
-  Against `49d905ff`, 20,503 stable cases use fewer peak bytes and 9,935
+  Against `8caf4f2c`, 20,500 stable cases use fewer peak bytes and 9,935
   retain fewer bytes. The first vector growth after a compact append raises
-  four peaks by 8 or 384 bytes. Applied the 23,197 measured counter deltas
-  only (87 conformance, 22,673 language, 437 replay), preserving existing
+  four peaks by 8 or 384 bytes. Applied the 23,193 measured counter deltas
+  only (87 conformance, 22,669 language, 437 replay), preserving existing
   offsets. All steps, stable observations and quota outcomes are unchanged.
 
 - Cache heap string rune counts and skip known ASCII prefixes (VIBE-293).
@@ -761,3 +761,16 @@ success exceeds its memory limit, and 1,654 memory failures move to another
 point. No compile outcomes change. These remain accounting drift against the
 preserved observations. The [string storage report](../../benchmarks/string-storage.md)
 includes measured allocation savings, timing tradeoffs, and the full audit.
+
+## Direct builtin calls, 2026-12-22
+
+VIBE-323 keeps positional arguments on the value stack for calls the
+compiler can bind directly. Removing temporary argument lists lowers peak
+memory in 11,411 stable cases. Paired runs of all 233,906 engine and parser
+cases preserved every stable result, error and step count.
+
+Recorded only the peak reductions for 11,367 existing counters across
+9 conformance, 7,532 language, 1 compatibility and 3,825 replay cases.
+The recorded values retain all pre-existing offsets. The 44 replay cases
+without recorded counters remain unrecorded. All four varying replay
+observations keep their previous records.

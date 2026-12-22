@@ -84,6 +84,50 @@ pub(crate) fn float_to_u64(value: f64) -> u64 {
     value as u64
 }
 
+/// Numeric members and their diagnostic names, resolved once for a bound call.
+macro_rules! members {
+    ($($variant:ident => $name:literal),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(crate) enum Member {
+            $($variant),+
+        }
+
+        impl Member {
+            /// Resolves a member supported by the given numeric kind.
+            pub(crate) fn parse(name: &str, integer: bool) -> Option<Self> {
+                let member = match name {
+                    $($name => Self::$variant,)+
+                    _ => return None,
+                };
+                match member {
+                    Self::Succ | Self::Pred if !integer => None,
+                    Self::Nan | Self::Finite | Self::Infinite if integer => None,
+                    _ => Some(member),
+                }
+            }
+
+            fn label(self, integer: bool) -> &'static str {
+                match self {
+                    $(Self::$variant => if integer {
+                        concat!("int.", $name)
+                    } else {
+                        concat!("float.", $name)
+                    },)+
+                }
+            }
+        }
+    };
+}
+
+members! {
+    Zero => "zero?", Positive => "positive?", Negative => "negative?", Nonzero => "nonzero?",
+    Nan => "nan?", Infinite => "infinite?", Finite => "finite?",
+    Succ => "succ", Pred => "pred",
+    Round => "round", Floor => "floor", Ceil => "ceil",
+    Div => "div", Divmod => "divmod", Fdiv => "fdiv", Remainder => "remainder",
+    Clamp => "clamp", Between => "between?",
+}
+
 pub(crate) fn call(
     ctx: &mut CallContext,
     name: &str,
@@ -93,55 +137,68 @@ pub(crate) fn call(
     if !matches!(receiver.0, Kind::Int(_) | Kind::Big(_) | Kind::Float(_)) {
         return Ok(None);
     }
-    let kind = receiver.type_name();
+    let Some(member) = Member::parse(name, receiver.is_integer()) else {
+        return Ok(None);
+    };
+    method(ctx, member, receiver, args).map(Some)
+}
+
+/// Evaluates a numeric member on a number of the kind it was bound to.
+pub(crate) fn method(
+    ctx: &mut CallContext,
+    member: Member,
+    receiver: &Value,
+    args: &[Value],
+) -> Result<Value> {
+    use Member::*;
+    let method = member.label(receiver.is_integer());
     let nullary = || {
         if args.is_empty() {
             Ok(())
         } else {
             Err(Error::new(
                 ErrorKind::Argument,
-                format!("{kind}.{name} does not take arguments"),
+                format!("{method} does not take arguments"),
             ))
         }
     };
-    let value = match name {
-        "zero?" | "positive?" | "negative?" | "nonzero?" => {
+    let value = match member {
+        Zero | Positive | Negative | Nonzero => {
             nullary()?;
             let number = receiver
                 .as_float()
                 .ok_or(violation("numeric operand expected"))?;
-            match name {
-                "zero?" => Value::boolean(number == 0.0),
-                "positive?" => Value::boolean(number > 0.0),
-                "negative?" => Value::boolean(number < 0.0),
+            match member {
+                Zero => Value::boolean(number == 0.0),
+                Positive => Value::boolean(number > 0.0),
+                Negative => Value::boolean(number < 0.0),
                 _ if number == 0.0 => Value::nil(),
                 _ => receiver.clone(),
             }
         }
-        "nan?" | "infinite?" | "finite?" if matches!(receiver.0, Kind::Float(_)) => {
+        Nan | Infinite | Finite => {
             nullary()?;
             let number = receiver
                 .as_float()
                 .ok_or(violation("numeric operand expected"))?;
-            match name {
-                "nan?" => Value::boolean(number.is_nan()),
-                "finite?" => Value::boolean(number.is_finite()),
+            match member {
+                Nan => Value::boolean(number.is_nan()),
+                Finite => Value::boolean(number.is_finite()),
                 _ if number.is_infinite() => Value::int(if number < 0.0 { -1 } else { 1 }),
                 _ => Value::nil(),
             }
         }
-        "succ" | "pred" if receiver.is_integer() => {
+        Succ | Pred => {
             nullary()?;
             calculate(
                 ctx,
-                if name == "pred" { "-" } else { "+" },
+                if member == Pred { "-" } else { "+" },
                 receiver,
                 &Value::int(1),
             )?
         }
-        "round" | "floor" | "ceil" => round(ctx, receiver, args, &format!("{kind}.{name}"))?,
-        "div" | "divmod" | "fdiv" | "remainder" => {
-            let method = format!("{kind}.{name}");
+        Round | Floor | Ceil => round(ctx, receiver, args, member, method)?,
+        Div | Divmod | Fdiv | Remainder => {
             if args.len() != 1 {
                 return Err(Error::new(
                     ErrorKind::Argument,
@@ -154,11 +211,11 @@ pub(crate) fn call(
                     format!("{method} expects a numeric argument"),
                 ));
             }
-            division(ctx, &method, receiver, args.at(0)?)?
+            division(ctx, member, receiver, args.at(0)?)?
         }
-        "clamp" => clamp(ctx, &format!("{kind}.clamp"), receiver, args)?,
-        "between?" => {
-            crate::arguments::between(&format!("{kind}.between?"), args, false, false)?;
+        Clamp => clamp(ctx, method, receiver, args)?,
+        Between => {
+            crate::arguments::between(method, args, false, false)?;
             let lower = ops::compare(ctx, args.at(0)?, receiver)?;
             let inside = matches!(lower, Some(Ordering::Less | Ordering::Equal))
                 && matches!(
@@ -167,19 +224,17 @@ pub(crate) fn call(
                 );
             Value::boolean(inside)
         }
-        _ => return Ok(None),
     };
-    Ok(Some(value))
+    Ok(value)
 }
 
 fn calculate(ctx: &mut CallContext, op: &'static str, a: &Value, b: &Value) -> Result<Value> {
     ops::binary(ctx, op, a.clone(), b.clone())
 }
 
-/// Runs a numeric division member; `method` is its full name, such as `int.div`.
-fn division(ctx: &mut CallContext, method: &str, a: &Value, b: &Value) -> Result<Value> {
-    let name = method.rsplit('.').next().unwrap_or(method);
-    if name == "fdiv" {
+fn division(ctx: &mut CallContext, member: Member, a: &Value, b: &Value) -> Result<Value> {
+    let method = member.label(a.is_integer());
+    if member == Member::Fdiv {
         return Ok(Value::float(
             a.as_float().ok_or(violation("numeric operand expected"))?
                 / b.as_float().ok_or(violation("numeric operand expected"))?,
@@ -189,13 +244,13 @@ fn division(ctx: &mut CallContext, method: &str, a: &Value, b: &Value) -> Result
         return Err(zero_division(method));
     }
     if a.is_integer() && b.is_integer() {
-        return match name {
-            "div" => calculate(ctx, "//", a, b),
-            "remainder" => match (a.as_int(), b.as_int()) {
+        return match member {
+            Member::Div => calculate(ctx, "//", a, b),
+            Member::Remainder => match (a.as_int(), b.as_int()) {
                 (Some(a), Some(b)) => Ok(Value::int(a.checked_rem(b).unwrap_or(0))),
                 _ => integer::binary(ctx, "remainder", a, b),
             },
-            "divmod" => {
+            Member::Divmod => {
                 let (q, r) = if a.as_int().is_some() && b.as_int().is_some() {
                     (calculate(ctx, "//", a, b)?, calculate(ctx, "%", a, b)?)
                 } else {
@@ -212,11 +267,11 @@ fn division(ctx: &mut CallContext, method: &str, a: &Value, b: &Value) -> Result
     }
     let a = a.as_float().ok_or(violation("numeric operand expected"))?;
     let b = b.as_float().ok_or(violation("numeric operand expected"))?;
-    if name == "div" {
+    if member == Member::Div {
         return integer::from_float(ctx, (a / b).floor(), method);
     }
     let remainder = a % b;
-    if name == "remainder" {
+    if member == Member::Remainder {
         return Ok(Value::float(
             if b.is_infinite()
                 && a.is_finite()
@@ -326,7 +381,13 @@ enum Rounding {
 }
 
 /// Rounds a number for `method`, such as `float.round`, reading its precision as Go does.
-fn round(ctx: &mut CallContext, receiver: &Value, args: &[Value], method: &str) -> Result<Value> {
+fn round(
+    ctx: &mut CallContext,
+    receiver: &Value,
+    args: &[Value],
+    member: Member,
+    method: &str,
+) -> Result<Value> {
     let range = |direction: &str, value: Option<i64>| {
         Error::new(
             ErrorKind::Argument,
@@ -359,9 +420,9 @@ fn round(ctx: &mut CallContext, receiver: &Value, args: &[Value], method: &str) 
             ));
         }
     };
-    let mode = match method.rsplit('.').next() {
-        Some("floor") => Rounding::Floor,
-        Some("ceil") => Rounding::Ceil,
+    let mode = match member {
+        Member::Floor => Rounding::Floor,
+        Member::Ceil => Rounding::Ceil,
         _ => Rounding::Nearest,
     };
     if receiver.is_integer() {
@@ -414,7 +475,7 @@ fn integer_round(
         return Ok(Value::int(0));
     }
     let bucket = pow10(ctx, digits)?;
-    let remainder = division(ctx, "int.remainder", value, &bucket)?;
+    let remainder = division(ctx, Member::Remainder, value, &bucket)?;
     let base = calculate(ctx, "-", value, &remainder)?;
     let round_away = if matches!(mode, Rounding::Nearest) {
         let twice = calculate(

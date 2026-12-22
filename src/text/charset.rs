@@ -393,8 +393,8 @@ impl Pattern {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Operation {
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Operation {
     Count,
     Delete,
     Translate,
@@ -434,6 +434,19 @@ fn walk(
     Ok(count)
 }
 
+impl Operation {
+    /// Resolves a character set operation, including its bang form.
+    pub(crate) fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "count" => Self::Count,
+            "delete" | "delete!" => Self::Delete,
+            "tr" | "tr!" => Self::Translate,
+            "squeeze" | "squeeze!" => Self::Squeeze,
+            _ => return None,
+        })
+    }
+}
+
 pub(crate) fn call(
     ctx: &mut CallContext,
     name: &str,
@@ -442,15 +455,27 @@ pub(crate) fn call(
     keywords: bool,
     block: bool,
 ) -> Result<Option<Value>> {
-    let Kind::Bytes(bytes) = &receiver.0 else {
+    if !matches!(receiver.0, Kind::Bytes(_)) {
+        return Ok(None);
+    }
+    let Some(operation) = Operation::parse(name) else {
         return Ok(None);
     };
-    let operation = match name {
-        "count" => Operation::Count,
-        "delete" | "delete!" => Operation::Delete,
-        "tr" | "tr!" => Operation::Translate,
-        "squeeze" | "squeeze!" => Operation::Squeeze,
-        _ => return Ok(None),
+    method(ctx, operation, name, receiver, args, keywords, block).map(Some)
+}
+
+/// Applies an already resolved character set operation.
+pub(crate) fn method(
+    ctx: &mut CallContext,
+    operation: Operation,
+    name: &str,
+    receiver: &Value,
+    args: &[Value],
+    keywords: bool,
+    block: bool,
+) -> Result<Value> {
+    let Kind::Bytes(bytes) = &receiver.0 else {
+        return Err(crate::checked::internal("string receiver expected"));
     };
     ctx.charge(1)?;
     match operation {
@@ -477,7 +502,7 @@ pub(crate) fn call(
     let pattern = Pattern::parse(ctx, name, operation, args)?;
     if matches!(operation, Operation::Count) {
         let count = walk(ctx, operation, &pattern, bytes.data(), |_, _| Ok(()))?;
-        return Ok(Some(Value::int(crate::numeric::to_i64(count))));
+        return Ok(Value::int(crate::numeric::to_i64(count)));
     }
     let mut length = 0_usize;
     let mut changed = false;
@@ -491,13 +516,13 @@ pub(crate) fn call(
     })?;
     let bang = name.ends_with('!');
     if !changed && length == bytes.data().len() {
-        return Ok(Some(if bang { Value::nil() } else { receiver.clone() }));
+        return Ok(if bang { Value::nil() } else { receiver.clone() });
     }
     let mut output = Buffer::with_capacity(ctx, length)?;
     walk(ctx, operation, &pattern, bytes.data(), |ctx, piece| {
         output.extend(ctx, piece)
     })?;
-    Value::from_bytes(ctx, output).map(Some)
+    Value::from_bytes(ctx, output)
 }
 
 #[cfg(test)]

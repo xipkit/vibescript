@@ -538,6 +538,18 @@ pub(crate) fn call(
     if !matches!(name, "union" | "difference") {
         return Ok(None);
     }
+    method(ctx, name == "union", array, args, keywords).map(Some)
+}
+
+/// Applies union or difference to an array and its operands.
+pub(crate) fn method(
+    ctx: &mut CallContext,
+    union: bool,
+    array: &[Value],
+    args: &[Value],
+    keywords: bool,
+) -> Result<Value> {
+    let name = if union { "union" } else { "difference" };
     ctx.checkpoint()?;
     if keywords {
         return Err(Error::new(
@@ -554,7 +566,7 @@ pub(crate) fn call(
             ));
         }
     }
-    let value = if name == "union" {
+    let value = if union {
         let mut output = Buffer::empty();
         let mut index = Index::new();
         append_unique(ctx, &mut index, &mut output, array)?;
@@ -572,7 +584,7 @@ pub(crate) fn call(
     } else {
         difference(ctx, array, args)?
     };
-    Ok(Some(value))
+    Ok(value)
 }
 
 pub(crate) fn binary(

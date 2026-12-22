@@ -56,7 +56,8 @@ pub(crate) fn call(
     inspect(ctx, receiver).map(Some)
 }
 
-fn inspect(ctx: &mut CallContext, value: &Value) -> Result<Value> {
+/// Renders an inspectable value after call shape validation.
+pub(crate) fn inspect(ctx: &mut CallContext, value: &Value) -> Result<Value> {
     let mut projection = Output::Size(0);
     render(ctx, value, &mut projection)?;
     let Output::Size(length) = projection else {

@@ -391,6 +391,7 @@ impl Definition {
     }
 }
 
+#[derive(Default)]
 pub(crate) struct Declarations {
     pub functions: Buffer<Definition>,
     pub enums: Buffer<(Name, Buffer<Name>)>,
