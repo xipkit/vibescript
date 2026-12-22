@@ -347,7 +347,7 @@ pub struct CallContext {
     pub(crate) options: CallOptions,
     pub(crate) strict_effects: bool,
     memory: Arc<Memory>,
-    steps: u64,
+    pub(crate) steps: u64,
     /// Remaining logical steps before the next interruption poll when
     /// [`CallOptions::accounting`] is false. Zero forces a checkpoint on the
     /// next charge (at startup and after a latched failure).

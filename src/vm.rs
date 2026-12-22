@@ -54,6 +54,7 @@ mod requires;
 mod scopes;
 #[cfg(test)]
 mod scopes_tests;
+pub(crate) mod typed;
 mod simple;
 #[cfg(test)]
 mod suspension_tests;

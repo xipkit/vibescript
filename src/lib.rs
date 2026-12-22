@@ -13,6 +13,7 @@ compile_error!(
     "the Tokio runner requires OS threads; build the WASI core without the tokio feature"
 );
 
+pub mod zz_hist;
 mod actor;
 mod address;
 mod arguments;
@@ -530,6 +531,7 @@ impl Engine {
     }
     /// Compiles UTF-8 source, enforcing source-size and syntax-depth guards.
     pub fn compile(&self, source: &str) -> Result<Script> {
+        crate::vm::typed::clear();
         let code =
             code::Code::compile_metered(source, &self.hosts, &self.declared, &(), &self.loader)?;
         Ok(self.script(code))
@@ -556,6 +558,7 @@ impl Engine {
     /// # Ok::<(), vibescript::Error>(())
     /// ```
     pub fn compile_with_options(&self, source: &str, options: &CallOptions) -> Result<Script> {
+        crate::vm::typed::clear();
         CompileBudget::new(options).compile(self, source)
     }
 

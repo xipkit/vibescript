@@ -844,6 +844,7 @@ impl Value {
 
     /// Appends at the end of a loop body, limiting speculative growth to
     /// one additional slot per remaining iteration.
+    pub(crate) fn zz(&self) {}
     pub(crate) fn push_loop(
         &mut self,
         ctx: &mut CallContext,
@@ -1955,5 +1956,18 @@ mod tests {
         assert_eq!(second.stats().retained_memory_bytes, retained);
         drop(alias);
         assert_eq!(second.stats().retained_memory_bytes, 0);
+    }
+}
+
+impl Heap<Value> {
+    /// Scratch: appends a scalar without growing; false when it would copy or grow.
+    #[inline(always)]
+    pub(crate) fn quick_push(self: &mut Arc<Self>, v: Value) -> bool {
+        let Some(h) = Arc::get_mut(self) else { return false };
+        let n = h.buffer.data.len();
+        if n - h.head <= 4 || n == h.buffer.data.capacity() || h.depth == 0 { return false; }
+        if h.depth == 1 { h.at_max = h.at_max.wrapping_add(0); }
+        h.buffer.data.push(v);
+        true
     }
 }

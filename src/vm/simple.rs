@@ -388,6 +388,9 @@ pub(super) fn run(
                 {
                     clean_loop(storage, stack)?;
                 }
+                if !shadowed && !ctx.has_exports {
+                    super::typed::enter(ctx, program, function, outer, frame, storage, stack)?;
+                }
             }
             Op::RootCall(_, expanded) => {
                 // Without host bindings a resolved call needs no pending target.
@@ -1061,7 +1064,7 @@ fn updatable(address: &Address, site: crate::bytecode::CallSite, shovel: bool) -
 /// Updates the array the top address reaches by `name` with `args`, as the general
 /// loop's update does, returning the call's result.
 #[inline(never)]
-fn update(
+pub(super) fn update(
     ctx: &mut CallContext,
     storage: &mut Storage,
     recover: address::Recover,
@@ -1091,7 +1094,7 @@ fn update(
 
 /// Keeps loop-tail update machinery out of instruction dispatch, like `update`.
 #[inline(never)]
-fn append_loop_tail(
+pub(super) fn append_loop_tail(
     ctx: &mut CallContext,
     storage: &mut Storage,
     recover: address::Recover,

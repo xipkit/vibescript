@@ -512,6 +512,7 @@ impl Addresses {
     }
 
     #[inline]
+    pub fn is_empty(&self) -> bool { self.items.data.is_empty() }
     pub fn len(&self) -> usize {
         self.items.data.len()
     }
