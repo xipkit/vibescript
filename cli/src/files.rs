@@ -120,7 +120,16 @@ mod identity {
                 .open(path)?;
             Ok((file.metadata()?, handle(&file)))
         }
-        #[cfg(not(windows))]
+        #[cfg(target_env = "p2")]
+        {
+            use rustix::fs::{Mode, OFlags, open};
+            // Preview 2 stat can report the target's type but the symlink's
+            // inode. Take both from the same open descriptor.
+            let flags = OFlags::RDONLY | OFlags::NONBLOCK;
+            let file = fs::File::from(open(path, flags, Mode::empty())?);
+            Ok((file.metadata()?, wasi(&rustix::fs::fstat(&file)?)))
+        }
+        #[cfg(not(any(windows, target_env = "p2")))]
         {
             let metadata = fs::metadata(path)?;
             #[cfg(target_os = "wasi")]
@@ -590,13 +599,12 @@ mod dir {
 mod dir {
     use super::{Identity, identity};
     use rustix::{
-        fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
+        fd::{AsFd, BorrowedFd, OwnedFd},
         fs::{AtFlags, FileType, Mode, OFlags},
     };
     use std::{
         ffi::OsStr,
         fs, io,
-        os::wasi::ffi::OsStrExt,
         path::{Component, Components, Path},
     };
 
@@ -649,7 +657,7 @@ mod dir {
                     kind => kind,
                 };
                 listed.push(Entry {
-                    name: OsStr::from_bytes(name.to_bytes()).to_owned(),
+                    name: crate::compat::os_string(name.to_bytes())?,
                     kind: match kind {
                         FileType::Directory => Kind::Directory,
                         FileType::RegularFile => Kind::Regular,
@@ -672,45 +680,17 @@ mod dir {
 
         pub fn open(&self, name: &Path, write: bool) -> io::Result<fs::File> {
             self.at(name, |parent, leaf| {
-                if !write {
-                    let flags = OFlags::RDONLY | OFlags::NOFOLLOW;
-                    return Ok(rustix::fs::openat(parent, leaf, flags, Mode::empty())?.into());
-                }
-                // Wasmtime reports a directory's inheriting rights without
-                // FD_WRITE unless it is a preopen, and wasi-libc's `openat`
-                // masks a file's rights with them, so ask for writing directly.
-                // The raw import takes the name's bytes, which need not be
-                // UTF-8 on every host; the typed wrapper requires a `str`.
-                let leaf = leaf.as_bytes();
-                let rights = wasip1::RIGHTS_FD_WRITE
-                    | wasip1::RIGHTS_FD_FILESTAT_GET
-                    | wasip1::RIGHTS_FD_FILESTAT_SET_SIZE;
-                let length = i32::try_from(leaf.len()).map_err(io::Error::other)?;
-                let rights = i64::try_from(rights).map_err(io::Error::other)?;
-                let mut fd = std::mem::MaybeUninit::<wasip1::Fd>::uninit();
-                // SAFETY: `parent` is a live descriptor and `leaf` a live
-                // buffer of the given length for the call, and `fd` has room
-                // for the descriptor the host writes on success.
-                let errno = unsafe {
-                    wasip1::wasi_snapshot_preview1::path_open(
-                        parent.as_raw_fd(),
-                        0,
-                        leaf.as_ptr() as i32,
-                        length,
-                        0,
-                        rights,
-                        0,
-                        0,
-                        fd.as_mut_ptr() as i32,
-                    )
+                let flags = if write {
+                    #[cfg(target_env = "p1")]
+                    return open_write(parent, leaf);
+                    #[cfg(target_env = "p2")]
+                    {
+                        OFlags::WRONLY | OFlags::NOFOLLOW
+                    }
+                } else {
+                    OFlags::RDONLY | OFlags::NOFOLLOW
                 };
-                if errno != 0 {
-                    return Err(io::Error::from_raw_os_error(errno));
-                }
-                // SAFETY: a successful call wrote the descriptor.
-                let fd = unsafe { fd.assume_init() };
-                // SAFETY: as above, the descriptor is newly opened and unowned.
-                Ok(unsafe { fs::File::from_raw_fd(fd as RawFd) })
+                Ok(rustix::fs::openat(parent, leaf, flags, Mode::empty())?.into())
             })
         }
 
@@ -741,6 +721,48 @@ mod dir {
             }
             Ok(current)
         }
+    }
+
+    #[cfg(target_env = "p1")]
+    fn open_write(parent: BorrowedFd<'_>, leaf: &OsStr) -> io::Result<fs::File> {
+        use rustix::fd::{AsRawFd, FromRawFd, RawFd};
+        use std::os::wasi::ffi::OsStrExt;
+
+        // Wasmtime reports a directory's inheriting rights without
+        // FD_WRITE unless it is a preopen, and wasi-libc's `openat`
+        // masks a file's rights with them, so ask for writing directly.
+        // The raw import takes the name's bytes, which need not be
+        // UTF-8 on every host; the typed wrapper requires a `str`.
+        let leaf = leaf.as_bytes();
+        let rights = wasip1::RIGHTS_FD_WRITE
+            | wasip1::RIGHTS_FD_FILESTAT_GET
+            | wasip1::RIGHTS_FD_FILESTAT_SET_SIZE;
+        let length = i32::try_from(leaf.len()).map_err(io::Error::other)?;
+        let rights = i64::try_from(rights).map_err(io::Error::other)?;
+        let mut fd = std::mem::MaybeUninit::<wasip1::Fd>::uninit();
+        // SAFETY: `parent` is a live descriptor and `leaf` a live
+        // buffer of the given length for the call, and `fd` has room
+        // for the descriptor the host writes on success.
+        let errno = unsafe {
+            wasip1::wasi_snapshot_preview1::path_open(
+                parent.as_raw_fd(),
+                0,
+                leaf.as_ptr() as i32,
+                length,
+                0,
+                rights,
+                0,
+                0,
+                fd.as_mut_ptr() as i32,
+            )
+        };
+        if errno != 0 {
+            return Err(io::Error::from_raw_os_error(errno));
+        }
+        // SAFETY: a successful call wrote the descriptor.
+        let fd = unsafe { fd.assume_init() };
+        // SAFETY: as above, the descriptor is newly opened and unowned.
+        Ok(unsafe { fs::File::from_raw_fd(fd as RawFd) })
     }
 
     fn open_dir(parent: BorrowedFd<'_>, name: &OsStr) -> io::Result<OwnedFd> {
@@ -973,7 +995,7 @@ mod tests {
         }
     }
 
-    #[cfg(any(unix, target_os = "wasi"))]
+    #[cfg(any(unix, target_env = "p1"))]
     #[test]
     fn rewrites_names_that_are_not_utf8() {
         #[cfg(unix)]
@@ -1219,7 +1241,12 @@ mod tests {
             let files = inputs.files.iter();
             files.map(|f| (f.path.clone(), f.label.clone())).collect()
         };
-        let parent = scratch.0.join("root/link/..");
+        let link = scratch.0.join("root/link");
+        assert_eq!(
+            found(&collect_one(&link, Selection::Format)),
+            [(link.join("file.vibe"), "file.vibe".to_owned())]
+        );
+        let parent = link.join("..");
         assert_eq!(
             found(&collect_one(&parent, Selection::Fix)),
             [

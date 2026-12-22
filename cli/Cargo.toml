@@ -24,12 +24,17 @@ vibescript-tools = { path = "../tools" }
 cap-std = "4.0.3"
 crossterm = { version = "0.29", default-features = false, features = ["bracketed-paste", "events", "windows"] }
 
-# WASI's std has no stable device and inode. On wasm32-wasip1, wasi-libc's
-# `openat` cannot request write rights through a directory that is not a
-# preopen. The `wasi` crate now exports only Preview 2 component bindings.
+# WASI's std has no stable device and inode.
 [target.'cfg(target_os = "wasi")'.dependencies]
 rustix = { version = "1", default-features = false, features = ["std", "fs"] }
+
+# Preview 1 needs explicit write rights below a preopen.
+[target.'cfg(target_env = "p1")'.dependencies]
 wasip1 = "1"
+
+# Preview 2 supplies command arguments as component strings.
+[target.'cfg(target_env = "p2")'.dependencies]
+wasi = "0.14.7"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -27,7 +27,13 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     signal::install();
-    root::main(std::env::args_os().skip(1).collect())
+    #[cfg(target_env = "p2")]
+    let args = wasi::cli::environment::get_arguments()
+        .into_iter()
+        .map(std::ffi::OsString::from);
+    #[cfg(not(target_env = "p2"))]
+    let args = std::env::args_os();
+    root::main(args.skip(1).collect())
 }
 
 /// Prints a command's help on stdout.
