@@ -3264,7 +3264,7 @@ impl<'a> Checker<'a> {
             return;
         }
         let reserved = self.program.roots.contains_key(name.as_str())
-            || self.program.enum_names.contains_key(name.as_str())
+            || self.enum_id(name).is_some()
             || self.program.functions.contains_key(name.as_str())
             || self.program.hosts.contains_key(name.as_str())
             || crate::signatures::builtins::module_index(name).is_some()
@@ -3792,7 +3792,7 @@ impl<'a> Checker<'a> {
             "money" => Ty::MONEY,
             other => {
                 let base = other.rsplit('.').next().unwrap_or(other);
-                if let Some(&id) = self.program.enum_names.get(base) {
+                if let Some(id) = self.enum_id(base) {
                     self.types.intern(Kind::EnumValue(id))
                 } else {
                     // A pass over the namespaces, a step for each 64.

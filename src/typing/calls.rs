@@ -116,21 +116,7 @@ impl<'a> Checker<'a> {
                 self.frame.flow.live = false;
                 return Ty::NEVER;
             }
-            "require" => {
-                self.require(&call);
-                let path = call
-                    .args
-                    .iter()
-                    .find_map(|arg| match (&arg.kind, &arg.value.node) {
-                        (ArgumentKind::Positional, Node::Literal(value)) => value.as_bytes(),
-                        _ => None,
-                    });
-                let id = path.and_then(|path| self.modules.exports(&String::from_utf8_lossy(path)));
-                return match id {
-                    Some(id) => self.exports_type(id),
-                    None => Ty::ANY,
-                };
-            }
+            "require" => return self.require(&call),
             "block_given?" => {
                 if !bare {
                     self.report(Diagnostic::error(
@@ -224,6 +210,9 @@ impl<'a> Checker<'a> {
         if let Some(sig) = self.program.hosts.get(name).cloned() {
             return self.call_sigs(&call, &[(sig, Vec::new())]);
         }
+        if let Some(dependencies) = &mut self.dependencies {
+            dependencies.record_function(name);
+        }
         if let Some(sig) = self.modules.published.get(name).cloned() {
             return self.call_sigs(&call, &[(sig, Vec::new())]);
         }
@@ -285,7 +274,7 @@ impl<'a> Checker<'a> {
     }
 
     /// `require` with literal module names.
-    fn require(&mut self, call: &Call<'a, '_>) {
+    fn require(&mut self, call: &Call<'a, '_>) -> Ty {
         let positional = call
             .args
             .iter()
@@ -312,6 +301,11 @@ impl<'a> Checker<'a> {
                 .flatten()
         });
         let exports = path.as_deref().and_then(|path| self.modules.exports(path));
+        if let (Some(dependencies), Some(path)) = (&mut self.dependencies, path)
+            && call.name_span.start < dependencies.offset
+        {
+            dependencies.record_path(path);
+        }
         for arg in call.args {
             self.expr(&arg.value, None);
             let span = self.spans.expr(&arg.value);
@@ -397,6 +391,10 @@ impl<'a> Checker<'a> {
                     ),
                 ));
             }
+        }
+        match exports {
+            Some(id) => self.exports_type(id),
+            None => Ty::ANY,
         }
     }
 

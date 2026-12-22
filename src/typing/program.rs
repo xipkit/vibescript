@@ -1648,7 +1648,7 @@ impl<'a> Checker<'a> {
         if let Some(&ns) = self.program.roots.get(name) {
             return self.namespace_type(ns);
         }
-        if let Some(&id) = self.program.enum_names.get(name) {
+        if let Some(id) = self.enum_id(name) {
             return Some(self.types.intern(Kind::EnumValue(id)));
         }
         if let Some(alias) = crate::signatures::builtins::alias(name) {

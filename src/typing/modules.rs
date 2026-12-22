@@ -13,7 +13,8 @@ use super::{
 use crate::{
     capability::Registered,
     checked::Checked as _,
-    diagnostic::{Code, Diagnostic},
+    code::Dependencies,
+    diagnostic::{Code, Diagnostic, Span},
     syntax::{Declarations, Expr, Node, Statement, Stmt, modules::Visibility},
 };
 use std::{collections::HashMap, fmt, sync::Arc};
@@ -308,31 +309,15 @@ impl<'a> Checker<'a> {
             let Some(path) = names.first() else {
                 return;
             };
-            let id = self.load_module(path);
-            if self.halted() {
-                return;
-            }
-            let id = match id {
-                Ok(id) => id,
-                Err(reason) => {
-                    let mut reasons = ScratchVec::new(&self.meter);
-                    if reasons.push(reason).is_err() {
-                        return;
-                    }
-                    let Some(reason) = reasons.first() else {
-                        return;
-                    };
-                    self.report(Diagnostic::error(
-                        Code::UNDEFINED_NAME,
-                        self.spans.token(offset),
-                        text!(
-                            self,
-                            "cannot statically resolve required module {path:?}: {reason}"
-                        ),
-                    ));
-                    continue;
+            let Some(id) = self.require_path(path, |checker| checker.spans.token(offset)) else {
+                if self.halted() {
+                    return;
                 }
+                continue;
             };
+            if let Some(dependencies) = &mut self.dependencies {
+                dependencies.resolved(path, id, offset);
+            }
             if let Some(alias) = names.get(1) {
                 let alias = alias.trim();
                 if !self.modules.aliases.contains_key(alias)
@@ -349,6 +334,30 @@ impl<'a> Checker<'a> {
                 {
                     return;
                 }
+            }
+        }
+    }
+
+    fn require_path(&mut self, path: &str, location: impl FnOnce(&Self) -> Span) -> Option<u32> {
+        let result = self.load_module(path);
+        if self.halted() {
+            return None;
+        }
+        match result {
+            Ok(id) => Some(id),
+            Err(reason) => {
+                let mut reasons = ScratchVec::new(&self.meter);
+                reasons.push(reason).ok()?;
+                let reason = reasons.first()?;
+                self.report(Diagnostic::error(
+                    Code::UNDEFINED_NAME,
+                    location(self),
+                    text!(
+                        self,
+                        "cannot statically resolve required module {path:?}: {reason}"
+                    ),
+                ));
+                None
             }
         }
     }
@@ -1307,6 +1316,115 @@ impl<'a> Checker<'a> {
     /// The exports type of a required module.
     pub(super) fn exports_type(&mut self, id: u32) -> Ty {
         self.types.intern(Kind::Exports(id))
+    }
+}
+
+/// Checks a single extra import in a fresh scope, using the same resolver,
+/// nesting limit and diagnostics as a literal require in the main script.
+/// Returns the diagnostics, or None when a new binding for a lookup in
+/// the main script needs a full pair check.
+pub(crate) fn check_request(
+    input: &Input<'_>,
+    path: &str,
+    dependencies: &mut Dependencies,
+) -> crate::Result<Option<Vec<Diagnostic>>> {
+    let meter = super::meter::Meter::new(input.budget.clone(), None);
+    let spans = super::spans::Spans::new(input.source, &[], &[], Arc::clone(&meter));
+    let mut checker = Checker::new(input, spans, 0, &meter);
+    let id = checker.require_path(path, |_| {
+        Span::new(dependencies.offset, dependencies.offset + "require".len())
+    });
+    if let Some(error) = meter.violation() {
+        return Err(error);
+    }
+    if checker.halted() {
+        return Err(crate::Error::new(
+            crate::ErrorKind::Memory,
+            "memory quota exceeded while checking types",
+        ));
+    }
+    if let Some(id) = id
+        && !checker
+            .modules
+            .loaded
+            .at(id as usize)?
+            .independent(path, dependencies)
+    {
+        return Ok(None);
+    }
+    let mut diagnostics = checker.diagnostics.into_vec();
+    if !diagnostics.is_empty() {
+        // The declaration pass sees required files before body warnings.
+        diagnostics.append(&mut dependencies.warnings);
+        super::order_diagnostics(&meter, &mut diagnostics).map_err(|_| {
+            crate::Error::new(
+                crate::ErrorKind::Memory,
+                "memory quota exceeded while checking types",
+            )
+        })?;
+    }
+    Ok(Some(diagnostics))
+}
+
+impl Checker<'_> {
+    /// Resolves a possibly imported enum in the current program.
+    pub(super) fn enum_id(&mut self, name: &str) -> Option<u32> {
+        if let Some(dependencies) = &mut self.dependencies {
+            dependencies.record_enum(name);
+        }
+        self.program.enum_names.get(name).copied()
+    }
+
+    /// The suffix must be a statement of its own. An incomplete main
+    /// expression can instead consume the call as its last operand.
+    pub(super) fn independent(&self, dependencies: &mut Dependencies) -> bool {
+        let Some((path, id)) = &dependencies.appended else {
+            return false;
+        };
+        let Some(exports) = self.modules.loaded.get(*id as usize) else {
+            return false;
+        };
+        let last = self
+            .parsed
+            .functions
+            .first()
+            .and_then(|main| main.body.last());
+        if last.is_none_or(|stmt| stmt.offset as usize != dependencies.offset) {
+            return false;
+        }
+        // A path can be another spelling of an earlier import. Only the
+        // first import of an origin publishes bindings, and only in free
+        // slots. Keep misses and bindings supplied by this extra file.
+        let new = !dependencies.already_required(&exports.path);
+        dependencies.functions.retain(|name| {
+            self.modules.published.get(name).is_none_or(|sig| {
+                new && exports
+                    .functions
+                    .get(name)
+                    .is_some_and(|own| Arc::ptr_eq(own, sig))
+            })
+        });
+        dependencies.enums.retain(|name| {
+            self.program
+                .enum_names
+                .get(name)
+                .is_none_or(|id| new && exports.enums.get(name) == Some(id))
+        });
+        exports.independent(path, dependencies)
+    }
+}
+
+impl Exports {
+    fn independent(&self, path: &str, dependencies: &Dependencies) -> bool {
+        !dependencies.paths.contains(path)
+            && !self
+                .functions
+                .keys()
+                .any(|name| dependencies.functions.contains(name))
+            && !self
+                .enums
+                .keys()
+                .any(|name| dependencies.enums.contains(name))
     }
 }
 

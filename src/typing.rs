@@ -44,6 +44,7 @@ mod marks;
 mod meter;
 pub(crate) use meter::Heap;
 mod modules;
+pub(crate) use modules::check_request;
 mod program;
 mod sigs;
 mod spans;
@@ -109,7 +110,7 @@ pub(crate) type Modules<'a> = dyn Fn(
 /// bounds, and a short source cannot nest deeply. WASI has no threads, so
 /// there the check runs on the host's stack, within [`HEIGHT`].
 const SHALLOW: usize = 1024;
-const STACK: usize = 64 << 20;
+pub(crate) const STACK: usize = 64 << 20;
 
 /// The tallest syntax the checker descends into on WASI. WASI has no
 /// threads, so the checker and the surface walk recurse on the host's stack,
@@ -584,8 +585,17 @@ pub(crate) fn check(input: &Input<'_>) -> crate::Result<Checked> {
 
 /// Checks a source `depth` requires deep.
 fn check_nested(input: &Input<'_>, depth: usize) -> crate::Result<Checked> {
+    check_tracking(input, depth, None)
+}
+
+/// Checks a parsed source on the caller's checker stack.
+pub(crate) fn check_tracking(
+    input: &Input<'_>,
+    depth: usize,
+    dependencies: Option<&mut crate::code::Dependencies>,
+) -> crate::Result<Checked> {
     let meter = meter::Meter::new(input.budget.clone(), input.observe);
-    let checked = check_metered(input, depth, std::sync::Arc::clone(&meter));
+    let checked = check_metered(input, depth, std::sync::Arc::clone(&meter), dependencies);
     match meter.violation() {
         Some(violation) => Err(violation),
         None => Ok(checked),
@@ -593,7 +603,12 @@ fn check_nested(input: &Input<'_>, depth: usize) -> crate::Result<Checked> {
 }
 
 /// Checks a source `depth` requires deep, within `meter`.
-fn check_metered(input: &Input<'_>, depth: usize, meter: std::sync::Arc<meter::Meter>) -> Checked {
+fn check_metered(
+    input: &Input<'_>,
+    depth: usize,
+    meter: std::sync::Arc<meter::Meter>,
+    dependencies: Option<&mut crate::code::Dependencies>,
+) -> Checked {
     // The spans may copy the tokens, before the type table first polls.
     let spans = spans::Spans::new(
         input.source,
@@ -617,6 +632,7 @@ fn check_metered(input: &Input<'_>, depth: usize, meter: std::sync::Arc<meter::M
     }
     let mut checker = Checker::new(input, spans, depth, &meter);
     checker.annotate = input.annotate;
+    checker.dependencies = dependencies;
     for (name, host) in input.hosts {
         let function = crate::signatures::host::function(name, host);
         let sig = std::sync::Arc::new(sigs::host_function(&mut checker.types, &function).host());
@@ -645,6 +661,9 @@ fn check_metered(input: &Input<'_>, depth: usize, meter: std::sync::Arc<meter::M
         }
     }
     checker.held();
+    if let Some(dependencies) = checker.dependencies.take() {
+        dependencies.reusable = checker.independent(dependencies);
+    }
     // A required file's exports copy its public declarations beside them,
     // which the budget bounds with the rest before they are made.
     let copies = if input.file && !checker.halted() {
@@ -670,17 +689,12 @@ fn check_metered(input: &Input<'_>, depth: usize, meter: std::sync::Arc<meter::M
     // offset in the order they were found; a check past its budget fails,
     // whatever it found, so what it found is dropped rather than put in
     // order, which copies it.
-    let in_order = |a: &Diagnostic, b: &Diagnostic| {
-        (a.span.start, a.span.end).cmp(&(b.span.start, b.span.end))
-    };
     let stopped = stopped
-        || counted::sort_by(&meter, &mut diagnostics, in_order).is_err()
+        || order_diagnostics(&meter, &mut diagnostics).is_err()
         || counted::sort_by(&meter, &mut calls, |a, b| a.0.cmp(&b.0)).is_err();
     if stopped {
         diagnostics = Vec::new();
         calls = Vec::new();
-    } else {
-        diagnostics.dedup_by(|a, b| a.code == b.code && a.span == b.span && a.message == b.message);
     }
     let mut checked = Checked {
         diagnostics,
@@ -806,6 +820,18 @@ fn check_metered(input: &Input<'_>, depth: usize, meter: std::sync::Arc<meter::M
         }
     }
     checked
+}
+
+/// Puts findings in source order, preserving discovery order for ties.
+fn order_diagnostics(
+    meter: &meter::Meter,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<(), counted::Refused> {
+    counted::sort_by(meter, diagnostics, |a, b| {
+        (a.span.start, a.span.end).cmp(&(b.span.start, b.span.end))
+    })?;
+    diagnostics.dedup_by(|a, b| a.code == b.code && a.span == b.span && a.message == b.message);
+    Ok(())
 }
 
 /// Counts surface metadata without an uninterruptible pass over token payloads.
@@ -965,6 +991,7 @@ impl<'a> Checker<'a> {
             fetch_receivers: CountedMap::new(),
             session: None,
             annotate: false,
+            dependencies: None,
             too_deep: false,
             facts: Facts::default(),
             construction: construction::Construction::default(),
@@ -1005,6 +1032,8 @@ pub(crate) struct Checker<'a> {
     mute: u32,
     /// The modules the program requires, and the names they publish.
     modules: modules::Required<'a>,
+    /// Only the host's batch check records which lookups another import could change.
+    dependencies: Option<&'a mut crate::code::Dependencies>,
     /// Expression types recorded while checking a call on one alternative
     /// of a union receiver, which the other alternatives replay.
     memo: meter::MemoSlot,
