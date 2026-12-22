@@ -1,0 +1,83 @@
+--- a/examples/compare.rs
++++ b/examples/compare.rs
+@@ -231,0 +232 @@
++        eprintln!("start,{name}");
+@@ -232,0 +234 @@
++        eprintln!("end,{name}");
+--- a/src/hash.rs
++++ b/src/hash.rs
+@@ -213,0 +214,13 @@
++    pub(crate) fn trace_start(&mut self, json: bool) {
++        let width = self.buffer.data.len();
++        if (1..INDEX_THRESHOLD).contains(&width)
++            && (!json
++                || self.buffer.data.iter().all(|(k, _)| {
++                    k.as_bytes()
++                        .is_some_and(|b| b.len() <= Bytes::INLINE_CAPACITY)
++                }))
++        {
++            self.summary.trace_start(json, width);
++        }
++    }
++
+@@ -840 +853,5 @@
+-        self.summary = summary;
++        self.summary = if existing.is_none() {
++            summary.trace_change("insert")
++        } else {
++            summary
++        };
+@@ -876 +893 @@
+-                summary: hash.summary,
++                summary: hash.summary.trace_change("remove"),
+@@ -984,0 +1002,3 @@
++        if kept != self.buffer.data.len() {
++            self.summary = self.summary.trace_change("batch");
++        }
+@@ -1030 +1050 @@
+-                summary: hash.summary,
++                summary: hash.summary.trace_change("remove"),
+@@ -1123,0 +1144 @@
++        self.summary = self.summary.trace_change("remove");
+--- a/src/value/summary.rs
++++ b/src/value/summary.rs
+@@ -14,0 +15,23 @@
++    // Like OBJECT, these describe the current container only. Copies inherit
++    // the source until the first structural edit of that particular copy.
++    const LITERAL: u8 = 16;
++    const JSON: u8 = 32;
++    const ORIGIN: u8 = Self::LITERAL | Self::JSON;
++
++    pub(crate) fn trace_start(&mut self, json: bool, width: usize) {
++        self.0 |= if json { Self::JSON } else { Self::LITERAL };
++        let origin = if json { "json" } else { "literal" };
++        eprintln!("candidate,{origin},{width}");
++    }
++
++    pub(crate) fn trace_change(mut self, op: &str) -> Self {
++        let origin = match self.0 & Self::ORIGIN {
++            Self::JSON => "json",
++            Self::LITERAL => "literal",
++            _ => return self,
++        };
++        eprintln!("edit,{origin},{op}");
++        self.0 &= !Self::ORIGIN;
++        self
++    }
++
+@@ -19 +42 @@
+-        Self(self.0 & (value.summary().0 | Self::OBJECT))
++        Self(self.0 & (value.summary().0 | Self::OBJECT | Self::ORIGIN))
+--- a/src/vm.rs
++++ b/src/vm.rs
+@@ -6066 +6066,2 @@
+-    let values = Hash::from_distinct(ctx, buffer, depth, at_max, summary)?;
++    let mut values = Hash::from_distinct(ctx, buffer, depth, at_max, summary)?;
++    values.trace_start(false);
+--- a/src/json/parser.rs
++++ b/src/json/parser.rs
+@@ -513 +513 @@
+-                            let Some(Frame::Hash { out, .. }) = frames.data.pop() else {
++                            let Some(Frame::Hash { mut out, .. }) = frames.data.pop() else {
+@@ -515,0 +516 @@
++                            out.trace_start(true);

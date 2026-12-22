@@ -16,6 +16,7 @@ mod driver;
 mod hash;
 mod range;
 
+pub(crate) use array::check_array_fetch;
 pub(crate) use common::Pool;
 pub(crate) use driver::{Loop, start_method, start_pooled};
 

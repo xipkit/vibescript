@@ -760,3 +760,16 @@ success exceeds its memory limit, and 1,654 memory failures move to another
 point. No compile outcomes change. These remain accounting drift against the
 preserved observations. The [string storage report](../../benchmarks/string-storage.md)
 includes measured allocation savings, timing tradeoffs, and the full audit.
+
+## Direct builtin calls, 2026-12-22
+
+VIBE-323 keeps positional arguments on the value stack for calls the
+compiler can bind directly. Removing temporary argument lists lowers peak
+memory in 11,411 stable cases. Paired runs of all 233,906 engine and parser
+cases preserved every stable result, error and step count.
+
+Recorded only the peak reductions for 11,367 existing counters across
+9 conformance, 7,532 language, 1 compatibility and 3,825 replay cases.
+The recorded values retain all pre-existing offsets. The 44 replay cases
+without recorded counters remain unrecorded. All four varying replay
+observations keep their previous records.
