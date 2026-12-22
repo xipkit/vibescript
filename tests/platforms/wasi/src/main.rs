@@ -321,8 +321,13 @@ fn main() {
         .unwrap();
     assert_eq!(counted.value.as_int(), Some(7));
     cwd_roots(prefix);
+    let target = if cfg!(target_env = "p2") {
+        "wasm32-wasip2"
+    } else {
+        "wasm32-wasip1"
+    };
     println!(
-        "{{\"status\":\"passed\",\"target\":\"wasm32-wasip1\",\"accounting\":[{},{},{}]}}",
+        "{{\"status\":\"passed\",\"target\":\"{target}\",\"accounting\":[{},{},{}]}}",
         counted.stats.steps, counted.stats.peak_memory_bytes, counted.stats.retained_memory_bytes
     );
 }

@@ -11,19 +11,18 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-/// The raw bytes of an argument or path. Non-Unix platforms use lossy UTF-8.
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
+#[cfg(target_env = "p1")]
+use std::os::wasi::ffi::OsStrExt;
+
+/// The bytes of an argument or path. Unix and Preview 1 preserve non-UTF-8 bytes.
 pub fn bytes(text: &OsStr) -> Cow<'_, [u8]> {
-    #[cfg(unix)]
+    #[cfg(any(unix, target_env = "p1"))]
     {
-        use std::os::unix::ffi::OsStrExt;
         Cow::Borrowed(text.as_bytes())
     }
-    #[cfg(target_os = "wasi")]
-    {
-        use std::os::wasi::ffi::OsStrExt;
-        Cow::Borrowed(text.as_bytes())
-    }
-    #[cfg(not(any(unix, target_os = "wasi")))]
+    #[cfg(not(any(unix, target_env = "p1")))]
     {
         match text.to_string_lossy() {
             Cow::Borrowed(text) => Cow::Borrowed(text.as_bytes()),
@@ -32,21 +31,17 @@ pub fn bytes(text: &OsStr) -> Cow<'_, [u8]> {
     }
 }
 
-/// Rebuilds an argument from bytes taken from [`bytes`].
-pub fn os_string(bytes: &[u8]) -> OsString {
-    #[cfg(unix)]
+/// Decodes an argument or directory entry without replacing invalid bytes.
+pub fn os_string(bytes: &[u8]) -> io::Result<OsString> {
+    #[cfg(any(unix, target_env = "p1"))]
     {
-        use std::os::unix::ffi::OsStrExt;
-        OsStr::from_bytes(bytes).to_os_string()
+        Ok(OsStr::from_bytes(bytes).to_owned())
     }
-    #[cfg(target_os = "wasi")]
+    #[cfg(not(any(unix, target_env = "p1")))]
     {
-        use std::os::wasi::ffi::OsStrExt;
-        OsStr::from_bytes(bytes).to_os_string()
-    }
-    #[cfg(not(any(unix, target_os = "wasi")))]
-    {
-        OsString::from(String::from_utf8_lossy(bytes).into_owned())
+        std::str::from_utf8(bytes)
+            .map(OsString::from)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
     }
 }
 
@@ -287,6 +282,20 @@ pub fn path_error(op: &str, path: &Path, error: &io::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filename_bytes_never_select_a_replacement_character() {
+        let name = "café�.vibe";
+        assert_eq!(os_string(name.as_bytes()).unwrap(), name);
+        let invalid = b"caf\xc3\xa9\xff.vibe";
+        #[cfg(any(unix, target_env = "p1"))]
+        assert_eq!(&*bytes(&os_string(invalid).unwrap()), invalid);
+        #[cfg(not(any(unix, target_env = "p1")))]
+        assert_eq!(
+            os_string(invalid).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
 
     #[test]
     fn quotes_like_go() {

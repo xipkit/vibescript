@@ -7,7 +7,6 @@ use std::{
     collections::VecDeque,
     ffi::OsString,
     io,
-    os::wasi::ffi::{OsStrExt, OsStringExt},
     path::{Component, Path, PathBuf},
 };
 
@@ -115,7 +114,7 @@ fn read_link(path: &Path, size_hint: i64) -> io::Result<PathBuf> {
     loop {
         match rustix::fs::readlink(path, Vec::with_capacity(size)) {
             Ok(target) => {
-                return Ok(PathBuf::from(OsString::from_vec(target.into_bytes())));
+                return super::link_path(target.into_bytes());
             }
             // Node returns ENOBUFS instead of truncating when the target exceeds the buffer.
             Err(Errno::NOBUFS) => {
@@ -132,7 +131,7 @@ fn read_link(path: &Path, size_hint: i64) -> io::Result<PathBuf> {
 fn prepend(pending: &mut VecDeque<Part>, path: &Path) {
     // Components drop a trailing `/` or `/.`, which `realpath` refuses after
     // a file.
-    let bytes = path.as_os_str().as_bytes();
+    let bytes = path.as_os_str().as_encoded_bytes();
     if bytes.ends_with(b"/") || bytes.ends_with(b"/.") {
         pending.push_front(Part::Directory);
     }

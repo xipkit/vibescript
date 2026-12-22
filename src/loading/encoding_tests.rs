@@ -53,7 +53,7 @@ fn public_compilation_rejects_invalid_utf8_module_literals() {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_env = "p2"))]
 fn read_bytes(
     resolver: &super::resolver::Resolver,
     input: &[u8],
@@ -64,7 +64,7 @@ fn read_bytes(
     resolver.read(&mut context, &candidate)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_env = "p2"))]
 #[test]
 fn invalid_module_bytes_cannot_open_a_denied_replacement_name() {
     let directory = Directory::new();
@@ -162,12 +162,12 @@ fn foreign_require_keeps_unicode_symlinks_confined_to_the_module_root() {
     assert!(error.message.contains("escapes module root"), "{error}");
 }
 
-#[cfg(any(unix, target_os = "wasi"))]
+#[cfg(any(unix, target_env = "p1"))]
 #[test]
 fn resolver_preserves_native_filename_bytes() {
     #[cfg(unix)]
     use std::os::unix::ffi::OsStrExt;
-    #[cfg(target_os = "wasi")]
+    #[cfg(target_env = "p1")]
     use std::os::wasi::ffi::OsStrExt;
 
     let directory = Directory::new();

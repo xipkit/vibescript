@@ -2,9 +2,8 @@
 """Build and run the WASI test suite, CLI and witness binaries under Wasmtime.
 
 Uses the pinned Rust toolchain and Wasmtime under .cache/toolchains when they
-are present, and otherwise `rustc` (with the wasm32-wasip1 target installed)
-and `wasmtime` from PATH. With --node, the suite, CLI and witness also run under
-Node's WASI implementation.
+are present, and otherwise `rustc` (with the selected target installed) and
+`wasmtime` from PATH. Node can also run the Preview 1 modules.
 """
 
 import argparse
@@ -20,7 +19,8 @@ import tempfile
 from wasi_tools import ROOT, TOOLCHAIN, WASMTIME
 
 WITNESS = ROOT / "tests/platforms/wasi"
-TARGET = "wasm32-wasip1"
+PREVIEW1 = "wasm32-wasip1"
+PREVIEW2 = "wasm32-wasip2"
 # Node refuses to create the link targeting "../../outside/file.vibe"
 # and resolves children by path after their directory has been renamed.
 NODE_SKIPS = [
@@ -91,11 +91,16 @@ def local_zone():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--toolchain", type=Path, help="Rust install prefix with the wasm32-wasip1 standard library")
+    parser.add_argument("--target", choices=[PREVIEW1, PREVIEW2], default=PREVIEW1,
+                        help="build Preview 1 modules (default) or Preview 2 components")
+    parser.add_argument("--toolchain", type=Path, help="Rust install prefix with the selected standard library")
     parser.add_argument("--wasmtime", help="Wasmtime executable")
     parser.add_argument("--node", action="store_true", help="also run the suite, CLI and witness under Node")
     parser.add_argument("--smoke", action="store_true", help="only build and smoke-test the debug binaries")
     args = parser.parse_args()
+    target = args.target
+    if args.node and target != PREVIEW1:
+        parser.error(f"--node requires --target {PREVIEW1} because Node cannot load components")
 
     env = {
         **os.environ,
@@ -112,8 +117,8 @@ def main():
         env["DYLD_FALLBACK_LIBRARY_PATH"] = str(toolchain / "lib")
         env["VIBESCRIPT_DYLD_LIBRARY_PATH"] = str(toolchain / "lib")
     sysroot = subprocess.run(["rustc", "--print", "sysroot"], env=env, capture_output=True, text=True, check=True)
-    if not (Path(sysroot.stdout.strip()) / "lib/rustlib" / TARGET).is_dir():
-        sys.exit(f"rustc has no {TARGET} standard library; install it or pass --toolchain")
+    if not (Path(sysroot.stdout.strip()) / "lib/rustlib" / target).is_dir():
+        sys.exit(f"rustc has no {target} standard library; install it or pass --toolchain")
     wasmtime = args.wasmtime or (str(WASMTIME) if WASMTIME.exists() else shutil.which("wasmtime"))
     if not wasmtime:
         sys.exit("wasmtime not found; pass --wasmtime")
@@ -129,7 +134,7 @@ def main():
 
     cargo = [ROOT / "scripts/cargo", "--offline"]
     witness_manifest = ["--manifest-path", WITNESS / "Cargo.toml"]
-    witness_bins = ["--locked", "--target", TARGET, "--bins", *witness_manifest]
+    witness_bins = ["--locked", "--target", target, "--bins", *witness_manifest]
 
     # Tests find fixtures under CARGO_MANIFEST_DIR, so the host maps the
     # repository at its own path. .cache may be a symlink to an absolute path,
@@ -153,15 +158,15 @@ def main():
         run("fmt witness", [*cargo, "fmt", "--check", *witness_manifest])
         run("clippy witness", [*cargo, "clippy", *witness_bins, "--", "-D", "warnings"])
         for features in [["--features", "simd,allocation-stats"], ["--no-default-features"]]:
-            run("clippy " + " ".join(features), [*cargo, "clippy", "--locked", "--workspace", "--target", TARGET, "--all-targets", *features, "--", "-D", "warnings"])
+            run("clippy " + " ".join(features), [*cargo, "clippy", "--locked", "--workspace", "--target", target, "--all-targets", *features, "--", "-D", "warnings"])
         for name, runner in hosts.items():
-            config = "target.wasm32-wasip1.runner = " + json.dumps([str(part) for part in runner])
+            config = f"target.{target}.runner = " + json.dumps([str(part) for part in runner])
             skips = [a for test in NODE_SKIPS for a in ("--skip", test)] if name == "node" else []
-            run(f"tests under {name}", [*cargo, "test", "--locked", "--workspace", "--target", TARGET, "--no-fail-fast", "--config", config, "--", *skips])
+            run(f"tests under {name}", [*cargo, "test", "--locked", "--workspace", "--target", target, "--no-fail-fast", "--config", config, "--", *skips])
 
-    run("build vibes", [*cargo, "build", "--locked", "--target", TARGET, "-p", "vibes"])
+    run("build vibes", [*cargo, "build", "--locked", "--target", target, "-p", "vibes"])
     run("build witness", [*cargo, "build", *witness_bins])
-    binaries = ROOT / "target" / TARGET / "debug"
+    binaries = ROOT / "target" / target / "debug"
     out = ROOT / ".cache/wasi-tests"
     out.mkdir(parents=True, exist_ok=True)
     out = Path(tempfile.mkdtemp(prefix="run-", dir=out))
@@ -194,13 +199,17 @@ def main():
 
         # Opening a child for writing needs explicit rights below a preopen.
         tree = out / f"{runtime}-fmt"
-        source = tree / "nested" / "main.vibe"
+        source = tree / "nested" / "café.vibe"
         source.parent.mkdir(parents=True)
-        source.write_bytes(b"1 + 2  \r\n")
-        with source.open("rb") as original:
-            guest(runtime, [(tree, "/app")], vibes, ["fmt", "-w", "/app"])
-            assert os.path.samefile(original.fileno(), source), source
-            assert original.read() == b"1 + 2\n", source
+        for command, before, after in [
+            (["fmt", "-w"], b"1 + 2  \r\n", b"1 + 2\n"),
+            (["fix"], b"puts [1, 2].size\n", b"puts [1, 2].length\n"),
+        ]:
+            source.write_bytes(before)
+            with source.open("rb") as original:
+                guest(runtime, [(tree, "/app")], vibes, [*command, "/app"])
+                assert os.path.samefile(original.fileno(), source), source
+                assert original.read() == after, source
 
         root, other = overlap_fixtures(out / f"{runtime}-overlap")
         guest(runtime, [(root, "/sandbox"), (other, "/sandbox/real")], witness, ["--overlap"])
@@ -250,7 +259,7 @@ def main():
             flag = "--path-based-directories" if runtime == "node" else "--deny-absolute-links"
             result = guest(runtime, [(fixture, path)], witness, [path + "/allowed", flag], capture_output=True, text=True)
             row = json.loads(result.stdout)
-            assert row["status"] == "passed", row
+            assert row["status"] == "passed" and row["target"] == target, row
             accounting[(runtime, depth)] = row["accounting"]
     for depth in ["shallow", "deep"]:
         counters = {runtime: accounting[(runtime, depth)] for runtime in hosts}

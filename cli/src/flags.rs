@@ -129,7 +129,7 @@ pub fn parse(spec: &Spec, args: &[OsString]) -> Result<Outcome, String> {
             continue;
         }
         let value = match value {
-            Some(value) => compat::os_string(value),
+            Some(value) => compat::os_string(value).map_err(|error| compat::reason(&error))?,
             None => {
                 let Some(next) = args.next() else {
                     return Err(format!("flag needs an argument: -{name_text}"));

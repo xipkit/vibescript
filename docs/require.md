@@ -21,7 +21,7 @@ script.run(CallOptions {
 
 Roots are opened when configured. Non-relative requests search those roots in order. Relative requests such as `require("./helpers")` resolve from the executing required file's origin. The loader confines filesystem access through directory handles, validates filename spelling, applies allow/deny patterns and reads only bounded regular files. The default source limit is one MiB per file and the compilation cache holds at most 1,000 modules. Zero selects these defaults.
 
-On `wasm32-wasip1`, configure roots with the guest paths of directories exposed by the host. Handles preserve root identity through path replacement and overlapping preopens. See [platform support](platforms.md) for host restrictions and verification.
+On both WASI targets, configure roots with the guest paths of directories exposed by the host. Under Wasmtime, handles preserve root identity through path replacement and overlapping preopens. See [platform support](platforms.md) for host restrictions and verification.
 
 Strict effects is disabled by default. Enable it with `Engine::set_strict_effects(true)` to require each invocation to set `CallOptions::allow_require`. Compiled scripts and their clones retain their engine mode; every call supplies its own permission, including concurrent calls and calls through the Tokio runner. The receiving script's mode and call permission also govern `require` inside imported functions, methods and host-returned modules. Permission applies to cached files as well as new loads, and operates within the configured roots, allow/deny rules and resource limits.
 
@@ -31,7 +31,7 @@ Argument expressions run before the permission check. A denied `require` raises 
 
 Invalid arguments and aliases raise `RuntimeError`. Rust hosts can still identify these failures by `ErrorKind::Argument`.
 
-Script module names must be valid UTF-8 on every platform; the compiler rejects invalid encodings with V0309. On Windows and other platforms without byte-native paths, the loader also rejects invalid encodings before policy checks, so they never select a filename containing replacement characters.
+Script module names must be valid UTF-8 on every platform; the compiler rejects invalid encodings with V0309. On Windows, WASI Preview 2 and other platforms without byte-native paths, the loader also rejects invalid encodings before policy checks, so they never select a filename containing replacement characters.
 
 ```vibe module=counter.vibe
 export def add(amount: int) -> int
