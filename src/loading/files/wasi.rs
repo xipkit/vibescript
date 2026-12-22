@@ -58,14 +58,14 @@ impl Dir {
     }
 
     pub(super) fn open_file(&self, name: &OsStr) -> io::Result<File> {
-        rustix::fs::openat(
-            &self.0,
-            name,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK,
-            Mode::empty(),
-        )
-        .map(File::from)
-        .map_err(Into::into)
+        // Rust 1.88's Preview 2 adapter can return zero bytes on the first
+        // nonblocking read of a regular file, indistinguishable from EOF.
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW;
+        #[cfg(target_env = "p1")]
+        let flags = flags | OFlags::NONBLOCK;
+        rustix::fs::openat(&self.0, name, flags, Mode::empty())
+            .map(File::from)
+            .map_err(Into::into)
     }
 
     pub(super) fn entries(&self) -> io::Result<ReadDir> {
