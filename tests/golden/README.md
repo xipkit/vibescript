@@ -184,6 +184,13 @@ The [differential tests](../../docs/checker-diff.md), extended to hosts, nested 
 
 ## Counter log
 
+- Store 15–22 byte strings and symbols in one allocation (VIBE-325).
+  Against `49d905ff`, 20,503 stable cases use fewer peak bytes and 9,935
+  retain fewer bytes. The first vector growth after a compact append raises
+  four peaks by 8 or 384 bytes. Applied the 23,197 measured counter deltas
+  only (87 conformance, 22,673 language, 437 replay), preserving existing
+  offsets. All steps, stable observations and quota outcomes are unchanged.
+
 - Cache heap string rune counts and skip known ASCII prefixes (VIBE-293).
   Against `4ffe80f0`, 421 cases charge fewer steps; 205 charge one to
   three more to locate the end of a bounded non-ASCII reverse search.
