@@ -122,15 +122,16 @@ These jobs run separately from `./scripts/check`.
 
 - On Linux, CI runs `cargo check --locked --workspace` with **Rust 1.88.0**,
   once with all features and once with default features disabled. The same job
-  checks the WASI witness for `wasm32-wasip1` with its own lock file, then runs
-  the debug CLI and both witness binaries under Wasmtime and Node with
-  `python3 scripts/check-wasi --smoke --node`.
+  checks the WASI witness with its own lock file and smoke-tests the debug
+  CLI and both witness binaries. Wasmtime runs both WASI targets and Node
+  runs the Preview 1 modules.
 - On **Windows**, CI tests filesystem module loading and file identity in
   `vibes fmt` and `vibes fix`, then installs the CLI and runs `vibes.exe --version`.
-- Both **WASI** jobs run on Linux. `python3 scripts/check-wasi` runs Clippy for
-  `wasm32-wasip1` and exercises the test suite, CLI and filesystem witness under
-  Wasmtime 48.0.2. `python3 scripts/check-playground` tests the
-  [WASI playground](docs/playground.md) under both Wasmtime and Node.
+- The Linux **WASI** jobs run Clippy and exercise the test suite, CLI and
+  filesystem witness under Wasmtime 48.0.2 for both `wasm32-wasip1` modules
+  and `wasm32-wasip2` components. See [WASI builds and checks](docs/platforms.md#wasi)
+  for the commands. The [playground](docs/playground.md) stays on Preview 1
+  and runs under both Wasmtime and Node.
 
 CI caches the checkout-local Cargo and build directories and fetches locked
 dependencies before offline checks.
