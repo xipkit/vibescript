@@ -153,7 +153,16 @@ pub(super) fn run(
                         store(storage, slot, copy(&value))?;
                         value
                     }
-                    None => add_local(ctx, storage, slot, a, b)?,
+                    None => {
+                        let result = add_local(ctx, storage, slot, a, b)?;
+                        // Like Store, keep a discarded result in its slot. Two
+                        // operands just came off the stack, so no growth is due.
+                        if matches!(instructions.get(frame.ip), Some(Op::Pop)) {
+                            step(ctx, frame)?;
+                            continue;
+                        }
+                        copy(result)
+                    }
                 };
                 push(ctx, stack, value)?;
             }
@@ -874,7 +883,7 @@ fn text_store(
         store(storage, slot, copy(&suffix))?;
         suffix
     } else {
-        add_local(ctx, storage, slot, prefix, suffix)?
+        add_local(ctx, storage, slot, prefix, suffix)?.clone()
     };
     push(ctx, stack, value)?;
     Ok(true)

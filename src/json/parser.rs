@@ -909,8 +909,11 @@ impl<'a, 'r, C: super::accounting::Context> Parser<'a, 'r, C> {
     ) -> Result<Value> {
         let bytes = self.input.span(start, self.pos)?;
         if bytes.len() <= crate::value::Bytes::INLINE_CAPACITY
-            || ((!INDEX || !self.indexed) && !RECORDS)
+            && let Some(inline) = crate::value::Bytes::copy_small(&mut self.ctx, bytes)?
         {
+            return Ok(Value(crate::value::Kind::Bytes(inline)));
+        }
+        if (!INDEX || !self.indexed) && !RECORDS {
             return self.ctx.bytes(bytes);
         }
         // Numbered identifiers rarely repeat and would only churn the value cache.

@@ -4307,13 +4307,13 @@ fn address_guard<'a>(
 /// Adds and publishes a local, reusing its buffer when the stack's left
 /// operand is a copy of that value. Pending addresses are refreshed only
 /// after the addition succeeds.
-fn add_local(
+fn add_local<'a>(
     ctx: &mut CallContext,
-    storage: &mut Storage,
+    storage: &'a mut Storage,
     slot: usize,
     a: Value,
     b: Value,
-) -> Result<Value> {
+) -> Result<&'a Value> {
     let pending = storage.addresses.len();
     let targets_slot = storage.addresses.has_local_root(slot);
     let local = storage.locals.at_mut(slot)?;
@@ -4338,12 +4338,14 @@ fn add_local(
         }
         drop(a);
         ops::add(ctx, current, &b)?;
-        return Ok(current.clone());
+    } else {
+        let value = ops::binary(ctx, "+", a, b)?;
+        storage.addresses.refresh(ctx, slot, &value, &[])?;
+        *local = Some(value);
     }
-    let value = ops::binary(ctx, "+", a, b)?;
-    storage.addresses.refresh(ctx, slot, &value, &[])?;
-    *local = Some(value.clone());
-    Ok(value)
+    local
+        .as_ref()
+        .ok_or_else(|| crate::checked::internal("addition must bind its local"))
 }
 
 fn concat_local(
@@ -4387,7 +4389,7 @@ fn add_binding(
     } else if let Some(name) = root_local {
         requires::add(ctx, storage, name, a, b)
     } else {
-        add_local(ctx, storage, slot, a, b)
+        add_local(ctx, storage, slot, a, b).cloned()
     }
 }
 
