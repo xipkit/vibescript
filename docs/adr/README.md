@@ -16,3 +16,4 @@ implementation, which is the reference going forward.
 | [007](007-static-types.md) | Static types with local inference | Accepted |
 | [008](008-canonical-surface-for-ai-authors.md) | A canonical surface for AI authors | Accepted |
 | [009](009-hand-written-parsers.md) | Keep the hand-written parsers | Accepted |
+| [010](010-share-record-fields.md) | Share field names only on stable records | Proposed |
