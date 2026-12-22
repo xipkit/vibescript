@@ -276,62 +276,96 @@ pub(crate) fn equal(ctx: &mut CallContext, mut a: &[u8], mut b: &[u8]) -> Result
     Ok(a.is_empty() && b.is_empty())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Member {
+    Compare,
+    Equal,
+    Upper,
+    Lower,
+    Capitalize,
+    Swap,
+}
+
+impl Member {
+    /// Resolves a case comparison or mapping.
+    pub(crate) fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "casecmp" => Self::Compare,
+            "casecmp?" => Self::Equal,
+            "upcase" | "upcase!" => Self::Upper,
+            "downcase" | "downcase!" => Self::Lower,
+            "capitalize" | "capitalize!" => Self::Capitalize,
+            "swapcase" | "swapcase!" => Self::Swap,
+            _ => return None,
+        })
+    }
+}
+
 pub(crate) fn call(
     ctx: &mut CallContext,
     name: &str,
     receiver: &Value,
     args: &[Value],
 ) -> Result<Option<Value>> {
-    let Kind::Bytes(input) = &receiver.0 else {
+    if !matches!(receiver.0, Kind::Bytes(_)) {
+        return Ok(None);
+    }
+    let Some(member) = Member::parse(name) else {
         return Ok(None);
     };
-    let bytes = input.data();
-    if matches!(name, "casecmp" | "casecmp?") {
-        ctx.charge(1)?;
-        if args.len() != 1 {
-            return Err(Error::new(
-                ErrorKind::Argument,
-                format!("string.{name} expects exactly one string"),
-            ));
-        }
-        let Kind::Bytes(other) = &args.at(0)?.0 else {
-            return Ok(Some(Value::nil()));
-        };
-        return Ok(Some(if name == "casecmp?" {
-            Value::boolean(equal(ctx, bytes, other.data())?)
-        } else {
-            Value::int(match ascii_compare(ctx, bytes, other.data())? {
-                Ordering::Less => -1,
-                Ordering::Equal => 0,
-                Ordering::Greater => 1,
-            })
-        }));
-    }
-    let full = name;
-    let bang = name.ends_with('!');
-    let name = name.strip_suffix('!').unwrap_or(name);
-    let mut operation = match name {
-        "upcase" => Transform::Upper,
-        "downcase" => Transform::Lower,
-        "capitalize" => Transform::Capitalize,
-        "swapcase" => Transform::Swap,
-        _ => return Ok(None),
-    };
+    method(ctx, member, name, receiver, args).map(Some)
+}
+
+/// Runs a resolved case comparison or mapping.
+pub(crate) fn method(
+    ctx: &mut CallContext,
+    member: Member,
+    name: &str,
+    receiver: &Value,
+    args: &[Value],
+) -> Result<Value> {
+    let bytes = receiver.require_bytes()?;
     ctx.charge(1)?;
+    let mut operation = match member {
+        Member::Upper => Transform::Upper,
+        Member::Lower => Transform::Lower,
+        Member::Capitalize => Transform::Capitalize,
+        Member::Swap => Transform::Swap,
+        Member::Compare | Member::Equal => {
+            if args.len() != 1 {
+                return Err(Error::new(
+                    ErrorKind::Argument,
+                    format!("string.{name} expects exactly one string"),
+                ));
+            }
+            let Kind::Bytes(other) = &args.at(0)?.0 else {
+                return Ok(Value::nil());
+            };
+            return Ok(if member == Member::Equal {
+                Value::boolean(equal(ctx, bytes, other.data())?)
+            } else {
+                Value::int(match ascii_compare(ctx, bytes, other.data())? {
+                    Ordering::Less => -1,
+                    Ordering::Equal => 0,
+                    Ordering::Greater => 1,
+                })
+            });
+        }
+    };
+    let bang = name.ends_with('!');
     let ascii = match args {
         [] => false,
         [mode] if matches!(mode.0, Kind::Symbol(_)) => match mode.require_bytes()? {
             b"ascii" => true,
-            b"fold" if name == "downcase" => {
+            b"fold" if member == Member::Lower => {
                 operation = Transform::Fold;
                 false
             }
             option => {
-                let bang = if bang { "!" } else { "" };
                 return Err(Error::new(
                     ErrorKind::Argument,
                     format!(
-                        "string.{name}{bang} does not support the :{} option",
+                        "string.{name} does not support the :{} option",
                         String::from_utf8_lossy(option)
                     ),
                 ));
@@ -340,11 +374,10 @@ pub(crate) fn call(
         [_, _, ..] => {
             return Err(Error::new(
                 ErrorKind::Argument,
-                format!("string.{full} accepts at most one case-mapping option"),
+                format!("string.{name} accepts at most one case-mapping option"),
             ));
         }
         _ => {
-            let bang = if bang { "!" } else { "" };
             let problem = if args.len() > 1 {
                 "accepts at most one case-mapping option"
             } else {
@@ -352,11 +385,11 @@ pub(crate) fn call(
             };
             return Err(Error::new(
                 ErrorKind::Argument,
-                format!("string.{name}{bang} {problem}"),
+                format!("string.{name} {problem}"),
             ));
         }
     };
-    transform(ctx, receiver, bytes, operation, ascii, bang).map(Some)
+    transform(ctx, receiver, bytes, operation, ascii, bang)
 }
 
 #[cfg(test)]
