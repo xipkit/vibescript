@@ -1,0 +1,210 @@
+diff --git a/src/vm.rs b/src/vm.rs
+index 39de606..60453cf 100644
+--- a/src/vm.rs
++++ b/src/vm.rs
+@@ -55,6 +55,7 @@ mod scopes;
+ #[cfg(test)]
+ mod scopes_tests;
+ pub(crate) mod typed;
++pub(crate) mod inline;
+ mod simple;
+ #[cfg(test)]
+ mod suspension_tests;
+@@ -794,10 +795,11 @@ impl Run {
+             let current = frames.data.len() - 1;
+             let program = &**active;
+             let hosts = &program.code.hosts;
++            let room = frames.data.capacity().min(ctx.options.limits.recursion).saturating_sub(frames.data.len());
+             let (outer, rest) = frames.data.split_at_mut(current);
+             let frame = rest.at_mut(0)?;
+             let function = program.functions.at(frame.required_function()?)?;
+-            if let Err(error) = simple::run(ctx, program, function, outer, frame, storage, stack) {
++            if let Err(error) = simple::run(ctx, program, function, outer, frame, storage, stack, room) {
+                 if frames.at(current)?.function().is_none() {
+                     unwind(frames, storage, stack, current)?;
+                 }
+diff --git a/src/vm/checked_tests.rs b/src/vm/checked_tests.rs
+index 24c9ab1..df7c7ad 100644
+--- a/src/vm/checked_tests.rs
++++ b/src/vm/checked_tests.rs
+@@ -911,6 +911,7 @@ fn discarded_assignment_keeps_both_interruption_boundaries() {
+                 frame,
+                 &mut run.storage,
+                 &mut run.stack,
++                0,
+             )
+             .unwrap_err();
+             assert_eq!(error.kind, expected);
+diff --git a/src/vm/simple.rs b/src/vm/simple.rs
+index b3a078e..eddf59e 100644
+--- a/src/vm/simple.rs
++++ b/src/vm/simple.rs
+@@ -19,12 +19,14 @@ pub(super) fn run(
+     frame: &mut Frame,
+     storage: &mut Storage,
+     stack: &mut Buffer<Value>,
++    room: usize,
+ ) -> Result<()> {
+     // A required file's own bindings live in its scope rather than in slots.
+     if program.file {
+         return Ok(());
+     }
+     let instructions = function.instructions(program)?;
++    let mut block = None;
+     // Root bindings, such as a capability's name, and host globals take the
+     // place of a local that no slot binds, which the general loop resolves.
+     let shadowed = !storage.bindings.buffer.data.is_empty()
+@@ -389,7 +391,7 @@ pub(super) fn run(
+                     clean_loop(storage, stack)?;
+                 }
+                 if !shadowed && !ctx.has_exports {
+-                    super::typed::enter(ctx, program, function, outer, frame, storage, stack)?;
++                    super::typed::enter(ctx, program, function, outer, frame, storage, stack, room)?;
+                 }
+             }
+             Op::RootCall(_, expanded) => {
+@@ -413,6 +415,12 @@ pub(super) fn run(
+                 if !finish_pooled(ctx, function, outer, frame, storage, stack)? {
+                     return Ok(());
+                 }
++                if typed::ON.0 && ctx.options.accounting && !shadowed && !ctx.has_exports
++                    && storage.addresses.is_empty() && program.environment.is_none()
++                    && let Some(plan) = block.get_or_insert_with(|| inline::block(program, function, frame.block_args()))
++                {
++                    plan.turn(ctx, outer, frame, storage, stack, room)?;
++                }
+             }
+             _ => return Ok(()),
+         }
+diff --git a/src/vm/typed.rs b/src/vm/typed.rs
+index 3924076..56e85af 100644
+--- a/src/vm/typed.rs
++++ b/src/vm/typed.rs
+@@ -19,6 +19,7 @@ enum K { Lt, Le, Gt, Ge, Eq, Ne }
+
+ #[derive(Clone, Copy, Debug)]
+ enum Ir {
++    Call(u8, u8, u8, u32, u32),
+     Fuel(i32, u32), Refund(u32),
+     Mov(u8, u8), MovI(u8, i32), MovK(u8, u32),
+     Tag(u8, u8), Guard(u8, u8, u32), DeclDyn(u8),
+@@ -45,6 +46,7 @@ struct Snap { ip: u32, refund: u32, stack: Vec<V>, loops: u8 }
+ #[derive(Debug)]
+ struct Start { from: Opnd, to: Opnd, exclusive: bool, ip: u32, next: u32, end: u32, depth: u8, expression: bool, items: Option<Vec<V>>, snap: u32 }
+ struct Region {
++    calls: Vec<inline::Plan>,
+     code: Vec<Ir>, snaps: Vec<Snap>, starts: Vec<Start>, consts: Vec<i64>,
+     classes: Vec<C>, written: Vec<u8>, entries: std::cell::Cell<u64>, exits: std::cell::Cell<u64>, off: std::cell::Cell<bool>,
+ }
+@@ -52,6 +54,7 @@ enum Fail { Restart, No(&'static str) }
+ type R<X> = std::result::Result<X, Fail>;
+
+ struct Comp<'a> {
++    calls: Vec<inline::Plan>,
+     program: &'a Program, storage: &'a Storage, base: usize, ops: &'a [Op],
+     classes: Vec<C>, code: Vec<Ir>, snaps: Vec<Snap>, starts: Vec<Start>, consts: Vec<i64>,
+     st: Vec<V>, cost: u32, credit: u32, credit_at: u32, fuel_at: usize, block_snaps: usize,
+@@ -357,6 +360,23 @@ impl<'a> Comp<'a> {
+         let op = self.ops[ip];
+         macro_rules! exit { () => {{ self.exit(ip)?; return Ok(ip + 1); }}; }
+         match op {
++            Op::RootCall(_, false) => self.cost += 1,
++            Op::Call(index, count @ 1..=2) => {
++                let base = self.st.len().checked_sub(count as usize).ok_or(Fail::No("args"))?;
++                let Some(plan) = inline::Plan::call(self.program, index as usize, count as usize, base) else { exit!() };
++                let s = self.snap(ip)?;
++                let (a, T::I) = self.reg(self.st[base], base)? else { exit!() };
++                let b = if count == 2 {
++                    let (r, T::I) = self.reg(self.st[base+1], base+1)? else { exit!() };
++                    r
++                } else { a };
++                let d = self.stack_reg(base)?;
++                self.emit(Ir::Call(d, a, b, self.calls.len() as u32, s));
++                self.cost += plan.steps;
++                self.calls.push(plan);
++                self.st.truncate(base);
++                self.st.push(V::R(d, T::I));
++            }
+             Op::Nil => { self.cost += 1; self.st.push(V::Nil); }
+             Op::Pop => { self.cost += 1; self.st.pop(); }
+             Op::Constant(n) => {
+@@ -629,6 +649,7 @@ impl<'a> Comp<'a> {
+ }
+
+ thread_local! {
++    static OWNER: RefCell<std::sync::Weak<crate::code::Code>> = RefCell::new(std::sync::Weak::new());
+     pub static EXITS: RefCell<HashMap<String, u64>> = RefCell::new(HashMap::new());
+     static REGIONS: RefCell<HashMap<(usize, usize), Option<Rc<Region>>>> = RefCell::new(HashMap::new());
+     pub static WHY: RefCell<HashMap<&'static str, u64>> = RefCell::new(HashMap::new());
+@@ -665,14 +686,14 @@ fn build(program: &Program, function: &Function, frame: &Frame, storage: &Storag
+     // A nil local that the loop only ever overwrites is dynamic.
+     for c in &mut classes { if *c == C::S(T::N) { *c = C::Dyn; } }
+     for _ in 0..64 {
+-        let mut c = Comp { program, storage, base, ops, classes: classes.clone(), code: Vec::new(), snaps: Vec::new(), starts: Vec::new(), consts: Vec::new(),
++        let mut c = Comp { calls: Vec::new(), program, storage, base, ops, classes: classes.clone(), code: Vec::new(), snaps: Vec::new(), starts: Vec::new(), consts: Vec::new(),
+             st: Vec::new(), cost: 0, credit: 0, credit_at: 0, fuel_at: usize::MAX, block_snaps: 0, labels: HashMap::new(), patches: Vec::new(), stubs: Vec::new(),
+             loops: vec![(head, end, array)], live: true, written: HashSet::new(), targets: targets.clone(), wanted: HashSet::new(), lits: Vec::new(), locals, known: HashMap::new(), end };
+         match c.run(head, end) {
+             Ok(()) => {
+                 let _ = c.end;
+                 let mut written: Vec<u8> = c.written.into_iter().collect(); written.sort();
+-                return Ok(Region { code: c.code, snaps: c.snaps, starts: c.starts, consts: c.consts, classes: c.classes, written, entries: 0.into(), exits: 0.into(), off: false.into() });
++                return Ok(Region { calls: c.calls, code: c.code, snaps: c.snaps, starts: c.starts, consts: c.consts, classes: c.classes, written, entries: 0.into(), exits: 0.into(), off: false.into() });
+             }
+             Err(Fail::Restart) => { classes = c.classes; targets.extend(c.wanted); }
+             Err(Fail::No(why)) => return Err(why),
+@@ -683,8 +704,14 @@ fn build(program: &Program, function: &Function, frame: &Frame, storage: &Storag
+
+ /// Runs the innermost loop's typed code when the loop is at its head.
+ #[inline(never)]
+-pub(super) fn enter(ctx: &mut CallContext, program: &Program, function: &Function, outer: &[Frame], frame: &mut Frame, storage: &mut Storage, stack: &mut Buffer<Value>) -> Result<()> {
+-    if !ON.0 || !storage.addresses.is_empty() { return Ok(()); }
++pub(super) fn enter(ctx: &mut CallContext, program: &Program, function: &Function, outer: &[Frame], frame: &mut Frame, storage: &mut Storage, stack: &mut Buffer<Value>, room: usize) -> Result<()> {
++    if !ON.0 || !ctx.options.accounting || frame.parent().is_some() || program.environment.is_some() || storage.releasing || !storage.addresses.is_empty() { return Ok(()); }
++    OWNER.with(|owner| {
++        if owner.borrow().as_ptr() != Arc::as_ptr(&program.code) {
++            clear();
++            *owner.borrow_mut() = Arc::downgrade(&program.code);
++        }
++    });
+     let key = (std::ptr::from_ref(function) as usize, frame.ip);
+     let region = match REGIONS.with(|r| r.borrow().get(&key).cloned()) {
+         Some(None) => return Ok(()),
+@@ -697,7 +724,7 @@ pub(super) fn enter(ctx: &mut CallContext, program: &Program, function: &Functio
+             match r { Some(r) => r, None => return Ok(()) }
+         }
+     };
+-    if region.off.get() { return Ok(()); }
++    if region.off.get() || !region.calls.iter().all(|call| call.fits(room, storage, stack)) { return Ok(()); }
+     let base = frame.local_base();
+     let mut regs = [0i64; 256];
+     let mut tags = [0u8; 256];
+@@ -785,10 +812,15 @@ fn exec(ctx: &mut CallContext, region: &Region, regs: &mut [i64; 256], tags: &mu
+             Ir::Fuel(cost, s) => {
+                 let new = steps.wrapping_add_signed(i64::from(cost));
+                 if new > limit { steps = new; out!(s) }
+-                if (new ^ steps) >= POLL { ctx.checkpoint()?; }
++                if (new ^ steps) >= POLL { ctx.steps = steps; ctx.checkpoint()?; }
+                 steps = new;
+             }
+             Ir::Refund(n) => steps -= u64::from(n),
++            Ir::Call(d, a, b, k, s) => {
++                let Some(v) = region.calls[k as usize].eval(r!(a), r!(b), 0) else {out!(s)};
++                if ON.1 { inline::CALLS.fetch_add(1,Relaxed); }
++                r!(d) = v;
++            }
+             Ir::Mov(d, a) => r!(d) = r!(a),
+             Ir::MovI(d, i) => r!(d) = i64::from(i),
+             Ir::MovK(d, k) => r!(d) = region.consts[k as usize],
+diff --git a/src/zz_hist.rs b/src/zz_hist.rs
+index 4994d0d..0316f39 100644
+--- a/src/zz_hist.rs
++++ b/src/zz_hist.rs
+@@ -18,6 +18,7 @@ pub fn stats() {
+     use std::sync::atomic::Ordering::Relaxed;
+     use crate::vm::typed::*;
+     if ON.1 {
++        eprintln!("inline calls {} blocks {}", crate::vm::inline::CALLS.load(Relaxed), crate::vm::inline::BLOCKS.load(Relaxed));
+         eprintln!("tier compile {:.3} ms, tier steps {}", COMPILE_NS.load(Relaxed) as f64 / 1e6, TIER_STEPS.load(Relaxed));
+         WHY.with(|w| { let mut v: Vec<_> = w.borrow().iter().map(|(k, n)| (*n, *k)).collect(); v.sort(); v.reverse(); eprintln!("rejected {v:?}"); });
+         EXITS.with(|w| { let mut v: Vec<_> = w.borrow().iter().map(|(k, n)| (*n, k.clone())).collect(); v.sort(); v.reverse(); v.truncate(14); eprintln!("exits {v:?}"); });

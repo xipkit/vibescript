@@ -1,0 +1,42 @@
+[
+  {
+    "name": "call",
+    "source": "def add(a: int, b: int) -> int\n a + b\nend\ndef run(xs: array<int>) -> int\n s = 0\n for i in 0...xs.length\n  s = add(s, i)\n end\n s\nend\n"
+  },
+  {
+    "name": "nested",
+    "source": "def add(a: int, b: int) -> int\n a+b\nend\ndef mix(a: int, b: int) -> int\n add(a, b*2) + 1\nend\ndef run(xs: array<int>) -> int\n s = 0\n for i in 0...xs.length\n  s = mix(s, i)\n end\n s\nend\n"
+  },
+  {
+    "name": "overflow",
+    "source": "def add(a: int, b: int) -> int\n a + b\nend\ndef run(xs: array<int>) -> int\n s = 9223372036854775800\n for i in 0...xs.length\n  s = add(s, i)\n end\n s\nend\n"
+  },
+  {
+    "name": "guard",
+    "source": "def add(a: int, b: int) -> int\n a + b\nend\ndef run(xs: array<int>) -> int\n s = 0\n for i in 0...xs.length\n  s = add(s, i < 10 ? i : -i)\n end\n s\nend\n"
+  },
+  {
+    "name": "each",
+    "source": "def run(xs: array<int>) -> int\n s = 0\n (0...40).each { |i| s = s + i }\n s\nend\n"
+  },
+  {
+    "name": "map",
+    "source": "def run(xs: array<int>) -> int\n xs.map { |x| x + 1 }.length\nend\n"
+  },
+  {
+    "name": "reduce",
+    "source": "def run(xs: array<int>) -> int\n xs.reduce(0) { |a, x| a + x }\nend\n"
+  },
+  {
+    "name": "nested-block",
+    "source": "def add(a: int, b: int) -> int\n a+b\nend\ndef mix(a: int, b: int) -> int\n add(a, b*2) + 1\nend\ndef run(xs: array<int>) -> int\n s = 0\n xs.each { |i| s = mix(s, i) }\n s\nend\n"
+  },
+  {
+    "name": "overflow-block",
+    "source": "def add(a: int, b: int) -> int\n a + b\nend\ndef run(xs: array<int>) -> int\n s = 9223372036854775800\n xs.each { |i| s = add(s, i) }\n s\nend\n"
+  },
+  {
+    "name": "late-growth",
+    "source": "def add(a: int, b: int) -> int\n a+b\nend\ndef mix(a: int, b: int) -> int\n add(a, b*2) + 1\nend\ndef run(xs: array<int>) -> int\n s = 0\n for i in 0...xs.length\n  if i > 14\n   s = mix(s, i)\n  end\n end\n s\nend\n"
+  }
+]
