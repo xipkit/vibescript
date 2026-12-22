@@ -3,8 +3,9 @@
 Strings and symbols through 14 bytes occupy the existing 16-byte Value slot.
 Their payload accepts arbitrary bytes, including zero and invalid UTF-8. The
 containing slot already pays for their storage, so a scalar copy, clone or
-cross-budget import reserves no additional bytes. Heap-sized strings retain
-their original vector capacity and charge each importing budget independently.
+cross-budget import reserves no additional bytes. Runtime strings of 15–22 bytes use
+[one compact allocation](string-storage.md). Longer strings retain their
+original vector capacity. Each importing budget pays independently.
 
 Host callers with borrowed bytes can use `Value::bytes_from_slice` and
 `Value::symbol_from_slice`. The owned constructors continue to accept any
