@@ -216,9 +216,8 @@ impl Drop for Reservation {
 /// host code: it accumulates the same live peaks locally and publishes before
 /// another allocation, return or error, avoiding per-draw atomic peak updates.
 pub(super) fn copy_bytes(ctx: &mut CallContext, input: &[u8]) -> Result<Value> {
-    if let Some(inline) = Bytes::inline(input) {
-        ctx.work_bytes(input.len())?;
-        return Ok(Value(Kind::Bytes(inline)));
+    if let Some(small) = Bytes::copy_small(ctx, input)? {
+        return Ok(Value(Kind::Bytes(small)));
     }
     let mut reservation = Reservation::new(ctx, input.len().saturating_add(Bytes::header_bytes()));
     let mut data = Vec::new();
@@ -292,7 +291,16 @@ mod tests {
 
     #[test]
     fn reservations_preserve_every_string_quota_boundary() {
-        for input in [b"".as_slice(), b"a", b"ordinary", &[b'x'; CHUNK + 1]] {
+        for input in [
+            b"".as_slice(),
+            b"a",
+            b"ordinary",
+            &[b'x'; 14],
+            &[b'x'; 15],
+            &[b'x'; 22],
+            &[b'x'; 23],
+            &[b'x'; CHUNK + 1],
+        ] {
             let run = |batched, steps, memory| {
                 let mut ctx = CallContext::new(CallOptions {
                     limits: Limits {

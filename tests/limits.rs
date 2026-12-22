@@ -93,12 +93,23 @@ fn cancelled_before_import_never_invokes_host() {
 #[test]
 fn shared_inputs_charge_spare_capacity_and_release_it_for_small_results() {
     let mut bytes = Vec::with_capacity(65536);
-    bytes.extend_from_slice(b"hello, long input");
+    bytes.extend_from_slice(b"hello, long input with spare capacity");
     let capacity = bytes.capacity();
     let input = Value::bytes(bytes);
     let script = Engine::new()
         .compile("def identity(s: string) -> string\n s\nend\ndef first(s: string) -> string?\n s[0]\nend")
         .unwrap();
+    let mut short = Vec::with_capacity(capacity);
+    short.extend_from_slice(b"hello, long input");
+    let compact = script
+        .call("identity", &[Value::bytes(short)], CallOptions::default())
+        .unwrap();
+    assert_eq!(
+        compact.value.as_bytes(),
+        Some(b"hello, long input".as_slice())
+    );
+    assert!(compact.stats.retained_memory_bytes < 1024);
+
     let result = script
         .call(
             "identity",

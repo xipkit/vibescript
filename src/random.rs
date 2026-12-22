@@ -543,7 +543,7 @@ mod tests {
             let (mut ctx, reads) = context(0);
             let storage = match method {
                 Method::Uuid => Bytes::header_bytes() + 36,
-                Method::Id => Bytes::header_bytes() + 16,
+                Method::Id => Bytes::buffered_bytes(16),
                 Method::Seed => Seeded::storage(),
                 _ => panic!("unexpected test fixture"),
             };
@@ -562,11 +562,14 @@ mod tests {
     fn identifier_and_uuid_outputs_use_exact_capacity_and_release_storage() {
         for (method, length) in [(Method::Uuid, 36), (Method::Id, 16)] {
             let (mut ctx, reads) = context(0xab);
-            let storage = Bytes::header_bytes() + length;
+            let storage = Bytes::buffered_bytes(length);
             ctx.options.limits.memory_bytes = Some(storage);
             let output = method.call(&mut ctx, &[], &[], false).unwrap();
             assert_eq!(output.as_bytes().unwrap().len(), length);
-            assert_eq!(ctx.stats().retained_memory_bytes, storage);
+            assert_eq!(
+                ctx.stats().retained_memory_bytes,
+                Bytes::storage_bytes(length)
+            );
             assert_eq!(ctx.stats().peak_memory_bytes, storage);
             assert_eq!(reads.load(Ordering::SeqCst), 1);
             drop(output);

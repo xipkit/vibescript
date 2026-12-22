@@ -6,7 +6,7 @@ use std::{
     ops::Deref,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU8, AtomicUsize, Ordering},
     },
 };
 
@@ -19,6 +19,7 @@ pub(crate) struct Bytes(Repr);
 enum Repr {
     Short { len: u8, data: [u8; 13] },
     Full([u8; 14]),
+    Compact(PackedArc<Compact>, Origin),
     Owned(PackedArc<Owned>, Bounds),
     Shared(PackedArc<Shared>, Bounds),
 }
@@ -135,6 +136,72 @@ unsafe impl<T: Send + Sync> Send for PackedArc<T> {}
 // SAFETY: shared handles expose only shared borrows and atomic Arc operations.
 unsafe impl<T: Send + Sync> Sync for PackedArc<T> {}
 
+/// Fits in a 48-byte Arc allocation on 64-bit hosts. Copies across budgets
+/// are bounded, so this needs neither a vector nor promotion headroom.
+struct Compact {
+    owner: Option<Arc<Memory>>,
+    runes: AtomicU8,
+    len: u8,
+    data: [u8; Compact::CAPACITY],
+}
+
+/// Keep imported operands on the copying append path, with its prefix work charge.
+#[derive(Clone, Copy)]
+enum Origin {
+    Local,
+    Imported,
+}
+
+impl Compact {
+    const CAPACITY: usize = 22;
+    const STORAGE: usize = size_of::<Self>() + 2 * size_of::<usize>();
+    const INVALID: u8 = 1 << 7;
+
+    fn new(input: &[u8], charge: Option<Charge>) -> Self {
+        debug_assert!((Bytes::INLINE_CAPACITY + 1..=Self::CAPACITY).contains(&input.len()));
+        let mut data = [0; Self::CAPACITY];
+        let mut len = 0;
+        for (slot, &byte) in data.iter_mut().zip(input) {
+            *slot = byte;
+            len += 1;
+        }
+        Self {
+            owner: charge.map(|c| c.into_owner(Self::STORAGE)),
+            runes: AtomicU8::new(0),
+            len,
+            data,
+        }
+    }
+
+    fn data(&self) -> &[u8] {
+        self.data.get(..usize::from(self.len)).unwrap_or_default()
+    }
+
+    fn runes(&self, ctx: &mut CallContext) -> Result<(usize, bool)> {
+        let state = self.runes.load(Ordering::Relaxed);
+        if state != 0 {
+            return Ok((
+                usize::from(state & !Self::INVALID),
+                state & Self::INVALID == 0,
+            ));
+        }
+        let (count, valid) = crate::ops::runes(ctx, self.data())?;
+        if let Ok(n) = u8::try_from(count) {
+            let state = n | if valid { 0 } else { Self::INVALID };
+            self.runes.store(state, Ordering::Relaxed);
+        }
+        Ok((count, valid))
+    }
+}
+
+impl Drop for Compact {
+    fn drop(&mut self) {
+        if let Some(owner) = &self.owner {
+            owner.release(Self::STORAGE);
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Owned {
     data: Data,
@@ -184,6 +251,9 @@ impl Bytes {
     }
 
     pub(crate) fn known_ascii(&self) -> bool {
+        if let Repr::Compact(bytes, _) = &self.0 {
+            return bytes.runes.load(Ordering::Relaxed) == bytes.len;
+        }
         self.cache()
             .is_some_and(|(cache, len)| cache.load(Ordering::Relaxed) == len)
     }
@@ -199,6 +269,9 @@ impl Bytes {
     }
 
     pub(crate) fn runes(&self, ctx: &mut CallContext) -> Result<(usize, bool)> {
+        if let Repr::Compact(bytes, _) = &self.0 {
+            return bytes.runes(ctx);
+        }
         let data = self.data();
         let Some((cache, len)) = self.cache() else {
             return crate::ops::runes(ctx, data);
@@ -249,6 +322,7 @@ impl Bytes {
     #[inline]
     pub(crate) fn same_storage(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
+            (Repr::Compact(a, _), Repr::Compact(b, _)) => a.0 == b.0,
             (Repr::Owned(a, x), Repr::Owned(b, y)) => a.0 == b.0 && x == y,
             (Repr::Shared(a, x), Repr::Shared(b, y)) => a.0 == b.0 && x == y,
             _ => self.is_inline() && other.is_inline() && self.data() == other.data(),
@@ -322,6 +396,7 @@ impl Bytes {
 
     pub(crate) fn strong_count(&self) -> Option<usize> {
         match &self.0 {
+            Repr::Compact(bytes, _) => Some(bytes.strong_count()),
             Repr::Owned(bytes, _) => Some(bytes.strong_count()),
             Repr::Shared(bytes, _) => Some(bytes.strong_count()),
             _ => None,
@@ -331,6 +406,8 @@ impl Bytes {
     pub(crate) fn storage_bytes(length: usize) -> usize {
         if length <= Self::INLINE_CAPACITY {
             0
+        } else if length <= Compact::CAPACITY {
+            Compact::STORAGE
         } else {
             length.saturating_add(Self::header_bytes())
         }
@@ -338,7 +415,11 @@ impl Bytes {
 
     /// Peak storage for a result assembled in an exact-capacity scratch buffer.
     pub(crate) fn buffered_bytes(length: usize) -> usize {
-        Self::storage_bytes(length).max(length)
+        if length <= Compact::CAPACITY {
+            Self::storage_bytes(length) + length
+        } else {
+            Self::storage_bytes(length)
+        }
     }
 
     pub(crate) fn header_bytes() -> usize {
@@ -351,10 +432,40 @@ impl Bytes {
         size_of::<Shared>() + size_of::<Vec<u8>>() + 4 * size_of::<usize>()
     }
 
-    pub(super) fn new(ctx: &mut CallContext, buffer: Buffer<u8>) -> Result<Self> {
-        if let Some(inline) = Self::inline(&buffer.data) {
+    fn compact(data: &[u8], charge: Option<Charge>, origin: Origin) -> Self {
+        Self(Repr::Compact(
+            PackedArc::new(Compact::new(data, charge)),
+            origin,
+        ))
+    }
+
+    /// Finishes an already metered scratch slice without allocating a vector.
+    #[inline]
+    pub(crate) fn small(ctx: &mut CallContext, data: &[u8]) -> Result<Option<Self>> {
+        if let Some(inline) = Self::inline(data) {
             ctx.checkpoint()?;
-            return Ok(inline);
+            return Ok(Some(inline));
+        }
+        if data.len() <= Compact::CAPACITY {
+            let charge = ctx.reserve(Compact::STORAGE)?;
+            return Ok(Some(Self::compact(data, charge, Origin::Local)));
+        }
+        Ok(None)
+    }
+
+    /// Copies a short token directly from its source, charging the copy once.
+    #[inline]
+    pub(crate) fn copy_small(ctx: &mut CallContext, data: &[u8]) -> Result<Option<Self>> {
+        let value = Self::small(ctx, data)?;
+        if value.is_some() {
+            ctx.work_bytes(data.len())?;
+        }
+        Ok(value)
+    }
+
+    pub(super) fn new(ctx: &mut CallContext, buffer: Buffer<u8>) -> Result<Self> {
+        if let Some(value) = Self::small(ctx, &buffer.data)? {
+            return Ok(value);
         }
         let header = ctx.reserve(Self::header_bytes())?;
         let (data, storage) = buffer.into_parts();
@@ -399,11 +510,21 @@ impl Bytes {
     }
 
     pub(super) fn from_slice(data: &[u8]) -> Self {
-        Self::inline(data).unwrap_or_else(|| Self::shared_from_parts(data.to_vec(), None, None))
+        Self::inline(data).unwrap_or_else(|| {
+            if data.len() <= Compact::CAPACITY {
+                Self::compact(data, None, Origin::Imported)
+            } else {
+                Self::shared_from_parts(data.to_vec(), None, None)
+            }
+        })
     }
 
     pub(super) fn untracked(data: Vec<u8>) -> Self {
-        Self::inline(&data).unwrap_or_else(|| Self::shared_from_parts(data, None, None))
+        if data.len() <= Compact::CAPACITY {
+            Self::from_slice(&data)
+        } else {
+            Self::shared_from_parts(data, None, None)
+        }
     }
 
     #[inline(always)]
@@ -418,6 +539,7 @@ impl Bytes {
     #[inline(never)]
     fn heap_data(&self) -> &[u8] {
         match &self.0 {
+            Repr::Compact(bytes, _) => bytes.data(),
             Repr::Owned(bytes, bounds) => bounds.data(&bytes.data),
             Repr::Shared(bytes, bounds) => bounds.data(&bytes.data),
             _ => &[],
@@ -462,6 +584,7 @@ impl Bytes {
 
     pub(super) fn owner(&self) -> Option<&Arc<Memory>> {
         match &self.0 {
+            Repr::Compact(bytes, _) => bytes.owner.as_ref(),
             Repr::Owned(bytes, _) => bytes.owner.as_ref(),
             Repr::Shared(bytes, _) => bytes.owner.as_ref(),
             _ => None,
@@ -470,6 +593,9 @@ impl Bytes {
 
     fn share(&self, charge: Option<Charge>) -> Self {
         let (data, bounds) = match &self.0 {
+            Repr::Compact(bytes, _) => {
+                return Self::compact(bytes.data(), charge, Origin::Imported);
+            }
             Repr::Owned(bytes, bounds) => (bytes.data.shared(), *bounds),
             Repr::Shared(bytes, bounds) => (bytes.data.clone(), *bounds),
             _ => return self.clone(),
@@ -485,13 +611,21 @@ impl Bytes {
         ))
     }
 
-    /// Shares the backing allocation while keeping each call's charges independent.
+    /// Imports into an independent budget. Copy compact payloads and share large buffers.
     #[inline]
     pub(crate) fn import(ctx: &mut CallContext, bytes: &Self) -> Result<Self> {
         if bytes.is_inline() || bytes.owned_by(ctx) {
             return Ok(bytes.clone());
         }
         let capacity = match &bytes.0 {
+            Repr::Compact(..) => return Ok(bytes.share(ctx.reserve(Compact::STORAGE)?)),
+            Repr::Shared(data, Bounds::FULL) if data.data.len() <= Compact::CAPACITY => {
+                return Ok(Self::compact(
+                    &data.data,
+                    ctx.reserve(Compact::STORAGE)?,
+                    Origin::Imported,
+                ));
+            }
             Repr::Owned(bytes, Bounds::FULL) => bytes.data.capacity(),
             Repr::Shared(bytes, Bounds::FULL) => bytes.data.capacity(),
             Repr::Owned(..) | Repr::Shared(..) => {
@@ -536,6 +670,28 @@ impl Bytes {
                 data: [0; 13],
             },
         );
+        if let Repr::Compact(packed, Origin::Local) = repr {
+            let mut arc = packed.into_arc();
+            let result = match Arc::get_mut(&mut arc) {
+                Some(bytes)
+                    if bytes
+                        .owner
+                        .as_ref()
+                        .is_some_and(|owner| ctx.owns_memory(owner)) =>
+                {
+                    Self::append_compact(bytes, ctx, suffixes)
+                }
+                _ => {
+                    self.0 = Repr::Compact(PackedArc::from_arc(arc), Origin::Local);
+                    return Ok(false);
+                }
+            };
+            self.0 = Repr::Compact(PackedArc::from_arc(arc), Origin::Local);
+            if let Some(grown) = result? {
+                *self = grown;
+            }
+            return Ok(true);
+        }
         let Repr::Owned(packed, Bounds::FULL) = repr else {
             self.0 = repr;
             return Ok(false);
@@ -557,15 +713,77 @@ impl Bytes {
         result
     }
 
-    fn append_slices(owned: &mut Owned, ctx: &mut CallContext, suffixes: &[&[u8]]) -> Result<()> {
-        let old_len = owned.data.original.len();
-        let mut new_len = old_len;
+    fn appended_len(
+        ctx: &mut CallContext,
+        mut new_len: usize,
+        suffixes: &[&[u8]],
+    ) -> Result<usize> {
         for suffix in suffixes {
             let Some(sum) = new_len.checked_add(suffix.len()) else {
                 return ctx.fail(ErrorKind::Memory, "concatenation size overflow");
             };
             new_len = sum;
         }
+        Ok(new_len)
+    }
+
+    fn append_compact(
+        bytes: &mut Compact,
+        ctx: &mut CallContext,
+        suffixes: &[&[u8]],
+    ) -> Result<Option<Self>> {
+        use crate::checked::Checked;
+
+        let mut pos = usize::from(bytes.len);
+        let len = Self::appended_len(ctx, pos, suffixes)?;
+        if len > Compact::CAPACITY {
+            // Start doubling from a power of two. Starting at the exact spill
+            // length (often 24) can cost an extra resize on long append loops.
+            let initial = Compact::CAPACITY.next_power_of_two();
+            let capacity = if len < initial
+                && ctx.options.limits.memory_bytes.is_none_or(|limit| {
+                    limit.saturating_sub(ctx.memory_used()) >= initial + Self::header_bytes()
+                }) {
+                initial
+            } else {
+                len
+            };
+            let mut buffer = Buffer::with_capacity(ctx, capacity)?;
+            // As with growing a Vec, only the suffix is new logical work.
+            buffer.data.extend_from_slice(bytes.data());
+            for suffix in suffixes {
+                buffer.extend(ctx, suffix)?;
+            }
+            let grown = Self::new(ctx, buffer)?;
+            if capacity > len {
+                ctx.mark_grown_string();
+            }
+            return Ok(Some(grown));
+        }
+        if pos == len {
+            ctx.checkpoint()?;
+            return Ok(None);
+        }
+        // Publish the length and invalidate the cache only after all checks pass.
+        for suffix in suffixes {
+            if !suffix.is_empty() {
+                ctx.work_bytes(suffix.len())?;
+                let end = pos + suffix.len();
+                for (slot, &byte) in bytes.data.span_mut(pos, end)?.iter_mut().zip(*suffix) {
+                    *slot = byte;
+                }
+                pos = end;
+            }
+        }
+        bytes.len = u8::try_from(len)
+            .map_err(|_| crate::checked::violation("compact length must fit in a byte"))?;
+        *bytes.runes.get_mut() = 0;
+        Ok(None)
+    }
+
+    fn append_slices(owned: &mut Owned, ctx: &mut CallContext, suffixes: &[&[u8]]) -> Result<()> {
+        let old_len = owned.data.original.len();
+        let new_len = Self::appended_len(ctx, old_len, suffixes)?;
         if new_len == old_len {
             return ctx.checkpoint();
         }
@@ -1002,30 +1220,136 @@ mod tests {
     }
 
     #[test]
+    fn compact_storage_charges_one_allocation_per_budget() {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(Compact::STORAGE + size_of::<crate::Value>(), 64);
+        for len in 15..=22 {
+            let mut raw = [0; 22];
+            raw[0] = 0xff;
+            let data = &raw[..len];
+            let mut first = CallContext::new(Default::default());
+            first.options.limits.memory_bytes = Some(Compact::STORAGE);
+            let mut bytes = Bytes::copy_small(&mut first, data).unwrap().unwrap();
+            assert_eq!(first.stats().peak_memory_bytes, Compact::STORAGE);
+            let alias = Bytes::import(&mut first, &bytes).unwrap();
+            assert!(alias.same_storage(&bytes));
+            assert_eq!(alias.strong_count(), Some(2));
+            assert!(!bytes.try_append_in_place(&mut first, b"x").unwrap());
+            assert_eq!(alias.runes(&mut first).unwrap(), (len, false));
+            let steps = first.stats().steps;
+            assert_eq!(bytes.runes(&mut first).unwrap(), (len, false));
+            assert_eq!(first.stats().steps, steps);
+            drop(alias);
+
+            let mut short = CallContext::new(Default::default());
+            short.options.limits.memory_bytes = Some(Compact::STORAGE - 1);
+            assert_eq!(
+                Bytes::import(&mut short, &bytes).unwrap_err().kind,
+                ErrorKind::Memory
+            );
+            assert_eq!(short.stats().retained_memory_bytes, 0);
+
+            let mut second = CallContext::new(Default::default());
+            assert!(!bytes.try_append_in_place(&mut second, b"x").unwrap());
+            let mut imported = Bytes::import(&mut second, &bytes).unwrap();
+            assert!(!imported.try_append_in_place(&mut second, b"x").unwrap());
+            assert_eq!(second.stats().retained_memory_bytes, Compact::STORAGE);
+            let constant = bytes.compiler_constant();
+            drop(bytes);
+            assert_eq!(first.stats().retained_memory_bytes, 0);
+            assert_eq!(constant.data(), data);
+            assert_eq!(imported.data(), data);
+            drop(imported);
+            assert_eq!(second.stats().retained_memory_bytes, 0);
+        }
+    }
+
+    #[test]
+    fn compact_append_preserves_contents_and_cache_on_failure() {
+        let original = b"0123456789abcdefghij";
+        for spill in [false, true] {
+            let mut ctx = CallContext::new(Default::default());
+            let mut bytes = Bytes::copy_small(&mut ctx, original).unwrap().unwrap();
+            assert_eq!(bytes.runes(&mut ctx).unwrap(), (20, true));
+            if spill {
+                ctx.options.limits.memory_bytes =
+                    Some(Compact::STORAGE + Bytes::storage_bytes(23) - 1);
+                assert_eq!(
+                    bytes
+                        .try_append_in_place(&mut ctx, b"xyz")
+                        .unwrap_err()
+                        .kind,
+                    ErrorKind::Memory
+                );
+            } else {
+                ctx.options.limits.steps = Some(ctx.stats().steps + 1);
+                assert_eq!(
+                    bytes
+                        .try_append_all_in_place(&mut ctx, &[b"x", b"y"])
+                        .unwrap_err()
+                        .kind,
+                    ErrorKind::Steps
+                );
+            }
+            assert_eq!(bytes.data(), original);
+            assert!(bytes.known_ascii());
+            assert_eq!(ctx.stats().retained_memory_bytes, Compact::STORAGE);
+        }
+
+        let mut ctx = CallContext::new(Default::default());
+        let mut bytes = Bytes::copy_small(&mut ctx, original).unwrap().unwrap();
+        let address = bytes.data().as_ptr();
+        assert!(
+            bytes
+                .try_append_all_in_place(&mut ctx, &[b"k", b"l"])
+                .unwrap()
+        );
+        assert_eq!(bytes.data().as_ptr(), address);
+        let mut tight = CallContext::new(Default::default());
+        let mut exact = Bytes::copy_small(&mut tight, bytes.data())
+            .unwrap()
+            .unwrap();
+        tight.options.limits.memory_bytes = Some(Compact::STORAGE + Bytes::storage_bytes(23));
+        assert!(exact.try_append_in_place(&mut tight, b"m").unwrap());
+        assert!(!tight.has_grown_buffers());
+        assert_eq!(
+            tight.stats().retained_memory_bytes,
+            Bytes::storage_bytes(23)
+        );
+        assert!(bytes.try_append_in_place(&mut ctx, b"m").unwrap());
+        assert_eq!(bytes.data(), b"0123456789abcdefghijklm");
+        assert!(ctx.has_grown_buffers());
+        bytes.shrink_to_exact(&ctx);
+        assert_eq!(ctx.stats().retained_memory_bytes, Bytes::storage_bytes(23));
+        drop(bytes);
+        assert_eq!(ctx.stats().retained_memory_bytes, 0);
+    }
+
+    #[test]
     fn in_place_append_reuses_unique_storage_and_shrinks_to_exact() {
         let mut ctx = CallContext::new(Default::default());
-        let mut buf = Buffer::with_capacity(&mut ctx, 16).unwrap();
-        buf.extend(&mut ctx, b"0123456789abcdef").unwrap();
+        let mut buf = Buffer::with_capacity(&mut ctx, 24).unwrap();
+        buf.extend(&mut ctx, b"abcdefgh0123456789abcdef").unwrap();
         let mut bytes = Bytes::new(&mut ctx, buf).unwrap();
         assert!(!ctx.has_grown_buffers());
 
         assert!(bytes.try_append_in_place(&mut ctx, b"gh").unwrap());
-        assert_eq!(bytes.data(), b"0123456789abcdefgh");
+        assert_eq!(bytes.data(), b"abcdefgh0123456789abcdefgh");
         assert!(ctx.has_grown_buffers());
         let ptr_after_grow = bytes.data().as_ptr();
 
         // Subsequent append fits in amortized capacity without reallocating.
         assert!(bytes.try_append_in_place(&mut ctx, b"ij").unwrap());
-        assert_eq!(bytes.data(), b"0123456789abcdefghij");
+        assert_eq!(bytes.data(), b"abcdefgh0123456789abcdefghij");
         assert_eq!(bytes.data().as_ptr(), ptr_after_grow);
         assert!(ctx.has_grown_buffers());
 
         bytes.shrink_to_exact(&ctx);
         assert_eq!(
             ctx.stats().retained_memory_bytes,
-            20 + Bytes::header_bytes()
+            28 + Bytes::header_bytes()
         );
-        assert_eq!(bytes.data(), b"0123456789abcdefghij");
+        assert_eq!(bytes.data(), b"abcdefgh0123456789abcdefghij");
         drop(bytes);
         assert_eq!(ctx.stats().retained_memory_bytes, 0);
     }
@@ -1033,31 +1357,31 @@ mod tests {
     #[test]
     fn in_place_append_declines_aliased_shared_and_foreign_handles() {
         let mut ctx = CallContext::new(Default::default());
-        let mut buf = Buffer::with_capacity(&mut ctx, 16).unwrap();
-        buf.extend(&mut ctx, b"0123456789abcdef").unwrap();
+        let mut buf = Buffer::with_capacity(&mut ctx, 24).unwrap();
+        buf.extend(&mut ctx, b"abcdefgh0123456789abcdef").unwrap();
         let mut bytes = Bytes::new(&mut ctx, buf).unwrap();
 
         // Aliased handle (strong_count == 2) must not mutate in place.
         let alias = bytes.clone();
         assert!(!bytes.try_append_in_place(&mut ctx, b"x").unwrap());
-        assert_eq!(alias.data(), b"0123456789abcdef");
+        assert_eq!(alias.data(), b"abcdefgh0123456789abcdef");
         drop(alias);
 
         // Promoted handle (shared OnceLock initialized) must not mutate in place
         // even when strong_count == 1 on the Owned handle.
         let shared = bytes.share(None);
         assert!(!bytes.try_append_in_place(&mut ctx, b"x").unwrap());
-        assert_eq!(shared.data(), b"0123456789abcdef");
+        assert_eq!(shared.data(), b"abcdefgh0123456789abcdef");
         drop(shared);
         drop(bytes);
 
         // Foreign budget handle must not mutate under another context.
         let mut other = CallContext::new(Default::default());
-        let mut buf = Buffer::with_capacity(&mut other, 16).unwrap();
-        buf.extend(&mut other, b"0123456789abcdef").unwrap();
+        let mut buf = Buffer::with_capacity(&mut other, 24).unwrap();
+        buf.extend(&mut other, b"abcdefgh0123456789abcdef").unwrap();
         let mut foreign = Bytes::new(&mut other, buf).unwrap();
         assert!(!foreign.try_append_in_place(&mut ctx, b"x").unwrap());
-        assert_eq!(foreign.data(), b"0123456789abcdef");
+        assert_eq!(foreign.data(), b"abcdefgh0123456789abcdef");
         drop(foreign);
         assert_eq!(ctx.stats().retained_memory_bytes, 0);
         assert_eq!(other.stats().retained_memory_bytes, 0);
@@ -1190,8 +1514,8 @@ mod tests {
     #[cfg(not(target_os = "wasi"))]
     fn dropping_grown_clones_across_threads_releases_charge_cleanly() {
         let mut ctx = CallContext::new(Default::default());
-        let mut buf = Buffer::with_capacity(&mut ctx, 16).unwrap();
-        buf.extend(&mut ctx, b"0123456789abcdef").unwrap();
+        let mut buf = Buffer::with_capacity(&mut ctx, 24).unwrap();
+        buf.extend(&mut ctx, b"abcdefgh0123456789abcdef").unwrap();
         let mut bytes = Bytes::new(&mut ctx, buf).unwrap();
         assert!(bytes.try_append_in_place(&mut ctx, b"gh").unwrap());
         assert!(ctx.has_grown_buffers());
@@ -1199,7 +1523,7 @@ mod tests {
         drop(bytes);
         crate::threads::parallel(clones.into_iter().map(|clone| {
             move || {
-                assert_eq!(clone.data(), b"0123456789abcdefgh");
+                assert_eq!(clone.data(), b"abcdefgh0123456789abcdefgh");
                 drop(clone);
             }
         }));

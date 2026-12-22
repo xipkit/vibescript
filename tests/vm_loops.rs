@@ -235,13 +235,13 @@ fn pooled_iterator_block_turns_preserve_step_and_memory_boundaries_and_control_f
 #[test]
 fn string_in_place_append_preserves_values_aliases_and_exact_retained_bytes() {
     let header = vibescript::Engine::new()
-        .compile("def run -> string\n\"0123456789\" + \"abcdef\"\nend")
+        .compile("def run -> string\n\"0123456789\" + \"abcdefghijklmn\"\nend")
         .unwrap()
         .call("run", &[], CallOptions::default())
         .unwrap()
         .stats
         .retained_memory_bytes
-        - 16;
+        - 24;
 
     // Returned string grown via += shrinks back to exact retained capacity.
     let script = Engine::new()

@@ -174,7 +174,7 @@ mod tests {
     #[test]
     fn imports_keep_full_capacity_charges_and_release_each_call() {
         for flags in 0..4 {
-            let source = Value::bytes(br"(?<id>ID-[0-9]{8})");
+            let source = Value::bytes(br"(?<id>REF-[0-9]{8})");
             let literal = Literal::new(source.clone(), flags, true);
             let mut reference = CallContext::new(CallOptions::default());
             let compiled = Regex::compile(&mut reference, source, flags, "regex literal").unwrap();

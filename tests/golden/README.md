@@ -188,6 +188,13 @@ The [differential tests](../../docs/checker-diff.md), extended to hosts, nested 
 
 ## Counter log
 
+- Store 15–22 byte strings and symbols in one allocation (VIBE-325).
+  Against `8533ce55`, 20,500 stable cases use fewer peak bytes and 9,935
+  retain fewer bytes. The first vector growth after a compact append raises
+  four peaks by 8 or 384 bytes. Applied the 23,193 measured counter deltas
+  only (87 conformance, 22,669 language, 437 replay), preserving existing
+  offsets. All steps, stable observations and quota outcomes are unchanged.
+
 - Reserve one output slot per input for `map` and `map_with_index` (VIBE-326).
   Against `16bf9c8b`, 4,133 cases retain fewer bytes and none retain more.
   Peaks fall in 4,288 cases and rise by 16 to 64 bytes in 79 because the

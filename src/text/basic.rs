@@ -387,7 +387,7 @@ mod tests {
         assert_eq!(origin.stats().retained_memory_bytes, baseline);
         let mut other = CallContext::new(CallOptions::default());
         let imported = other.import(&symbol).unwrap();
-        let imported_bytes = Bytes::shared_header_bytes() + b"heap symbol name\xff\0".len();
+        let imported_bytes = Bytes::storage_bytes(b"heap symbol name\xff\0".len());
         assert_eq!(other.stats().retained_memory_bytes, imported_bytes);
         drop(symbol);
         assert_eq!(origin.stats().retained_memory_bytes, 0);
@@ -451,12 +451,12 @@ mod tests {
     fn concat_in_place_reuses_unique_buffer_and_preserves_on_failure() {
         let mut ctx = CallContext::new(CallOptions::default());
         let mut buf = Buffer::with_capacity(&mut ctx, 64).unwrap();
-        buf.extend(&mut ctx, b"prefix buffer value!").unwrap();
+        buf.extend(&mut ctx, b"long prefix buffer value!").unwrap();
         let mut unique = Value::from_bytes(&mut ctx, buf).unwrap();
         let ptr = unique.as_bytes().unwrap().as_ptr();
         let tail = ctx.bytes(b" + tail").unwrap();
         let out = concat_in_place(&mut ctx, &mut unique, std::slice::from_ref(&tail)).unwrap();
-        assert_eq!(out.as_bytes().unwrap(), b"prefix buffer value! + tail");
+        assert_eq!(out.as_bytes().unwrap(), b"long prefix buffer value! + tail");
         assert_eq!(out.as_bytes().unwrap().as_ptr(), ptr);
         assert!(matches!(unique.0, Kind::Nil));
 
@@ -464,10 +464,13 @@ mod tests {
         let mut aliased = out;
         let alias = aliased.clone();
         let copy = concat_in_place(&mut ctx, &mut aliased, &[tail]).unwrap();
-        assert_eq!(alias.as_bytes().unwrap(), b"prefix buffer value! + tail");
+        assert_eq!(
+            alias.as_bytes().unwrap(),
+            b"long prefix buffer value! + tail"
+        );
         assert_eq!(
             copy.as_bytes().unwrap(),
-            b"prefix buffer value! + tail + tail"
+            b"long prefix buffer value! + tail + tail"
         );
         assert_ne!(copy.as_bytes().unwrap().as_ptr(), ptr);
 
