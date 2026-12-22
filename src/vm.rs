@@ -1034,7 +1034,7 @@ impl Run {
                         if let Some(error) = handlers::current_error(storage) {
                             return Ok(Event::Error(error));
                         }
-                        return Err(Error::new(ErrorKind::Runtime, ""));
+                        return Err(Error::new(ErrorKind::Runtime, "").mark_explicit_raise());
                     }
                     let message = stack.pop()?;
                     if count == 1 {

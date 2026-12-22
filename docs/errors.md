@@ -32,6 +32,8 @@ end
 
 `raise "message"` creates a RuntimeError. Two operands specify a class and a string message. Bare `raise` rethrows the current rescued error, including when called by a helper. Outside rescue it raises an empty RuntimeError. `raise error` does not accept a rescued object. `assert(condition, message)` takes a `bool` condition, returns nil when it is true and raises AssertionError otherwise; the default message is `assertion failed`.
 
+Rust hosts can use `Error::is_explicit_raise()` to tell whether a script created the error with `raise`. Rethrowing an error preserves its origin. The method returns `false` for failed assertions, missing output writers and file loading failures, even when they share `ErrorKind::Runtime`. Use `error.message` for the message alone. Formatting the error includes any source context and call trace.
+
 `retry` restarts the protected body without running that handler's ensure between attempts. Each attempt consumes work. Nested ensures run when retry exits their regions. Retry cannot cross a function or block call boundary; a rescue inside a block can retry its own body. Invalid return, break, and next transfers become LocalJumpError only after the callee's cleanup has run. Break and next outside any loop or block reject before evaluating a value operand.
 
 The `begin` expression's type includes every branch that produces a value.
