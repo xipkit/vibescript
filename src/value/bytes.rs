@@ -440,27 +440,36 @@ impl Bytes {
     }
 
     /// Finishes an already metered scratch slice without allocating a vector.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn small(ctx: &mut CallContext, data: &[u8]) -> Result<Option<Self>> {
+        Self::small_value(ctx, data, false)
+    }
+
+    /// Copies a short token directly from its source, charging the copy once.
+    #[inline(always)]
+    pub(crate) fn copy_small(ctx: &mut CallContext, data: &[u8]) -> Result<Option<Self>> {
+        Self::small_value(ctx, data, true)
+    }
+
+    // Finish the charge in each arm so inline tokens never need the drop
+    // path for a partially constructed heap value on quota failure.
+    #[inline(always)]
+    fn small_value(ctx: &mut CallContext, data: &[u8], charge_copy: bool) -> Result<Option<Self>> {
         if let Some(inline) = Self::inline(data) {
             ctx.checkpoint()?;
+            if charge_copy {
+                ctx.work_bytes(data.len())?;
+            }
             return Ok(Some(inline));
         }
         if data.len() <= Compact::CAPACITY {
             let charge = ctx.reserve(Compact::STORAGE)?;
+            if charge_copy {
+                ctx.work_bytes(data.len())?;
+            }
             return Ok(Some(Self::compact(data, charge, Origin::Local)));
         }
         Ok(None)
-    }
-
-    /// Copies a short token directly from its source, charging the copy once.
-    #[inline]
-    pub(crate) fn copy_small(ctx: &mut CallContext, data: &[u8]) -> Result<Option<Self>> {
-        let value = Self::small(ctx, data)?;
-        if value.is_some() {
-            ctx.work_bytes(data.len())?;
-        }
-        Ok(value)
     }
 
     pub(super) fn new(ctx: &mut CallContext, buffer: Buffer<u8>) -> Result<Self> {
