@@ -85,8 +85,18 @@ fn service_footprint_stays_bounded() {
     );
 
     engine.register("check_inline_storage", |ctx, _| {
-        for length in [0, 1, 13, 14, 15] {
-            let data = black_box(&[0xff; 15][..length]);
+        for (length, host, runtime) in [
+            (0, 0, 0),
+            (1, 0, 0),
+            (13, 0, 0),
+            (14, 0, 0),
+            (15, 1, 1),
+            (20, 1, 1),
+            (21, 1, 1),
+            (22, 1, 1),
+            (23, 3, 2),
+        ] {
+            let data = black_box(&[0xff; 23][..length]);
             for constructor in [Value::bytes_from_slice, Value::symbol_from_slice] {
                 let before = allocations::snapshot()[0];
                 let value = black_box(constructor(data));
@@ -96,17 +106,20 @@ fn service_footprint_stays_bounded() {
                 assert_eq!(copy.as_bytes(), Some(data));
                 drop((value, imported, copy));
                 let after = allocations::snapshot()[0];
-                assert_eq!(built - before, if length <= 14 { 0 } else { 3 });
+                assert_eq!(built - before, host);
                 assert_eq!(after - built, usize::from(length > 14));
             }
-            let before = allocations::snapshot()[0];
+            let before = allocations::snapshot();
             let value = ctx.bytes(data)?;
+            let after = allocations::snapshot();
             assert_eq!(value.as_bytes(), Some(data));
+            assert_eq!(after[0] - before[0], runtime);
+            #[cfg(target_pointer_width = "64")]
+            if (15..=22).contains(&length) {
+                assert_eq!(after[2] - before[2] + size_of::<Value>(), 64);
+            }
             drop(value);
-            assert_eq!(
-                allocations::snapshot()[0] - before,
-                if length <= 14 { 0 } else { 2 }
-            );
+            assert_eq!(allocations::snapshot()[2], before[2]);
         }
         Ok(Value::nil())
     });
