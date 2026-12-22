@@ -30,7 +30,7 @@ pub struct Diagnostic {
 /// The category of a compile or execution failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ErrorKind {
-    /// An explicitly raised script exception.
+    /// A script exception or other runtime failure. See [`Error::is_explicit_raise`].
     Runtime,
     Syntax,
     Type,
@@ -133,6 +133,7 @@ pub struct Error {
     pub diagnostic: Option<Arc<Diagnostic>>,
     class: ErrorClass,
     required_syntax: bool,
+    explicit_raise: bool,
     // A thin pointer leaves room for the reservation without enlarging Error.
     extra: Option<Arc<Extra>>,
     pub(crate) retained_charge: Option<Arc<crate::budget::Charge>>,
@@ -156,6 +157,7 @@ impl PartialEq for Error {
             && self.diagnostic == other.diagnostic
             && self.class == other.class
             && self.required_syntax == other.required_syntax
+            && self.explicit_raise == other.explicit_raise
             && self.extra == other.extra
     }
 }
@@ -171,6 +173,7 @@ impl fmt::Debug for Error {
             .field("diagnostic", &self.diagnostic)
             .field("class", &self.class)
             .field("required_syntax", &self.required_syntax)
+            .field("explicit_raise", &self.explicit_raise)
             .field("extra", &self.extra)
             .finish()
     }
@@ -185,6 +188,7 @@ impl Error {
             offset: None,
             diagnostic: None,
             required_syntax: false,
+            explicit_raise: false,
             extra: None,
             retained_charge: None,
             class: if matches!(
@@ -218,6 +222,19 @@ impl Error {
 
     pub(crate) fn in_required_file(mut self) -> Self {
         self.required_syntax = self.kind == ErrorKind::Syntax;
+        self
+    }
+
+    /// Returns whether a script's `raise` statement created this error.
+    ///
+    /// Rethrowing an error with bare `raise` preserves its origin.
+    /// Outside a rescue, bare `raise` creates an explicit error with an empty message.
+    pub fn is_explicit_raise(&self) -> bool {
+        self.explicit_raise
+    }
+
+    pub(crate) fn mark_explicit_raise(mut self) -> Self {
+        self.explicit_raise = true;
         self
     }
 

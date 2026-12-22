@@ -34,6 +34,59 @@ fn hash_yield_shapes_and_iteration_order_are_explicit() {
 }
 
 #[test]
+fn map_retains_one_slot_per_item_in_the_receiver_snapshot() {
+    let engine = Engine::new();
+    let run = |source: &str| {
+        engine
+            .compile(source)
+            .unwrap()
+            .run(CallOptions::default())
+            .unwrap()
+    };
+    let exact = run("[1,2,3]").stats.retained_memory_bytes;
+    for source in [
+        "(3...0).map { |n| 4-n }",
+        "a=[1,2,3]; a.map { |n| a.clear; n }",
+        "[1,2,3].map_with_index { |n,i| i+1 }",
+        "h: hash<string,int> = {a:1,b:2,c:3}; h.map { |k,v| h.clear; v }",
+        "{a:1,b:2,c:3}.map_with_index { |pair,i| i+1 }",
+    ] {
+        let result = run(source);
+        assert_eq!(json(&result.value), "[1,2,3]", "{source}");
+        assert_eq!(result.stats.retained_memory_bytes, exact, "{source}");
+    }
+}
+
+#[test]
+fn map_charges_the_full_output_before_the_first_yield() {
+    let engine = Engine::new();
+    let options = CallOptions {
+        limits: Limits {
+            memory_bytes: Some(10_000 * size_of::<Value>() + 16_384),
+            ..Limits::default()
+        },
+        ..CallOptions::default()
+    };
+    for source in [
+        "(0...20000).map { raise \"block ran\" }",
+        "(-9223372036854775808..9223372036854775807).map { raise \"block ran\" }",
+    ] {
+        let error = engine
+            .compile(source)
+            .unwrap()
+            .run(options.clone())
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Memory, "{source}");
+    }
+    let result = engine
+        .compile("(0...10000).map { |i| i }")
+        .unwrap()
+        .run(options)
+        .unwrap();
+    assert_eq!(result.value.as_array().unwrap().len(), 10_000);
+}
+
+#[test]
 fn sparse_numeric_iteration_reaches_integer_boundaries_in_bounded_work() {
     for (source, expected) in [
         (
@@ -102,6 +155,7 @@ fn discarded_results_and_nonlocal_exits_release_iteration_roots() {
     engine.register("allocate", |ctx, _| ctx.bytes(&[b'x'; 8192]));
     for body in [
         "[1].each {allocate()};7",
+        "(0...4096).map { |n| break 7 if n == 1; n };7",
         "[1,2].map {allocate();return 7}",
         "[1,2].reduce(allocate()) {return 7}",
         "[1,2].partition {allocate();break 7}",

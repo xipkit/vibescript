@@ -160,7 +160,7 @@ impl Driver {
             length,
             start,
             stride,
-            output: Buffer::empty(),
+            output: Buffer::with_capacity(ctx, method.output_capacity(length))?,
             accumulator,
             pending: Value::nil(),
             waiting: false,

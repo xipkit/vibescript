@@ -103,6 +103,46 @@ fn language_classes_are_independent_of_native_error_categories() {
 }
 
 #[test]
+fn explicit_raises_are_distinct_from_other_runtime_errors() {
+    for (source, class, explicit) in [
+        ("raise", ErrorClass::Runtime, true),
+        (
+            r#"raise "puts output writer is not configured""#,
+            ErrorClass::Runtime,
+            true,
+        ),
+        ("puts", ErrorClass::Runtime, false),
+        (
+            r#"raise AssertionError, "failed""#,
+            ErrorClass::Assertion,
+            true,
+        ),
+        (r#"assert(false, "failed")"#, ErrorClass::Assertion, false),
+    ] {
+        for body in [
+            source.to_owned(),
+            format!("begin;{source};rescue;raise;end"),
+        ] {
+            let error = failure("", &body);
+            assert_eq!(error.kind, ErrorKind::Runtime, "{body}");
+            assert_eq!(error.class(), Some(class), "{body}");
+            assert_eq!(error.is_explicit_raise(), explicit, "{body}");
+        }
+    }
+}
+
+#[test]
+fn only_a_new_valid_raise_in_rescue_marks_a_replacement_error() {
+    let replacement = failure("", r#"begin;puts;rescue;raise "try again";end"#);
+    assert!(replacement.is_explicit_raise());
+    assert_eq!(replacement.message, "try again");
+
+    let invalid = failure("", r#"begin;raise "bad";rescue => e;raise e;end"#);
+    assert_eq!(invalid.kind, ErrorKind::Type);
+    assert!(!invalid.is_explicit_raise());
+}
+
+#[test]
 fn script_binding_has_argument_errors_before_defaults_or_type_checks() {
     let int = Value::int;
     for (declaration, args, keywords, class) in [

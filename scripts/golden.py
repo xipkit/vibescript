@@ -7,6 +7,8 @@ its position. Accounting counters are recorded separately. A run executes every
 case and fails on any observable difference; counter drift is reported but only
 fails with --strict-counters. Nothing here needs Go. See tests/golden/README.md.
 """
+from __future__ import annotations
+
 import argparse
 import collections
 import gzip
@@ -711,6 +713,8 @@ def expectation_failure(case, observation):
 
 
 class Corpus:
+    """Pair a case generator and source description with the corpus's golden files."""
+
     def __init__(self, name, kind, cases, description, compress=False, inline=False):
         self.name, self.kind, self.cases, self.description = name, kind, cases, description
         # An inline corpus keeps its goldens as its fixtures' expectations.
@@ -718,6 +722,21 @@ class Corpus:
         suffix = ".jsonl.gz" if compress else ".jsonl"
         self.golden = GOLDEN / f"{name}{suffix}"
         self.counters = GOLDEN / f"{name}.counters.jsonl.gz"
+
+    def selected_cases(self, selection: dict[str, set[str]] | None) -> list[dict]:
+        """Validate case IDs and return the cases selected for this run in source order."""
+        cases = self.cases()
+        counts = collections.Counter(case["id"] for case in cases)
+        duplicates = [cid for cid, n in counts.items() if n > 1]
+        if duplicates:
+            raise SystemExit(f"{self.name}: duplicate case ids: {duplicates[:5]}")
+        if selection is None:
+            return cases
+        selected = selection[self.name]
+        unknown = selected - counts.keys()
+        if unknown:
+            raise SystemExit(f"{self.name}: unknown case ids: {sorted(unknown)[:5]}")
+        return [case for case in cases if case["id"] in selected]
 
 
 CORPORA = {corpus.name: corpus for corpus in [
@@ -879,22 +898,12 @@ def load_counters(corpus):
 def check_corpus(corpus, args, report):
     """Runs one corpus and reports how it compares with its goldens, or records them."""
     started = time.monotonic()
-    cases = corpus.cases()
+    cases = corpus.selected_cases(args.cases)
     # The parse sweep records what parses, not what type checks.
     if corpus.name == "parse":
         for case in cases:
             case["parse"] = True
     ids = [case["id"] for case in cases]
-    duplicates = [cid for cid, n in collections.Counter(ids).items() if n > 1]
-    if duplicates:
-        raise SystemExit(f"{corpus.name}: duplicate case ids: {duplicates[:5]}")
-    selected = args.cases.get(corpus.name) if args.cases is not None else None
-    if selected is not None:
-        unknown = set(selected) - set(ids)
-        if unknown:
-            raise SystemExit(f"{corpus.name}: unknown case ids: {sorted(unknown)[:5]}")
-        cases = [case for case in cases if case["id"] in selected]
-        ids = [case["id"] for case in cases]
     by_id = {case["id"]: case for case in cases}
     runs = 2 if args.record else 1
     observed = []
@@ -952,7 +961,7 @@ def check_corpus(corpus, args, report):
     if not corpus.inline and (golden or not args.record):
         for cid in ids:
             compare_case(by_id[cid], golden.get(cid), actual[cid], varies.get(cid), table, add)
-        for cid in sorted(set(golden) - set(ids)) if selected is None else ():
+        for cid in sorted(set(golden) - set(ids)) if args.cases is None else ():
             add("stale goldens", cid, "golden has no case")
     notes = []
     if corpus.kind == "engine":
@@ -972,7 +981,7 @@ def check_corpus(corpus, args, report):
     elif any(entry["blocking"] and entry["cases"] for entry in problems.values()):
         report.section(corpus.name, len(ids), problems, notes + ["not recorded"])
     else:
-        record_corpus(corpus, ids, actual, counters, varies, table, preserve=selected is not None)
+        record_corpus(corpus, ids, actual, counters, varies, table, preserve=args.cases is not None)
         report.section(corpus.name, len(ids), problems, notes + [
             f"recorded in {elapsed}" + (f"; {len(varies)} cases vary between runs" if varies else "")])
 
@@ -1068,9 +1077,12 @@ def build(args, corpora):
 
 
 def main(argv=None):
+    """List, check or record the selected golden cases."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--corpus", help="comma-separated corpora to run (default: all); see --list")
-    parser.add_argument("--list", action="store_true", help="list the corpora and exit")
+    parser.add_argument("--corpus", help="comma-separated corpora to run or list (default: all)")
+    parser.add_argument("--list", action="store_true", help="list names and sources without generating cases")
+    parser.add_argument("--counts", action="store_true",
+                        help="list corpora with current case counts without building or running them")
     parser.add_argument("--harness", type=Path, default=HARNESS, help="the examples/golden binary")
     parser.add_argument("--bin", type=Path, default=VIBES, help="the vibes binary, for the cli and lsp corpora")
     parser.add_argument("--no-build", action="store_true", help="use the given binaries without building them")
@@ -1088,10 +1100,6 @@ def main(argv=None):
     parser.add_argument("--failures", type=Path, metavar="FILE",
                         help="also write every problem's case ids, by corpus and category, as JSON")
     args = parser.parse_args(argv)
-    if args.list:
-        for corpus in CORPORA.values():
-            print(f"{corpus.name:14} {corpus.description}")
-        return 0
     if args.cases is not None:
         args.cases = json.loads(args.cases.read_text())
         if not isinstance(args.cases, dict) or any(
@@ -1106,6 +1114,13 @@ def main(argv=None):
     if unknown:
         parser.error(f"unknown corpus {', '.join(unknown)}; choose from {', '.join(CORPORA)}")
     corpora = [CORPORA[name] for name in names]
+    if args.list or args.counts:
+        if args.counts:
+            print(f"{'Corpus':14} {'Cases':>7}  Sources")
+        for corpus in corpora:
+            count = f"{len(corpus.selected_cases(args.cases)):7}  " if args.counts else ""
+            print(f"{corpus.name:14} {count}{corpus.description}")
+        return 0
     if not args.no_build:
         build(args, corpora)
     args.harness, args.bin = args.harness.resolve(), args.bin.resolve()
