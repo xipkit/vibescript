@@ -451,7 +451,7 @@ impl<'a> Checker<'a> {
 
     /// A top-level class, module or enum by name, in any case.
     fn declaration(&mut self, name: &str) -> Option<Ty> {
-        if let Some(&id) = self.program.enum_names.get(name) {
+        if let Some(id) = self.enum_id(name) {
             return Some(self.types.intern(Kind::EnumType(id)));
         }
         let ns = *self.program.roots.get(name)?;
@@ -484,7 +484,7 @@ impl<'a> Checker<'a> {
         if let Some(&ns) = self.program.roots.get(name) {
             return Some(self.types.intern(Kind::Namespace(ns)));
         }
-        if let Some(&id) = self.program.enum_names.get(name) {
+        if let Some(id) = self.enum_id(name) {
             return Some(self.types.intern(Kind::EnumType(id)));
         }
         if let Some(index) = crate::signatures::builtins::module_index(name)

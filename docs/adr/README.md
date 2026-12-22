@@ -17,4 +17,5 @@ implementation, which is the reference going forward.
 | [008](008-canonical-surface-for-ai-authors.md) | A canonical surface for AI authors | Accepted |
 | [009](009-hand-written-parsers.md) | Keep the hand-written parsers | Accepted |
 | [010](010-register-vm.md) | Keep the stack VM and use one register VM if we replace it | Proposed |
-| [011](011-compiled-script-cache.md) | Defer a persistent cache for compiled scripts | Proposed |
+| [011](011-share-record-fields.md) | Share field names only on stable records | Proposed |
+| [012](012-compiled-script-cache.md) | Defer a persistent cache for compiled scripts | Proposed |

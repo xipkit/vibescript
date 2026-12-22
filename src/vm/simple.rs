@@ -259,6 +259,12 @@ pub(super) fn run(
                 step(ctx, frame)?;
                 array(ctx, stack, n as usize)?;
             }
+            Op::ArgumentStep(check) => {
+                if check && ctx.has_exports {
+                    return Ok(());
+                }
+                step(ctx, frame)?;
+            }
             Op::Direct(site, n) => {
                 // Exported values need their arguments and result checked,
                 // unless the checker proved them plain.
@@ -939,7 +945,7 @@ fn field_element(
     };
     let fetch = match lookup {
         Op::Index(1) => false,
-        Op::Direct(site, 1) if matches!(site.method, Some(Method::Fetch)) => true,
+        Op::Direct(site, 1) if site.fetch() => true,
         _ => return Ok(None),
     };
     if ctx.has_exports && !function.plain_value(program, frame.ip + 2) {
@@ -1023,22 +1029,19 @@ fn direct(
     program: &Program,
     frame: &mut Frame,
     stack: &mut Buffer<Value>,
-    site: crate::bytecode::CallSite,
+    site: members::direct::Site,
     count: usize,
 ) -> Result<bool> {
-    let base = stack.data.len() - count - 1;
-    let method = site
-        .method
-        .ok_or(violation("direct call must have a method"))?;
-    if !members::direct::accepts(method, stack.at(base)?, count) {
+    let end = stack.data.len();
+    let base = end - count - 1;
+    if !site.accepts(stack.at(base)?) {
         return Ok(false);
     }
     step(ctx, frame)?;
-    let name = program.members.at(site.name as usize)?;
-    let value = members::direct::call(ctx, method, name, stack.at(base)?, stack.tail(base + 1)?)?
-        .ok_or(violation("accepted direct call must produce a value"))?;
-    stack.data.truncate(base);
-    stack.push(ctx, value)?;
+    site.call(ctx, stack.data.span_mut(base, end)?, || {
+        program.members.at(site.name as usize)
+    })?;
+    stack.data.truncate(base + 1);
     Ok(true)
 }
 

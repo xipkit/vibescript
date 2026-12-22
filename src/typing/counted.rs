@@ -2489,7 +2489,7 @@ mod tests {
     /// counted while it lives.
     const STARTED: &[(&str, [usize; 3])] = &[
         // The frame's name, and the results of a stopped check.
-        ("typing.rs", [6, 0, 0]),
+        ("typing.rs", [5, 0, 0]),
         // A stopped walk's results, and a root without assignments.
         ("assigns.rs", [2, 0, 0]),
         // Bindings of signatures without type variables, and the members

@@ -17,8 +17,8 @@ use crate::{
 };
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Member {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Member {
     Sample,
     Shuffle,
     Rotate,
@@ -30,7 +30,8 @@ enum Member {
 }
 
 impl Member {
-    fn parse(name: &str) -> Option<Self> {
+    /// Resolves an array sampling, rotation or combinatorics member.
+    pub(crate) fn parse(name: &str) -> Option<Self> {
         Some(match name {
             "sample" => Self::Sample,
             "shuffle" => Self::Shuffle,
@@ -86,6 +87,18 @@ pub(crate) fn call(
     let Some(member) = Member::parse(name) else {
         return Ok(None);
     };
+    method(ctx, member, array, args, keywords, block).map(Some)
+}
+
+/// Evaluates an array operation selected before the call.
+pub(crate) fn method(
+    ctx: &mut CallContext,
+    member: Member,
+    array: &[Value],
+    args: &[Value],
+    keywords: bool,
+    block: bool,
+) -> Result<Value> {
     ctx.checkpoint()?;
     let label = member.label();
     if member == Member::Shuffle && !args.is_empty() {
@@ -107,7 +120,7 @@ pub(crate) fn call(
         Member::Permutation => permutation(ctx, label, array, args, false)?,
         Member::RepeatedPermutation => permutation(ctx, label, array, args, true)?,
     };
-    Ok(Some(value))
+    Ok(value)
 }
 
 /// Converts a sample count like the reference: integers and truncated finite

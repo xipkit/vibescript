@@ -1,4 +1,4 @@
-# ADR-011: Defer a persistent cache for compiled scripts
+# ADR-012: Defer a persistent cache for compiled scripts
 
 ## Status
 

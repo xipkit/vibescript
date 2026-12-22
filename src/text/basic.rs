@@ -26,6 +26,41 @@ fn nullary(name: &str, args: &[Value], keywords: bool, block: bool) -> Result<()
     Err(argument(&format!("string.{name} {refusal}")))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Member {
+    Concat,
+    Index,
+    Rindex,
+    Hex,
+    Oct,
+    Clamp,
+    Between,
+    ToSymbol,
+    ToString,
+    ToInt,
+    ToFloat,
+}
+
+impl Member {
+    /// Resolves a string operation or conversion.
+    pub(crate) fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "concat" => Self::Concat,
+            "index" => Self::Index,
+            "rindex" => Self::Rindex,
+            "hex" => Self::Hex,
+            "oct" => Self::Oct,
+            "clamp" => Self::Clamp,
+            "between?" => Self::Between,
+            "to_sym" => Self::ToSymbol,
+            "to_s" => Self::ToString,
+            "to_i" => Self::ToInt,
+            "to_f" => Self::ToFloat,
+            _ => return None,
+        })
+    }
+}
+
 pub(crate) fn call(
     ctx: &mut CallContext,
     name: &str,
@@ -34,51 +69,54 @@ pub(crate) fn call(
     keywords: bool,
     block: bool,
 ) -> Result<Option<Value>> {
-    let Kind::Bytes(bytes) = &receiver.0 else {
+    if !matches!(receiver.0, Kind::Bytes(_)) {
+        return Ok(None);
+    }
+    let Some(member) = Member::parse(name) else {
         return Ok(None);
     };
-    if !matches!(
-        name,
-        "concat"
-            | "index"
-            | "rindex"
-            | "hex"
-            | "oct"
-            | "clamp"
-            | "between?"
-            | "to_sym"
-            | "to_s"
-            | "to_i"
-            | "to_f"
-    ) {
-        return Ok(None);
-    }
+    method(ctx, member, name, receiver, args, keywords, block).map(Some)
+}
+
+/// Runs an already resolved string operation, including its shape checks.
+pub(crate) fn method(
+    ctx: &mut CallContext,
+    member: Member,
+    name: &str,
+    receiver: &mut Value,
+    args: &[Value],
+    keywords: bool,
+    block: bool,
+) -> Result<Value> {
+    use Member::*;
+    let Kind::Bytes(bytes) = &receiver.0 else {
+        return Err(crate::checked::internal("string receiver expected"));
+    };
     ctx.checkpoint()?;
-    if matches!(name, "to_sym" | "to_s" | "to_i" | "to_f") {
+    if matches!(member, ToSymbol | ToString | ToInt | ToFloat) {
         nullary(name, args, keywords, block)?;
     }
-    if name == "clamp" && (keywords || block) {
+    if member == Clamp && (keywords || block) {
         return Err(argument(if keywords {
             "string.clamp does not take keyword arguments"
         } else {
             "string.clamp does not accept blocks"
         }));
     }
-    if name == "between?" {
+    if member == Between {
         crate::arguments::between("string.between?", args, keywords, block)?;
     }
-    let value = match name {
-        "concat" => concat_in_place(ctx, receiver, args)?,
-        "index" | "rindex" => super::index::call(ctx, bytes, args, name == "rindex")?,
-        "hex" | "oct" => {
+    let value = match member {
+        Concat => concat_in_place(ctx, receiver, args)?,
+        Index | Rindex => super::index::call(ctx, bytes, args, member == Rindex)?,
+        Hex | Oct => {
             if !args.is_empty() {
                 return Err(argument(&format!("string.{name} does not take arguments")));
             }
-            inum(ctx, bytes.data(), name == "oct")?
+            inum(ctx, bytes.data(), member == Oct)?
         }
-        "clamp" => clamp(ctx, receiver, args)?,
-        "between?" => {
-            crate::arguments::between("string.between?", args, false, false)?;
+        Clamp => clamp(ctx, receiver, args)?,
+        Between => {
             let lower = ops::compare(ctx, args.at(0)?, receiver)?;
             let within = matches!(lower, Some(Ordering::Less | Ordering::Equal))
                 && matches!(
@@ -87,22 +125,12 @@ pub(crate) fn call(
                 );
             Value::boolean(within)
         }
-        _ => {
-            ops::arity(args, 0)?;
-            match name {
-                "to_sym" => Value(Kind::Symbol(bytes.clone())),
-                "to_s" => receiver.clone(),
-                "to_i" => crate::conversion::integer(ctx, bytes.data(), "string.to_i")?,
-                "to_f" => Value::float(crate::conversion::float(ctx, bytes.data(), "string.to_f")?),
-                _ => {
-                    return Err(crate::checked::internal(
-                        "string conversion was not dispatched",
-                    ));
-                }
-            }
-        }
+        ToSymbol => Value(Kind::Symbol(bytes.clone())),
+        ToString => receiver.clone(),
+        ToInt => crate::conversion::integer(ctx, bytes.data(), "string.to_i")?,
+        ToFloat => Value::float(crate::conversion::float(ctx, bytes.data(), "string.to_f")?),
     };
-    Ok(Some(value))
+    Ok(value)
 }
 
 fn concat_total_length(ctx: &mut CallContext, receiver: &Value, args: &[Value]) -> Result<usize> {

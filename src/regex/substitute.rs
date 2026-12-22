@@ -324,20 +324,31 @@ pub(crate) fn member(
     if !method(name) || !matches!(receiver.0, Kind::Bytes(_)) {
         return Ok(None);
     }
+    replace(ctx, name, receiver, args, keywords).map(Some)
+}
+
+/// Applies a substitution with a replacement string.
+pub(crate) fn replace(
+    ctx: &mut CallContext,
+    name: &str,
+    receiver: &Value,
+    args: &[Value],
+    keywords: &[(Value, Value)],
+) -> Result<Value> {
     let spec = arguments(ctx, name, receiver, args, keywords, false)?;
     let text = receiver.require_bytes()?;
     let template = args.at(1)?.require_bytes()?;
     let mut matcher = Matcher::new(ctx, &spec, true)?;
     let Some(first) = matcher.next(ctx, text)? else {
-        return Ok(Some(if spec.bang {
+        return Ok(if spec.bang {
             Value::nil()
         } else {
             receiver.clone()
-        }));
+        });
     };
     if !spec.regex {
         if bytes::bytes_equal(ctx, spec.pattern.require_bytes()?, template)? {
-            return Ok(Some(receiver.clone()));
+            return Ok(receiver.clone());
         }
         super::text_limit(ctx, template, spec.method(), "replacement")?;
     }
@@ -391,7 +402,6 @@ pub(crate) fn member(
             Ok(true)
         },
     )
-    .map(Some)
 }
 
 pub(crate) struct Driver {
