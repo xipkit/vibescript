@@ -6,6 +6,13 @@ the product. Translation work and the region cache are outside the script
 budget. The underlying [VIBE-316 prototype](https://github.com/xipkit/vibescript/commit/e98f52b690dcaca96890b7b0b31494829b1455b1)
 is experimental too.
 
+[Raw samples](samples.json.gz) are keyed by platform and suite, then case.
+Each case holds two lists, baseline then tier. Each sample is a pair of
+nanoseconds for warm execution and script compilation. The unqualified
+native groups contain the 599 metered cases plus 26 ordinary cases.
+`hot` repeats seven operations, `focus` includes three models, and
+`control` uses the same executable on both sides.
+
 ## Reproduce
 
 Use Python 3.10+, Git and Rust. Choose an empty scratch path outside the
