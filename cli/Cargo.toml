@@ -1,6 +1,6 @@
 [package]
 name = "vibes"
-version = "0.102.0"
+version = "0.103.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Command-line tools for the Vibescript interpreter"
