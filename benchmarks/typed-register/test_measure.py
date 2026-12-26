@@ -1,4 +1,4 @@
-"""Exercise pilot checks with a fake compare executable."""
+"""Exercise argument and pilot checks with a fake compare executable."""
 from __future__ import annotations
 
 import json
@@ -23,10 +23,12 @@ esac
 
 
 class TestMeasure(unittest.TestCase):
-    """Check which batches reach the timed round."""
+    """Check argument validation and which batches reach the timed round."""
 
-    def measure(self, *pilot: dict) -> subprocess.CompletedProcess[str]:
-        """Run the CLI with the supplied pilot rows and one valid timed round."""
+    def measure(
+        self, *pilot: dict, rounds: int = 1, existing_samples: str | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        """Run the CLI with the supplied pilot rows and round count."""
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
@@ -39,8 +41,10 @@ class TestMeasure(unittest.TestCase):
         timing = [dict(row, ns_per_call=100, compile_ns=50) for row in validation]
         for mode, rows in (("validate", validation), ("pilot", pilot), ("timing", timing)):
             (self.root / f"{mode}.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+        if existing_samples is not None:
+            (self.root / "samples.json").write_text(existing_samples)
         return subprocess.run(
-            [sys.executable, MEASURE, "./compare", "./compare", "cases", "--rounds", "1", "--ms", "1"],
+            [sys.executable, MEASURE, "./compare", "./compare", "cases", "--rounds", str(rounds), "--ms", "1"],
             cwd=self.root, capture_output=True, text=True, check=False,
         )
 
@@ -66,6 +70,18 @@ class TestMeasure(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         batch = json.loads((self.root / "timed.json").read_text())
         self.assertEqual(batch, [{"name": "fast", "iterations": 4}, {"name": "slow", "iterations": 1}])
+
+    def test_nonpositive_rounds_keeps_existing_samples(self) -> None:
+        """Reject zero or negative round counts before running binaries or overwriting output."""
+        existing = json.dumps({"existing": [[[1.0, 2.0]], [[3.0, 4.0]]]}, indent=2) + "\n"
+        for rounds in (0, -1):
+            with self.subTest(rounds=rounds):
+                run = self.measure(FAST, SLOW, rounds=rounds, existing_samples=existing)
+                self.assertEqual(run.returncode, 2)
+                self.assertIn("rounds must be positive", run.stderr)
+                self.assertEqual((self.root / "samples.json").read_text(), existing)
+                self.assertFalse((self.root / "batch.json").exists())
+                self.assertFalse((self.root / "timed.json").exists())
 
 
 if __name__ == "__main__":
