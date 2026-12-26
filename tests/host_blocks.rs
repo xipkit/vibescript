@@ -474,6 +474,33 @@ fn ordinary_block_errors_allow_later_calls_without_replaying_handlers() {
     assert_eq!(result.value.to_string(), "[1, 11, 2, 12, first]");
 }
 
+fn check_exact_limits(
+    opts: CallOptions,
+    call: impl Fn(CallOptions) -> vibescript::Result<vibescript::Outcome>,
+) -> Value {
+    let baseline = call(opts.clone()).unwrap();
+    let stats = baseline.stats;
+    let mut exact = opts.clone();
+    exact.limits.steps = Some(stats.steps);
+    exact.limits.memory_bytes = Some(stats.peak_memory_bytes);
+    let repeated = call(exact).unwrap();
+    assert_eq!(repeated.value.to_string(), baseline.value.to_string());
+    assert_eq!(repeated.stats.steps, stats.steps);
+    assert_eq!(repeated.stats.peak_memory_bytes, stats.peak_memory_bytes);
+    assert_eq!(
+        repeated.stats.retained_memory_bytes,
+        stats.retained_memory_bytes
+    );
+
+    let mut short = opts.clone();
+    short.limits.steps = Some(stats.steps - 1);
+    assert_eq!(call(short).unwrap_err().kind, ErrorKind::Steps);
+    let mut short = opts;
+    short.limits.memory_bytes = Some(stats.peak_memory_bytes - 1);
+    assert_eq!(call(short).unwrap_err().kind, ErrorKind::Memory);
+    baseline.value
+}
+
 #[test]
 fn host_block_dispatch_preserves_exact_step_and_memory_thresholds() {
     for body in [
@@ -481,21 +508,82 @@ fn host_block_dispatch_preserves_exact_step_and_memory_thresholds() {
         "begin; host.once { raise \"bad\" }; rescue => e; e.message; end",
         "host.once { break [1,2,3] }",
     ] {
-        let opts = options(&Trace::default());
-        let baseline = run(body, opts.clone()).unwrap();
-        let mut exact = opts.clone();
-        exact.limits.steps = Some(baseline.stats.steps);
-        exact.limits.memory_bytes = Some(baseline.stats.peak_memory_bytes);
-        assert_eq!(
-            run(body, exact).unwrap().value.to_string(),
-            baseline.value.to_string()
-        );
-        let mut short = opts.clone();
-        short.limits.steps = Some(baseline.stats.steps - 1);
-        assert_eq!(run(body, short).unwrap_err().kind, ErrorKind::Steps);
-        let mut short = opts;
-        short.limits.memory_bytes = Some(baseline.stats.peak_memory_bytes - 1);
-        assert_eq!(run(body, short).unwrap_err().kind, ErrorKind::Memory);
+        check_exact_limits(options(&Trace::default()), |opts| run(body, opts));
+    }
+}
+
+fn check_nested_blocks(
+    twice: HostMethod,
+    call: impl Fn(&vibescript::Script, CallOptions) -> vibescript::Result<vibescript::Outcome>,
+) {
+    let mut engine = Engine::new();
+    engine.register_method("twice", twice);
+
+    // Vibescript treats redo as a name, even inside a block.
+    let error = engine.compile("twice { redo }").err().unwrap();
+    assert_eq!(common::codes(&error), ["V0201"]);
+
+    for (body, expected) in [
+        (
+            "[1, 2].map { |n|
+               twice { |i|
+                 h = {a: n, b: n + 1}
+                 next h.map { |key, v| twice { |j| break [i, v, j] } }
+               }
+             }",
+            "[[[2, 1, 1], [2, 2, 1]], [[2, 2, 1], [2, 3, 1]]]",
+        ),
+        (
+            "twice { |i|
+               [1, 2].each { |n|
+                 'ab'.each_char { |c|
+                   twice { |j| return [i, n, c, j] if c == 'b' }
+                 }
+               }
+             }
+             99",
+            "[1, 1, b, 1]",
+        ),
+    ] {
+        let script = engine
+            .compile(&format!("def run -> any\n{body}\nend"))
+            .unwrap();
+        let value = check_exact_limits(CallOptions::default(), |opts| call(&script, opts));
+        assert_eq!(value.to_string(), expected, "{body}");
+    }
+}
+
+fn twice() -> HostMethod {
+    HostMethod::new_with_block("twice", |call, _, _| {
+        call.call_block(&[Value::int(1)])?;
+        call.call_block(&[Value::int(2)])
+    })
+}
+
+#[test]
+fn nested_iterators_preserve_host_block_control_and_exact_limits() {
+    check_nested_blocks(twice(), |script, opts| script.call("run", &[], opts));
+}
+
+#[cfg(feature = "tokio")]
+#[test]
+fn nested_iterators_preserve_bridged_and_async_block_control_and_exact_limits() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let runner = vibescript::asynchronous::Runner::new(1).unwrap();
+    let async_twice = HostMethod::new_async("twice", |call, _, _| {
+        Box::pin(async move {
+            call.call_block(vec![Value::int(1)]).await?;
+            tokio::task::yield_now().await;
+            call.call_block(vec![Value::int(2)]).await
+        })
+    });
+    for method in [twice(), async_twice] {
+        check_nested_blocks(method, |script, opts| {
+            runtime.block_on(runner.call(script.clone(), "run".into(), vec![], opts))
+        });
     }
 }
 
