@@ -1,0 +1,573 @@
+diff --git a/src/bytecode/calls.rs b/src/bytecode/calls.rs
+index 5488c71..9ff777e 100644
+--- a/src/bytecode/calls.rs
++++ b/src/bytecode/calls.rs
+@@ -61,11 +61,12 @@ impl<'x> Compiling<'_, 'x> {
+             self.argument_values(args, ArgumentTarget::List).await?;
+             self.c().emit(Op::InvokeRoot(target))
+         } else {
++            let dst = self.c().instructions.next.unwrap_or(NO_SLOT);
+             for arg in args {
+                 self.expr(&arg.value).await?;
+             }
+             self.c().emit(match target {
+-                Invocation::Function(fun) => Op::Call(fun, narrow(args.len())?),
++                Invocation::Function(fun) => Op::Call(fun, narrow(args.len())?, dst),
+                 Invocation::Host(host) => Op::Host(host, narrow(args.len())?),
+                 Invocation::NonCallable => Op::NonCallable(narrow(args.len())?),
+                 _ => {
+diff --git a/src/bytecode/numeric.rs b/src/bytecode/numeric.rs
+index 2c704ac..ed4810a 100644
+--- a/src/bytecode/numeric.rs
++++ b/src/bytecode/numeric.rs
+@@ -16,6 +16,25 @@ impl Compiler<'_> {
+     /// Emits numeric arithmetic without a dynamic operator-overload probe.
+     pub(super) fn number_binary(&mut self, op: &str, a: &Expr, b: &Expr) -> Result<usize> {
+         let number = self.number_pair(a, b);
++        if number && let Some(dst) = self.instructions.next.and_then(|n| n.checked_sub(2)) {
++            let operator = Operator::new(op)
++                .ok_or_else(|| syntax::unsupported(self.work, "unsupported operator"))?;
++            // No intervening effect can change either parameter. A handler
++            // or branch can never enter the middle of two bare reads.
++            if matches!(a.node, Node::Var(_))
++                && matches!(b.node, Node::Var(_))
++                && let [.., Op::Read(x, left), Op::Read(y, right)] =
++                    *self.instructions.code.as_slice()
++                && x == dst
++                && y == dst + 1
++            {
++                let ip = self.instructions.code.len() - 2;
++                *self.instructions.code.at_mut(ip)? = Op::Pair(dst, operator, left, right);
++                *self.instructions.code.at_mut(ip + 1)? = Op::Operand;
++                return Ok(self.emit(Op::Operand));
++            }
++            return Ok(self.emit(Op::Math(dst, operator)));
++        }
+         let instruction = self.binary(op)?;
+         let Op::Binary(operator, _) = *self.instructions.code.at(instruction)? else {
+             return Err(crate::checked::internal("binary instruction expected"));
+@@ -31,7 +50,11 @@ impl Compiler<'_> {
+         a: &Expr,
+         b: &Expr,
+     ) -> crate::checked::Access<usize> {
+-        Ok(self.emit(Op::AddStore(narrow(slot)?, self.number_pair(a, b))))
++        let number = self.number_pair(a, b);
++        if number && let Some(dst) = self.instructions.next.and_then(|n| n.checked_sub(2)) {
++            return Ok(self.emit(Op::Accumulate(dst, narrow(slot)?)));
++        }
++        Ok(self.emit(Op::AddStore(narrow(slot)?, number)))
+     }
+
+     /// Recognizes a left-associated `name = name + e1 + e2 + ...` chain on a
+@@ -187,13 +210,24 @@ mod tests {
+         let program = &mut code.program;
+         let mut count = 0;
+         for function in 0..program.functions.len() {
+-            for op in program.instructions_mut(function).unwrap() {
++            let body = program.instructions_mut(function).unwrap();
++            for ip in 0..body.len() {
++                if let Op::Pair(_, operator, a, b) = body[ip] {
++                    count += 1;
++                    body[ip..ip + 3].copy_from_slice(&[
++                        Op::Load(a),
++                        Op::Load(b),
++                        Op::Binary(operator, false),
++                    ]);
++                }
++            }
++            for op in body {
+                 *op = match *op {
+-                    Op::Binary(operator, true) => {
++                    Op::Math(_, operator) | Op::Binary(operator, true) => {
+                         count += 1;
+                         Op::Binary(operator, false)
+                     }
+-                    Op::AddStore(slot, true) => {
++                    Op::Accumulate(_, slot) | Op::AddStore(slot, true) => {
+                         count += 1;
+                         Op::AddStore(slot, false)
+                     }
+@@ -277,6 +311,8 @@ mod tests {
+             }
+         }
+         for source in [
++            "def add(a: int, b: int) -> int; a+b; end; add(1, add(2, 3))",
++            "def div(a: int, b: int) -> int; a//b; end; div(1, div(0, 3))",
+             "x=9223372036854775807\nx+=1\nx-=1\nx",
+             "x=0.25\nx+=0.5\nx+0.0",
+             "n=9223372036854775807\n[1,2,3].each { |v| n+=v }\nn-0",
+@@ -287,6 +323,50 @@ mod tests {
+         }
+     }
+
++    #[test]
++    fn nested_windows_keep_the_left_argument_and_charge_compilation() {
++        let engine = Engine::new();
++        let source = "def add(a: int, b: int) -> int; a+b; end; add(1, add(2, 3))";
++        let mut budget = crate::CompileBudget::new(&CallOptions::default());
++        let script = budget.compile(&engine, source).unwrap();
++        let program = &script.inner.code.program;
++        let add = program.names["add"];
++        let fun = &program.functions[add];
++        assert!(matches!(
++            fun.instructions(program).unwrap()[fun.proven.unwrap() as usize],
++            Op::Pair(0, Operator::Add, 0, 1)
++        ));
++        let calls = program.functions[0]
++            .instructions(program)
++            .unwrap()
++            .iter()
++            .filter_map(|op| {
++                if let Op::Call(id, 2, dst) = *op {
++                    assert_eq!(id as usize, add);
++                    Some(dst)
++                } else {
++                    None
++                }
++            })
++            .collect::<Vec<_>>();
++        assert_eq!(calls, [1, 0]);
++        let options = CallOptions {
++            limits: Limits {
++                memory_bytes: Some(budget.stats().peak_memory_bytes - 1),
++                ..Limits::default()
++            },
++            ..CallOptions::default()
++        };
++        assert_eq!(
++            engine
++                .compile_with_options(source, &options)
++                .err()
++                .unwrap()
++                .kind,
++            crate::ErrorKind::Memory
++        );
++    }
++
+     #[test]
+     fn numeric_unions_keep_general_operations() {
+         let script = Engine::new()
+diff --git a/src/bytecode.rs b/src/bytecode.rs
+index 2543757..13fe818 100644
+--- a/src/bytecode.rs
++++ b/src/bytecode.rs
+@@ -158,7 +158,18 @@ pub(crate) enum Op {
+     LoopGuard(bool),
+     Break(bool),
+     Next(bool),
+-    Call(u32, u32),
++    // Window offsets are relative to the frame, after any block arguments.
++    Read(u32, u32),
++    Literal(u32, u32),
++    Math(u32, Operator),
++    Accumulate(u32, u32),
++    // Two parameter registers, one result. The next two words keep the
++    // original logical instruction positions for charges and diagnostics.
++    Pair(u32, Operator, u32, u32),
++    Operand,
++    // First argument doubles as the return register. NO_SLOT is the
++    // variable-length argument area used by dynamic helpers.
++    Call(u32, u32, u32),
+     /// Calls script function `.0` with the `.1` arguments on top of the stack
+     /// and block `.2`, as a call with a block and plain arguments.
+     CallBlock(u32, u32, u32),
+@@ -613,6 +624,7 @@ impl Bits {
+ /// Reused generation buffers for one active function or nested block.
+ #[derive(Default)]
+ struct Instructions {
++    next: Option<u32>,
+     code: Vec<Op>,
+     locations: Vec<u32>,
+     plain_values: Bits,
+@@ -624,6 +636,7 @@ impl Instructions {
+     fn finish(&mut self, program: &mut Program, function: &mut Function) -> Result<()> {
+         debug_assert_eq!(self.code.len(), self.locations.len());
+         debug_assert_eq!(program.instructions.len(), program.locations.len());
++        self.next = None;
+         function.instructions = Span::append(&mut program.instructions, &mut self.code)?;
+         program.locations.append(&mut self.locations);
+         function.plain_values = Span::append(&mut program.bits, &mut self.plain_values.0)?;
+@@ -1819,6 +1832,49 @@ impl Compiler<'_> {
+         Ok(())
+     }
+     fn emit(&mut self, op: Op) -> usize {
++        // Allocate consecutive temporaries while descending the checked
++        // expression. A helper with a variable footprint owns its scratch
++        // until the enclosing expression or statement returns one value.
++        let op = if let Some(dst) = self.instructions.next {
++            let next = &mut self.instructions.next;
++            match op {
++                Op::Constant(k) => {
++                    *next = dst.checked_add(1);
++                    Op::Literal(dst, k)
++                }
++                Op::Load(slot) => {
++                    *next = dst.checked_add(1);
++                    Op::Read(dst, slot)
++                }
++                Op::LoadOptional(..) | Op::Shared(_) | Op::Nil | Op::Dup | Op::IterNext => {
++                    *next = dst.checked_add(1);
++                    op
++                }
++                Op::Pop
++                | Op::LoopTest
++                | Op::JumpFalse(_)
++                | Op::JumpTrue(_)
++                | Op::LoopStart { iterable: true, .. } => {
++                    *next = dst.checked_sub(1);
++                    op
++                }
++                Op::Declare(_)
++                | Op::RootCall(_, false)
++                | Op::Store(_)
++                | Op::Check(..)
++                | Op::Bypass(_)
++                | Op::BypassEnd(_)
++                | Op::LoopStart {
++                    iterable: false, ..
++                } => op,
++                _ => {
++                    *next = None;
++                    op
++                }
++            }
++        } else {
++            op
++        };
+         let extended = match op {
+             Op::Mutate(site, count) => Some(Extended::Mutate(site, count)),
+             Op::Shovel(site, last) => Some(Extended::Shovel(site, last)),
+@@ -2576,6 +2632,7 @@ impl<'a, 'x> Compiling<'a, 'x> {
+                 }
+             }
+             c.declare(&def.body)?;
++            c.instructions.next = (!c.program.file).then_some(0);
+         }
+         self.block(&def.body).await
+     }
+@@ -2603,7 +2660,9 @@ impl<'a, 'x> Compiling<'a, 'x> {
+             c.work.charge(1)?;
+             std::mem::replace(&mut c.offset, stmt.offset)
+         };
++        let dst = self.c().instructions.next;
+         let result = self.statement_at(stmt, expression).await;
++        self.c().instructions.next = dst.and_then(|d| d.checked_add(1));
+         self.c().offset = previous;
+         result
+     }
+@@ -3269,7 +3328,9 @@ impl<'a, 'x> Compiling<'a, 'x> {
+             c.work.charge(1)?;
+             std::mem::replace(&mut c.offset, e.offset)
+         };
++        let dst = self.c().instructions.next;
+         let result = self.expression(e).await;
++        self.c().instructions.next = dst.and_then(|d| d.checked_add(1));
+         self.c().offset = previous;
+         result
+     }
+@@ -4034,6 +4095,10 @@ impl<'a, 'x> Compiling<'a, 'x> {
+         {
+             *last = true;
+         }
++        {
++            let mut c = self.c();
++            c.instructions.next = (!c.program.file).then_some(0);
++        }
+         self.block(&block.body).await?;
+         let mut c = self.c();
+         let finish = c.emit(Op::Finish);
+diff --git a/src/vm/checked_tests.rs b/src/vm/checked_tests.rs
+index 24c9ab1..e026989 100644
+--- a/src/vm/checked_tests.rs
++++ b/src/vm/checked_tests.rs
+@@ -45,9 +45,12 @@ fn corrupt(script: Script, function: &str, edit: impl FnOnce(&mut [Op])) -> Scri
+ fn constant_out_of_range(code: &mut [Op]) {
+     let constant = code
+         .iter_mut()
+-        .find(|op| matches!(op, Op::Constant(_)))
++        .find(|op| matches!(op, Op::Constant(_) | Op::Literal(..)))
+         .unwrap();
+-    *constant = Op::Constant(u32::MAX);
++    *constant = match *constant {
++        Op::Literal(dst, _) => Op::Literal(dst, u32::MAX),
++        _ => Op::Constant(u32::MAX),
++    };
+ }
+
+ /// Points the first attached block past the function table.
+@@ -401,9 +404,9 @@ fn malformed_integer_literals_bypass_script_handlers() {
+         let script = corrupt(Engine::new().compile(&source).unwrap(), "run", |code| {
+             let constant = code
+                 .iter_mut()
+-                .find(|op| matches!(op, Op::Constant(_)))
++                .find(|op| matches!(op, Op::Constant(_) | Op::Literal(..)))
+                 .unwrap();
+-            let Op::Constant(index) = *constant else {
++            let (Op::Constant(index) | Op::Literal(_, index)) = *constant else {
+                 panic!("expected a constant");
+             };
+             *constant = Op::Integer(index, 10);
+diff --git a/src/vm/simple.rs b/src/vm/simple.rs
+index 2120986..84afc3c 100644
+--- a/src/vm/simple.rs
++++ b/src/vm/simple.rs
+@@ -45,7 +45,87 @@ pub(super) fn run(
+                 let value = copy(stack.top()?);
+                 push(ctx, stack, value)?;
+             }
+-            Op::Constant(n) => {
++            Op::Pair(dst, op, a, b) => {
++                let out = frame.register(dst)?;
++                if out != stack.data.len() {
++                    return Err(violation("wrong result register").into());
++                }
++                // Both are bound numeric parameters. Reserve at the same
++                // logical reads, even though neither value needs to move.
++                step(ctx, frame)?;
++                if out == stack.data.capacity() {
++                    stack.push(ctx, Value::nil())?;
++                    stack.pop()?;
++                }
++                step(ctx, frame)?;
++                if out + 1 == stack.data.capacity() {
++                    stack.data.push(Value::nil());
++                    let result = stack.push(ctx, Value::nil());
++                    stack.data.truncate(out);
++                    result?;
++                }
++                step(ctx, frame)?;
++                let param = |slot: u32| {
++                    storage
++                        .locals
++                        .at(frame.local_base() + slot as usize)?
++                        .as_ref()
++                        .ok_or(violation("numeric parameter missing"))
++                };
++                let (left, right) = (param(a)?, param(b)?);
++                let value = match ops::immediate(ctx, op, left, right)? {
++                    Some(value) => value,
++                    None => ops::binary(ctx, op.name(), copy(left), copy(right))?,
++                };
++                stack.data.push(value);
++            }
++            instruction @ (Op::Math(dst, _) | Op::Accumulate(dst, _)) => {
++                let (op, target) = if let Op::Accumulate(_, n) = instruction {
++                    let Some(slot) =
++                        local(ctx, outer, function, frame, storage, n as usize, shadowed)?
++                    else {
++                        return Ok(());
++                    };
++                    (Operator::Add, Some(slot))
++                } else {
++                    step(ctx, frame)?;
++                    let Op::Math(_, op) = instruction else {
++                        return Err(violation("expected math").into());
++                    };
++                    (op, None)
++                };
++                let start = frame.register(dst)?;
++                let end = stack.data.len();
++                let [left, right] = stack.span_mut(start, end)? else {
++                    return Err(violation("expected two numeric registers").into());
++                };
++                let result = match ops::immediate(ctx, op, left, right)? {
++                    Some(value) => value,
++                    None => {
++                        let (a, b) = (std::mem::take(left), std::mem::take(right));
++                        if let Some(slot) = target {
++                            let value = copy(add_local(ctx, storage, slot, a, b)?);
++                            *left = value;
++                            stack.data.truncate(start + 1);
++                            continue;
++                        }
++                        ops::binary(ctx, op.name(), a, b)?
++                    }
++                };
++                if let Some(slot) = target {
++                    storage.addresses.refresh(ctx, slot, &result, &[])?;
++                    store(storage, slot, copy(&result))?;
++                }
++                discard(std::mem::replace(left, result));
++                discard(std::mem::take(right));
++                stack.data.truncate(start + 1);
++            }
++            Op::Literal(_, n) | Op::Constant(n) => {
++                if let Op::Literal(dst, _) = *instructions.at(frame.ip)?
++                    && frame.register(dst)? != stack.data.len()
++                {
++                    return Err(violation("wrong literal register").into());
++                }
+                 step(ctx, frame)?;
+                 let value = program.constants.at(n as usize)?;
+                 let value = if matches!(
+@@ -64,7 +144,12 @@ pub(super) fn run(
+                 let value = shared(ctx, program, storage, slot as usize)?;
+                 push(ctx, stack, value)?;
+             }
+-            Op::Load(n) => {
++            Op::Read(_, n) | Op::Load(n) => {
++                if let Op::Read(dst, _) = *instructions.at(frame.ip)?
++                    && frame.register(dst)? != stack.data.len()
++                {
++                    return Err(violation("wrong input register").into());
++                }
+                 let Some(slot) = local(ctx, outer, function, frame, storage, n as usize, shadowed)?
+                 else {
+                     return Ok(());
+diff --git a/src/vm.rs b/src/vm.rs
+index cae0822..5782d8a 100644
+--- a/src/vm.rs
++++ b/src/vm.rs
+@@ -802,26 +802,24 @@ impl Run {
+                 return Err(error);
+             }
+             let instructions = function.instructions(program)?;
+-            let op = *instructions.at(frame.ip)?;
++            let op = match *instructions.at(frame.ip)? {
++                // The general name-resolution path handles shadowed reads
++                // and stores, exactly once and before charging them.
++                Op::Read(_, slot) => Op::Load(slot),
++                Op::Accumulate(_, slot) => Op::AddStore(slot, true),
++                op => op,
++            };
+             let frame = frames.at_mut(current)?;
+             frame.ip += 1;
+             // Returns, and calls without host bindings, need nothing from the
+             // prologue below.
+             match op {
+-                Op::Call(callee, count)
++                Op::Call(callee, count, dst)
+                     if ctx.options.globals.is_empty() && ctx.options.capabilities.is_empty() =>
+                 {
+                     ctx.charge(1)?;
+-                    let base = stack.data.len() - count as usize;
+-                    enter(
+-                        program,
+-                        ctx,
+-                        frames,
+-                        storage,
+-                        callee as usize,
+-                        stack.tail(base)?,
+-                        base,
+-                    )?;
++                    let base = frame.call_window(stack, dst, count)?;
++                    enter_window(program, ctx, frames, storage, callee as usize, stack, base)?;
+                     stack.data.truncate(base);
+                     continue;
+                 }
+@@ -945,7 +943,7 @@ impl Run {
+                 }
+                 op => op,
+             };
+-            if let Op::Call(_, count)
++            if let Op::Call(_, count, _)
+             | Op::CallBlock(_, count, _)
+             | Op::Host(_, count)
+             | Op::NonCallable(count) = op
+@@ -3146,8 +3144,16 @@ impl Run {
+                         handlers::loop_control(frames, storage, matches!(op, Op::Break(_)), value)?;
+                     return Ok(Event::Control(control));
+                 }
+-                Op::Call(function, n) => {
+-                    let base = stack.data.len() - n as usize;
++                Op::Pair(..)
++                | Op::Operand
++                | Op::Literal(..)
++                | Op::Read(..)
++                | Op::Accumulate(..)
++                | Op::Math(..) => {
++                    return Err(crate::checked::internal("invalid register dispatch"));
++                }
++                Op::Call(function, n, dst) => {
++                    let base = frame.call_window(stack, dst, n)?;
+                     enter(
+                         program,
+                         ctx,
+@@ -5410,6 +5416,57 @@ fn enter_auto(
+     enter(program, ctx, frames, storage, function, &[], base)
+ }
+
++// Move last-use arguments into the callee's local window. The caller's
++// lower temporaries stay live until the return writes at Frame::base.
++fn enter_window(
++    program: &Program,
++    ctx: &mut CallContext,
++    frames: &mut Buffer<Frame>,
++    storage: &mut Storage,
++    function: usize,
++    registers: &mut Buffer<Value>,
++    base: usize,
++) -> Result<()> {
++    let fun = program.functions.at(function)?;
++    let end = registers.data.len();
++    let Some(start) = fun.proven else {
++        return enter(
++            program,
++            ctx,
++            frames,
++            storage,
++            function,
++            registers.tail(base)?,
++            base,
++        );
++    };
++    ctx.charge(1)?;
++    if frames.data.len() >= ctx.options.limits.recursion {
++        return recursion_exceeded(ctx);
++    }
++    let args = registers.span_mut(base, end)?;
++    if args.len() != fun.parameter_count() {
++        return Err(call_arity_error(fun.params(program)?, args.len()));
++    }
++    let local_base = open_locals(ctx, storage, fun.locals as usize)?;
++    let pinned = programs::pin(ctx, storage, program.index)?;
++    let params = storage
++        .locals
++        .span_mut(local_base, local_base + args.len())?;
++    for (slot, arg) in params.iter_mut().zip(args) {
++        ctx.charge(1)?;
++        *slot = Some(std::mem::take(arg));
++    }
++    frames.push(
++        ctx,
++        Frame {
++            home: (function != 0 && !fun.initializer).then_some(narrow(frames.data.len())?),
++            ip: if fun.plain { 0 } else { start as usize },
++            ..Frame::new(pinned, storage, Some(function), base, local_base)?
++        },
++    )
++}
++
+ fn enter(
+     program: &Program,
+     ctx: &mut CallContext,
+@@ -5776,6 +5833,29 @@ fn open_locals(ctx: &mut CallContext, storage: &mut Storage, locals: usize) -> R
+ }
+
+ impl Frame {
++    fn register(&self, dst: u32) -> Access<usize> {
++        self.base()
++            .checked_add(self.block_args())
++            .and_then(|b| b.checked_add(dst as usize))
++            .ok_or(violation("register offset overflow"))
++    }
++
++    fn call_window(&self, registers: &Buffer<Value>, dst: u32, count: u32) -> Access<usize> {
++        let base = registers
++            .data
++            .len()
++            .checked_sub(count as usize)
++            .ok_or(violation("missing argument registers"))?;
++        if dst == NO_SLOT {
++            return Ok(base);
++        }
++        let start = self.register(dst)?;
++        if start != base {
++            return Err(violation("wrong argument window"));
++        }
++        Ok(start)
++    }
++
+     // The frame keeps its indexes in 32 bits to stay small; these widen them.
+
+     fn function(&self) -> Option<usize> {
