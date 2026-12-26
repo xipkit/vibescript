@@ -1,5 +1,5 @@
 use super::{
-    host_blocks::{BlockBoundary, HostControl, HostRequest, Started, abandoned},
+    host_blocks::{BlockBoundary, HostControl, HostRequest, abandoned},
     *,
 };
 use crate::{CallOptions, CancellationToken, Outcome, Script, budget::Charge};
@@ -181,7 +181,7 @@ impl<'a, E: Holder + 'a, L: Lane<E>> Backend for Invocation<'a, E, L> {
         execution.started();
         let work = Box::new(Work {
             execution,
-            scope: Scope::PendingBlock,
+            scope: Scope::Block(None),
             next: Next::StartBlock(block, args),
             charge,
         });
@@ -410,11 +410,8 @@ impl Drop for Lent<'_> {
 
 enum Scope {
     Call,
-    PendingBlock,
-    Block {
-        boundary: BlockBoundary,
-        args: Buffer<Value>,
-    },
+    // A queued block has no boundary until its first VM segment starts.
+    Block(Option<BlockBoundary>),
 }
 
 // Work already stores this state in accounted heap storage. Another box would
@@ -467,9 +464,8 @@ impl<E: Holder> Work<E> {
         };
         drop(charge);
         let result = match scope {
-            Scope::Call | Scope::PendingBlock => result,
-            Scope::Block { boundary, args } => {
-                drop(args);
+            Scope::Call | Scope::Block(None) => result,
+            Scope::Block(Some(boundary)) => {
                 let invocation = &mut *execution.owned().execution;
                 match invocation.run.as_mut() {
                     Some(run) => run.finish_block(&mut invocation.context, boundary, result),
@@ -976,42 +972,27 @@ impl Synchronous<'_> {
             .run
             .as_mut()
             .ok_or(violation("execution must have a run"))?;
-        let mut started = Started::new(&mut execution.context, run.block_boundary());
-        let arguments = match run.start_block(started.context(), block, args) {
-            Ok(arguments) => arguments,
-            Err(error) => return self.control.completed(started.finish(run, Err(error))),
-        };
-        let charge = match started
-            .context()
-            .reserve(size_of::<Parker>() + 2 * size_of::<usize>())
-        {
-            Ok(charge) => charge,
-            Err(error) => {
-                drop(arguments);
-                return self.control.completed(started.finish(run, Err(error)));
-            }
-        };
-        let parker = Arc::new(Parker {
-            thread: std::thread::current(),
-            ready: AtomicBool::new(false),
-            _charge: charge,
+        let mut started = run.guard_block(&mut execution.context);
+        let prepared = started.enter(run, block, args).and_then(|(ctx, _)| {
+            let charge = ctx.reserve(size_of::<Parker>() + 2 * size_of::<usize>())?;
+            let parker = Arc::new(Parker {
+                thread: std::thread::current(),
+                ready: AtomicBool::new(false),
+                _charge: charge,
+            });
+            let charge = ctx.reserve(size_of::<Work<Lent<'_>>>())?;
+            Ok((parker, charge))
         });
-        let charge = match started.context().reserve(size_of::<Work<Lent<'_>>>()) {
-            Ok(charge) => charge,
-            Err(error) => {
-                drop(arguments);
-                return self.control.completed(started.finish(run, Err(error)));
-            }
+        let (parker, charge) = match prepared {
+            Ok(resources) => resources,
+            Err(error) => return self.control.completed(started.finish(run, Err(error))),
         };
         let boundary = started.lend();
         let mut lent = Lent::new(self.execution);
         lent.started();
         let work = Box::new(Work {
             execution: lent,
-            scope: Scope::Block {
-                boundary,
-                args: arguments,
-            },
+            scope: Scope::Block(Some(boundary)),
             next: Next::Resume,
             charge,
         });
@@ -1062,13 +1043,11 @@ fn segment_step<E: Holder>(work: &mut Work<E>) -> Result<Segment> {
             let Some(run) = execution.run.as_mut() else {
                 return Err(violation("execution must have a run").into());
             };
-            let boundary = run.block_boundary();
-            work.scope = Scope::Block {
-                boundary,
-                args: Buffer::empty(),
+            let Scope::Block(slot) = &mut work.scope else {
+                return Err(crate::checked::internal("block requires a block scope"));
             };
-            let args = run.start_block(&mut execution.context, block, &args)?;
-            work.scope = Scope::Block { boundary, args };
+            let boundary = slot.insert(run.block_boundary());
+            run.start_block(&mut execution.context, boundary, block, &args)?;
         }
         Next::Host(request, control, result) => {
             let execution = &mut *work.execution.owned().execution;
@@ -1079,12 +1058,12 @@ fn segment_step<E: Holder>(work: &mut Work<E>) -> Result<Segment> {
         }
     }
     loop {
-        let boundary = match work.scope {
+        let boundary = match &work.scope {
             Scope::Call => None,
-            Scope::PendingBlock => {
+            Scope::Block(None) => {
                 return Err(crate::checked::internal("pending block was not prepared"));
             }
-            Scope::Block { boundary, .. } => Some(boundary.floor),
+            Scope::Block(Some(boundary)) => Some(boundary.floor),
         };
         let execution = &mut *work.execution.owned().execution;
         let Some(run) = execution.run.as_mut() else {
@@ -1212,7 +1191,7 @@ mod tests {
             .compile("def run -> int; 1; end")
             .unwrap();
         let mut pending = work(&script, Arc::new(|| {}));
-        pending.scope = Scope::PendingBlock;
+        pending.scope = Scope::Block(None);
         let Progress::Complete(mut completed) = segment(pending) else {
             panic!("an unprepared block must fail before asking the host")
         };
