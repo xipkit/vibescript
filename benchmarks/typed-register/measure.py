@@ -40,6 +40,8 @@ def check_timings(cases: list[dict], rows: list[dict], digests: dict[str, str], 
 
 def measure(args: argparse.Namespace) -> None:
     """Validate the cases, size each run from the pilot and record paired timings."""
+    if args.rounds < 1:
+        raise ValueError("rounds must be positive")
     cases = []
     groups = {}
     for suite in args.suites:
@@ -104,4 +106,7 @@ if __name__ == "__main__":
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--ms", type=int, default=5)
     parser.add_argument("--out", default="samples.json")
-    measure(parser.parse_args())
+    args = parser.parse_args()
+    if args.rounds < 1:
+        parser.error("rounds must be positive")
+    measure(args)
