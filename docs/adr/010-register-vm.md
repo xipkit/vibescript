@@ -2,10 +2,13 @@
 
 ## Status
 
-Proposed for review, 2026-12-22. VIBE-317, following VIBE-316.
-Flynn and Tron agree on the target. The implementation decision today is
-to **defer the rewrite**. The [experiment](../../benchmarks/typed-register/README.md)
-runs only in separate source exports.
+Updated 2026-12-26 after VIBE-334. The direct compiler missed the speed
+gate. [Results and recommendation](#direct-compiler-decision-2026-12-26-vibe-334)
+follow the original VIBE-317 proposal of 2026-12-22.
+The recommendation is to **keep the stack VM**. Both the original
+[tier](../../benchmarks/typed-register/README.md) and the
+[direct compiler](../../benchmarks/direct-register/README.md) run only in
+separate source exports.
 
 ## Decision
 
@@ -20,7 +23,7 @@ The tier wins when it can stay inside a numeric loop. Across 599 programs
 the geometric mean was 1.07× on arm64 and 1.09× on x86_64. It slowed site
 scripts in aggregate on both machines and missed the 3% regression gate
 even on a repeated, isolated operation. These measurements describe the
-tier. **We have no measured speedup for a direct register compiler.**
+tier. The direct compiler experiment below measures a different design.
 
 ## Why calls decide the architecture
 
@@ -149,6 +152,9 @@ cannot isolate the extra Rust compilation cost.
 
 ## Conditions for reconsideration
 
+VIBE-334 completed the first experiment below and missed its gate. The
+remaining conditions apply only if the decision is reopened.
+
 1. First measure an engine with real calls and no inlining. Profile steps
    and time by operation class, including collection and host work. Require
    a repeatable benefit on ordinary programs before funding a full rewrite.
@@ -172,3 +178,128 @@ cannot isolate the extra Rust compilation cost.
    differential fuzzing. Measure compile time, idle script size and peak
    memory again. Keep the oracle for one clean release and an agreed fuzz
    budget, then remove it. No permanent second engine.
+
+## Direct compiler decision, 2026-12-26 (VIBE-334)
+
+**Keep the stack VM. Recommend closing VIBE-318 through VIBE-321.** Judge
+VIBE-322 separately on memory saved by packing numeric arrays. Mauricio
+decides whether to fund further work. The [direct prototype](../../benchmarks/direct-register/README.md)
+met the tested safety gates but missed both speed thresholds. The required
+geometric mean was 1.15× with no individual case more than 3% slower on
+either native target.
+
+### What ran
+
+Two exports of `8cc9513b` selected the engine at build time. In the
+experiment the checked compiler assigns frame-relative registers directly
+and emits numeric operations and calls into one stream. A proven callee
+takes ownership of its arguments in a fresh local window. Return writes
+to the caller's first argument register. There is no inlining, replay,
+runtime translation, code generation for the host CPU or new unsafe Rust.
+
+This tests a partial lowering with tagged values. Dynamic binding, variable
+operand layouts, file scopes, collection operations, host calls, handlers
+and suspension still use shared instructions. All 599 programs and 26
+kernels ran. In a separate arm64 validation pass 566 of the 599 executed
+at least one register instruction, including 194 site scripts. The other
+33 used only shared operations. Results cannot predict the speed of a
+complete rewrite.
+
+### Safety before timing
+
+* A cursor per nested compiler buffer is bounded by syntax depth. The
+  compiler reserves suspended tasks by size. Each emitted instruction
+  still occupies 16 bytes, with no extra slots or cache. The two register
+  banks reuse the charged locals and operand buffers. Even a fused read of
+  two parameters checks both logical growth points and advances through
+  their source locations separately.
+* For all 39 `zz_quota` programs the stack and register releases produced
+  byte-identical outcomes, diagnostics, backtraces and counters. Each
+  target passed 55,914 step cutoffs, 351 recursion cutoffs (0–8) and
+  every byte from zero through peak (105,775 native, 129,199 WASI).
+  The axes were swept independently.
+* On both native machines, cancellation and deadlines stopped active loops,
+  calls and captured blocks with the expected error within the two-second
+  bound. The threaded interrupt test does not run on WASI.
+* All 625 validation rows matched the stack build on their respective
+  targets, including encoded results, steps, peak and retained memory.
+  Native runs used Detroit time. WASI used UTC. The two time-sensitive
+  site outputs also matched native when rerun in UTC.
+* On arm64, 977 library tests, 1,307 integration tests and all eight normal
+  golden suites passed. Of 233,906 raw engine records, only four explicitly
+  variable replay values differed. All 148,667 stable successful counter
+  triples matched. Both builds showed the same 23,060 replay quota
+  differences against historical recordings. No goldens changed.
+
+### Speed and cost
+
+[Paired release samples](../../benchmarks/direct-register/samples.json.gz)
+on Apple M4 macOS (Rust 1.98.1), Core Ultra 9 285H Linux CPU 3 (Rust
+1.100.1) and wasm32-wasip1 under Wasmtime 48.0.2 on the M4. Six rounds
+alternated executable order and rotated the cases with a 5 ms pilot target.
+Native launches varied environment padding. Each cell sums per-program
+median metered call times after warmup in milliseconds, stack → register.
+Speedup is stack time divided by register time. The gate weights programs
+equally and excludes the 26 isolated kernels.
+
+| Suite | arm64 | x86_64 | WASI |
+| --- | ---: | ---: | ---: |
+| 18 models | 602.67 → 690.65 (0.873×) | 963.29 → 973.07 (0.990×) | 1,066.13 → 1,103.83 (0.966×) |
+| 282 smaller programs | 680.42 → 710.85 (0.957×) | 1,279.16 → 1,146.70 (1.116×) | 1,286.58 → 1,302.01 (0.988×) |
+| 196 site scripts | 7.07 → 7.43 (0.952×) | 11.72 → 12.00 (0.977×) | 11.94 → 12.13 (0.985×) |
+| 103 core cases | 7.93 → 8.43 (0.941×) | 14.33 → 14.57 (0.983×) | 14.69 → 14.81 (0.991×) |
+| **599-program geometric mean** | **0.947×** | **1.044×** | **0.986×** |
+| Medians over 3% slower | 359 | 63 | 100 |
+
+Both hosts were shared. The x86_64 smaller-program timings varied sharply
+between rounds, including a large apparent improvement in compilation.
+Do not treat each flagged median as a confirmed regression. On x86_64
+`loop_float_compare` was over 3% slower in all six pairs (130.0 → 148.6 µs
+median). On arm64 `abundant_odd_numbers` was slower in all six pairs
+(10.73 → 13.82 µs). Six further macOS hardware-counter pairs over 20,000
+timed calls confirmed more work, 6.47 → 7.77 billion instructions retired
+per process including startup and warmup.
+
+**Site scripts still lose time.** Twelve further site-only rounds at a
+10 ms target measured 7.21 → 7.62 ms (0.947×) on arm64 and 12.09 → 12.29 ms
+(0.983×) on x86_64. Twenty native kernel rounds at 20 ms gave mixed call
+results. A loop making 10,000 real calls measured 0.967× / 1.235× and
+recursive Fibonacci 0.877× / 1.116× respectively. On the M4, retired
+instructions changed by −1.0% and +13.2% respectively in separate longer
+runs. WASI measured 1.021× and 0.962× in the six-round pass.
+
+| Cost, stack → register | arm64 | x86_64 | WASI |
+| --- | ---: | ---: | ---: |
+| Compile 599 scripts, sum of medians (ms) | 367.56 → 377.17 | 705.96 → 671.15 | 545.51 → 550.53 |
+| Unstripped release compare artifact (bytes) | 8,383,800 → 8,400,280 | 45,992,072 → 46,031,832 | 33,115,709 → 33,160,538 |
+| Median peak process RSS, three validation runs (MiB) | 82.58 → 81.52 | 66.29 → 65.51 | 76.16 → 76.50 |
+| Largest tracked call peak, identical (bytes) | 5,006,784 | 5,006,784 | 4,567,152 |
+
+RSS includes all 625 inputs and the harness, plus Wasmtime for WASI.
+The largest tracked peak was `program/feed_archive`. Warm timings exclude
+script compilation and Wasmtime startup.
+
+### Where the work went
+
+The separate dispatch probe counted 215,857 statically placed script
+calls in the smaller programs and 4,402 on the sites. The models executed
+none. The call instruction includes entry, while the body and return have
+their own attribution. The following percentages are **logical steps /
+instrumented elapsed time** for one validation pass per program. The probe
+reads the clock at dispatch boundaries and overweights short instructions.
+Use the uninstrumented samples above for speed.
+
+| Operation class | Models | Smaller | Sites | Core |
+| --- | ---: | ---: | ---: | ---: |
+| Register reads, literals and math | 25.0 / 21.6 | 13.3 / 16.1 | 32.7 / 27.3 | 26.0 / 29.7 |
+| Statically placed calls | 0 / 0 | 1.1 / 0.6 | 2.8 / 1.7 | 0.2 / 0.2 |
+| Other calls and returns | <0.1 / <0.1 | 12.7 / 9.9 | 2.9 / 5.1 | 11.2 / 8.4 |
+| Shared loads, stores and stack operations | 47.5 / 49.0 | 17.7 / 21.8 | 28.6 / 26.6 | 17.4 / 23.9 |
+| Collections, members and dynamic dispatch | 11.1 / 8.5 | 32.0 / 22.0 | 12.2 / 15.5 | 17.0 / 9.6 |
+| Host entry | 0 / 0 | 0.6 / 1.0 | 0 / 0 | <0.1 / 0.1 |
+| Other, including control flow and setup | 16.4 / 20.9 | 22.6 / 28.5 | 20.9 / 23.7 | 28.2 / 28.2 |
+
+The compiler reached ordinary calls, but their entry cost accounts for
+little of the measured work. Much of the movement between locals and
+temporaries remains. Paying for explicit window checks and preserving each
+charge did not deliver the broad gain needed to justify replacing the VM.

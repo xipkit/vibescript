@@ -1,0 +1,154 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index a2c2fec..6a575dd 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -84,6 +84,7 @@ pub mod tooling;
+ mod types;
+ pub mod typing;
+ mod value;
++mod profile;
+ mod vm;
+
+ #[doc(hidden)]
+diff --git a/src/profile.rs b/src/profile.rs
+new file mode 100644
+index 0000000..bca5096
+--- /dev/null
++++ b/src/profile.rs
+@@ -0,0 +1,67 @@
++//! Single-threaded compare/validate probe. Never linked into timed builds.
++#![forbid(unsafe_code)]
++use crate::{CallContext, bytecode::Op};
++use std::{cell::RefCell, time::Instant};
++
++const N: usize = 9;
++const HOST: usize = 7;
++struct Stats {
++    last: Instant,
++    steps: u64,
++    class: usize,
++    totals: [[u64; 3]; N],
++}
++thread_local! {
++    static CURRENT: RefCell<Stats> = RefCell::new(Stats {
++        last: Instant::now(), steps: 0, class: 8, totals: [[0; 3]; N],
++    });
++}
++
++fn mark(steps: u64, class: usize) {
++    CURRENT.with_borrow_mut(|s| {
++        let now = Instant::now();
++        let row = &mut s.totals[s.class];
++        row[0] += 1;
++        row[1] += steps - s.steps;
++        row[2] += now.duration_since(s.last).as_nanos() as u64;
++        s.class = class;
++        s.last = now;
++        s.steps = steps;
++    });
++}
++
++pub(crate) fn dispatch(ctx: &CallContext, op: Op) {
++    let group = match op {
++        Op::Read(..) | Op::Literal(..) => 0,
++        Op::Math(..) | Op::Accumulate(..) | Op::Pair(..) => 1,
++        Op::Call(_, _, dst) if dst != crate::bytecode::NO_SLOT => 2,
++        Op::Call(..) | Op::CallBlock(..) | Op::AutoCall(..) | Op::MethodOf(..)
++        | Op::Return | Op::Finish | Op::Yield(_) => 3,
++        Op::Load(..) | Op::LoadOptional(..) | Op::Declare(..) | Op::Store(..)
++        | Op::Constant(..) | Op::Shared(..) | Op::Pop | Op::Dup | Op::Nil => 4,
++        Op::Array(_) | Op::Hash(..) | Op::IterNext | Op::Index(..) | Op::IndexLiteral(_)
++        | Op::Shovel(..) | Op::Mutate(..) => 5,
++        Op::Direct(..) | Op::Method(..) | Op::Invoke(..) | Op::InvokeRoot(..) => 6,
++        Op::Host(..) | Op::HostValue(..) => HOST,
++        _ => 8,
++    };
++    mark(ctx.stats().steps, group);
++}
++
++pub(crate) fn host(ctx: &CallContext) {
++    mark(ctx.stats().steps, HOST);
++}
++
++pub(crate) fn start() {
++    CURRENT.with_borrow_mut(|s| {
++        s.totals = [[0; 3]; N];
++        s.class = 8;
++        s.steps = 0;
++        s.last = Instant::now();
++    });
++}
++
++pub(crate) fn finish(steps: u64) {
++    mark(steps, 8);
++    CURRENT.with_borrow(|s| eprintln!("{:?}", s.totals));
++}
+diff --git a/src/vm/capabilities.rs b/src/vm/capabilities.rs
+index 326221b..49e14d7 100644
+--- a/src/vm/capabilities.rs
++++ b/src/vm/capabilities.rs
+@@ -165,6 +165,7 @@ pub(super) fn call_on(
+     block: Option<Block>,
+     auto: bool,
+ ) -> Result<Call> {
++    crate::profile::host(ctx);
+     if auto
+         && method
+             .signature()
+@@ -204,6 +205,7 @@ pub(super) fn registered(
+     keywords: &[(Value, Value)],
+     block: Option<Block>,
+ ) -> Result<Call> {
++    crate::profile::host(ctx);
+     match host {
+         crate::capability::Registered::Callback(callback) => {
+             ctx.checkpoint()?;
+diff --git a/src/vm/execution.rs b/src/vm/execution.rs
+index 238909b..3c14481 100644
+--- a/src/vm/execution.rs
++++ b/src/vm/execution.rs
+@@ -56,6 +56,7 @@ impl Execution {
+         keywords: &[(String, Value)],
+         options: CallOptions,
+     ) -> Result<Outcome> {
++        crate::profile::start();
+         let mut execution = Self::open(script, options);
+         execution.start(script, name, args, keywords)?;
+         let result = execution
+@@ -63,7 +64,9 @@ impl Execution {
+             .as_mut()
+             .ok_or(violation("execution must have a run"))?
+             .run(&mut execution.context);
+-        execution.complete(result)
++        let outcome = execution.complete(result)?;
++        crate::profile::finish(outcome.stats.steps);
++        Ok(outcome)
+     }
+
+     #[inline]
+diff --git a/src/vm/simple.rs b/src/vm/simple.rs
+index 84afc3c..67a0abc 100644
+--- a/src/vm/simple.rs
++++ b/src/vm/simple.rs
+@@ -31,6 +31,7 @@ pub(super) fn run(
+         || !ctx.options.globals.is_empty()
+         || !ctx.options.capabilities.is_empty();
+     loop {
++        crate::profile::dispatch(ctx, *instructions.at(frame.ip)?);
+         match *instructions.at(frame.ip)? {
+             Op::Nil => {
+                 step(ctx, frame)?;
+diff --git a/src/vm.rs b/src/vm.rs
+index 5782d8a..a2628f3 100644
+--- a/src/vm.rs
++++ b/src/vm.rs
+@@ -802,6 +802,9 @@ impl Run {
+                 return Err(error);
+             }
+             let instructions = function.instructions(program)?;
++            if program.file {
++                crate::profile::dispatch(ctx, *instructions.at(frame.ip)?);
++            }
+             let op = match *instructions.at(frame.ip)? {
+                 // The general name-resolution path handles shadowed reads
+                 // and stores, exactly once and before charging them.
