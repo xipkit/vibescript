@@ -53,6 +53,14 @@ A block's arguments stay on the operand stack, below its own values, instead of 
 
 Class variable and internal environment writes copy the variable's name into a field key only when the variable is new.
 
+### Who drives a block
+
+For a builtin such as `[1, 2].map { |n| n + 1 }`, the VM drives the iteration. A `FrameCode::PooledIteration` frame uses a slot in the two-entry pool for common array and numeric iterators. A `FrameCode::Iteration` frame uses the iteration stack for deeper calls and for drivers such as hash and text iteration. On each yield the VM enters the block above the iterator frame. When the block returns, the driver consumes its value and decides whether to yield again. Nested iterators can therefore suspend and resume entirely within the VM.
+
+For a [host capability](capabilities.md), the callback decides when and how often to invoke its block through `HostCall::call_block` or `AsyncHostCall::call_block`. Each invocation saves the frame and handler depths in a `BlockBoundary` before importing arguments. The synchronous driver runs back to that frame depth. The async runner carries the boundary across suspensions, including when a synchronous callback lends it a block. Both keep the imported arguments charged until `Run::finish_block` releases them, snapshots the result or prepares the error, and restores the caller's state.
+
+`next` gives the callback a value and leaves it free to call the block again. A `break` ends the receiving call, and a nonlocal `return` exits the defining function. The VM keeps either transfer pending even if the callback ignores the control-flow error. Both drivers use the invocation's existing limits, cancellation token and deadline.
+
 ## Instance field slots
 
 Each class has a compiled slot layout (`Program::field_layouts`) covering typed instance variables, properties, getters, setters and instance parameters. `InstanceField`, `InstanceStore`, `InstanceAddress` and `BindField` carry slot numbers. Reads, writes and addressed collection updates use those slots directly; named types and setters retain their existing boundary checks.
