@@ -41,14 +41,18 @@ programs, so the limits are not what makes programs slow.
 
 ## Costs of single operations
 
-[cases.json](cases.json) isolates one operation per case. `items` is the number
-of repetitions in one call; divide by it. Subtract `loop-baseline`, or
-`member-baseline` for the `member-` cases, to remove the surrounding loop.
+[cases.json](cases.json) isolates one operation per case. For timings, divide
+`ns_per_call` by `items`, the number of repetitions in one call. Subtract
+`loop-baseline`, or `member-baseline` for the `member-` cases, to remove the
+surrounding loop.
 
 ```sh
 cargo build --release --locked --example compare
 target/release/examples/compare benchmarks/ordinary-programs/cases.json 0 timing
 ```
+
+The table shows results at `de3e259e`. For a new estimate,
+[measure retained bytes per item](#retained-bytes-per-item) on your checkout.
 
 | Case | ns per item | Case | Tracked bytes retained per item |
 | --- | ---: | --- | ---: |
@@ -75,6 +79,31 @@ Members the VM calls directly are much cheaper than those it looks up by name:
 
 These are medians of seven runs. `compile-kit` is a 21.6 KB kit of 150 small
 functions and takes about 4.5 ms to compile.
+
+### Retained bytes per item
+
+Run this from the repository root. In `validate` mode, `compare` reports
+`tracked_retained_bytes` for one call. Divide by the matching case's `items`
+in `cases.json`. For `retain-json`, `items` counts bytes of input text.
+
+```sh
+python3 - <<'PY'
+import json
+import subprocess
+from pathlib import Path
+
+cases = Path("benchmarks/ordinary-programs/cases.json")
+compare = ["cargo", "run", "--release", "--locked", "--example", "compare", "--"]
+output = subprocess.check_output([*compare, cases, "0", "validate"])
+rows = map(json.loads, output.splitlines())
+retained = {row["name"]: row["tracked_retained_bytes"] for row in rows}
+for case in json.loads(cases.read_bytes()):
+    name = case["name"]
+    if name.startswith("retain-"):
+        unit = "input byte" if name == "retain-json" else "item"
+        print(f"{name} {retained[name] / case['items']:.1f} bytes per {unit}")
+PY
+```
 
 ## Earlier findings
 
