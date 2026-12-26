@@ -78,10 +78,12 @@ impl HostControl {
     }
 }
 
-#[derive(Clone, Copy)]
+/// State retained from entry until a host-driven block finishes, including
+/// across suspensions. The argument reservation ends before result conversion.
 pub(super) struct BlockBoundary {
     pub floor: usize,
     handlers: usize,
+    args: Buffer<Value>,
 }
 
 struct Borrowed<'a> {
@@ -196,19 +198,23 @@ impl Run {
         }))
     }
 
+    /// Captures the unwind point before any fallible work on the block.
     pub(super) fn block_boundary(&self) -> BlockBoundary {
         BlockBoundary {
             floor: self.frames.data.len(),
             handlers: self.storage.handlers.data.len(),
+            args: Buffer::empty(),
         }
     }
 
+    /// Enters a host block and keeps its imported arguments on its boundary.
     pub(super) fn start_block(
         &mut self,
         ctx: &mut CallContext,
+        boundary: &mut BlockBoundary,
         block: Block,
         values: &[Value],
-    ) -> Result<Buffer<Value>> {
+    ) -> Result<()> {
         let mut args = Buffer::with_capacity(ctx, values.len())?;
         for value in values {
             let value = ctx.import(value)?;
@@ -232,26 +238,37 @@ impl Run {
         for value in &args.data {
             programs::imported(ctx, &mut self.storage, value)?;
         }
-        Ok(args)
+        boundary.args = args;
+        Ok(())
     }
 
     fn block(&mut self, ctx: &mut CallContext, block: Block, values: &[Value]) -> Result<Exit> {
-        let boundary = self.block_boundary();
-        let mut started = Started::new(ctx, boundary);
-        let result = (|| {
-            let ctx = started.context();
-            let _args = self.start_block(ctx, block, values)?;
-            self.until(ctx, Some(boundary.floor))
-        })();
+        let mut started = self.guard_block(ctx);
+        let result = started
+            .enter(self, block, values)
+            .and_then(|(ctx, floor)| self.until(ctx, Some(floor)));
         started.finish(self, result)
     }
 
+    /// Arms panic protection for a block borrowed by a synchronous host.
+    pub(super) fn guard_block<'a>(&self, context: &'a mut CallContext) -> Started<'a> {
+        Started {
+            guard: Guard {
+                context,
+                armed: true,
+            },
+            boundary: self.block_boundary(),
+        }
+    }
+
+    /// Releases the arguments, settles the result and unwinds to the caller.
     pub(super) fn finish_block(
         &mut self,
         ctx: &mut CallContext,
         boundary: BlockBoundary,
         result: Result<Exit>,
     ) -> Result<Exit> {
+        drop(boundary.args);
         // Preparing the block can fail before the run loop sees the error, and
         // so can the steps below; either way the callback gets it latched.
         let result = ctx.latch_internal(result);
@@ -301,28 +318,26 @@ impl Run {
 /// checkpoints, block calls and handlers all fail, and an error latched
 /// earlier, such as an exhausted quota, keeps priority.
 pub(super) struct Started<'a> {
-    context: &'a mut CallContext,
+    guard: Guard<'a>,
     boundary: BlockBoundary,
-    armed: bool,
 }
 
-impl<'a> Started<'a> {
-    pub fn new(context: &'a mut CallContext, boundary: BlockBoundary) -> Self {
-        Self {
-            context,
-            boundary,
-            armed: true,
-        }
-    }
-
-    pub fn context(&mut self) -> &mut CallContext {
-        self.context
+impl Started<'_> {
+    /// Enters the block and lends the driver its context and frame floor.
+    pub fn enter(
+        &mut self,
+        run: &mut Run,
+        block: Block,
+        values: &[Value],
+    ) -> Result<(&mut CallContext, usize)> {
+        run.start_block(self.guard.context, &mut self.boundary, block, values)?;
+        Ok((self.guard.context, self.boundary.floor))
     }
 
     /// Restores the run to the boundary and settles the block's result.
     pub fn finish(mut self, run: &mut Run, result: Result<Exit>) -> Result<Exit> {
-        let result = run.finish_block(self.context, self.boundary, result);
-        self.armed = false;
+        let result = run.finish_block(self.guard.context, self.boundary, result);
+        self.guard.armed = false;
         result
     }
 
@@ -330,12 +345,17 @@ impl<'a> Started<'a> {
     /// it is dropped early, returning the boundary it must finish at.
     #[cfg(feature = "tokio")]
     pub fn lend(mut self) -> BlockBoundary {
-        self.armed = false;
+        self.guard.armed = false;
         self.boundary
     }
 }
 
-impl Drop for Started<'_> {
+struct Guard<'a> {
+    context: &'a mut CallContext,
+    armed: bool,
+}
+
+impl Drop for Guard<'_> {
     fn drop(&mut self) {
         if self.armed {
             let _latched = self.context.latch_internal::<()>(Err(abandoned().into()));
