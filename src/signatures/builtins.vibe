@@ -116,8 +116,8 @@ def warn(*values: array<any>)
 module Base64
   # Decodes standard Base64 with required padding. Invalid input raises ArgumentError.
   def decode(text: string) -> string
-  # Encodes arbitrary bytes with standard padding and no line breaks.
-  def encode(bytes: string) -> string
+  # Encodes bytes with standard padding. A positive line_width inserts CRLF between lines.
+  def encode(bytes: string, *, line_width: int? = nil) -> string
   # Accepts URL-safe Base64 with or without complete padding. Invalid input raises ArgumentError.
   def urlsafe_decode(text: string) -> string
   # Encodes arbitrary bytes with - and _ instead of + and / and omits padding.
