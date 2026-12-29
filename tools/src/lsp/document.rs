@@ -363,10 +363,10 @@ impl Document {
         ))
     }
 
-    /// Completions at a position: the receiver's members after a `.`,
-    /// narrowed to its kind when a literal or an annotated parameter decides
-    /// it; otherwise keywords, builtins, the document's functions and the
-    /// enclosing function's parameters and locals.
+    /// After a `.`, offers a builtin namespace's members or the methods of a
+    /// value, narrowed when a literal or an annotated parameter decides its
+    /// kind. Elsewhere offers keywords, builtins, the document's functions
+    /// and the enclosing function's parameters and locals.
     pub fn completion(&self, position: Position) -> Vec<CompletionItem> {
         self.completion_items(i64::from(position.line), i64::from(position.character))
             .iter()
