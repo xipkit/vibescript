@@ -58,6 +58,12 @@ static GLOBALS: &[(&str, &[Function])] = &[
 
 #[rustfmt::skip]
 pub(crate) static MODULES: &[Module] = &[
+    Module { name: "Base64", members: &[
+        Member::Function(Function { name: "decode", vars: &[], params: &[Param { name: "text", kind: ParamKind::Positional, ty: Type::Name("string", &[]), optional: false }], block: None, result: Some(Type::Name("string", &[])) }),
+        Member::Function(Function { name: "encode", vars: &[], params: &[Param { name: "bytes", kind: ParamKind::Positional, ty: Type::Name("string", &[]), optional: false }], block: None, result: Some(Type::Name("string", &[])) }),
+        Member::Function(Function { name: "urlsafe_decode", vars: &[], params: &[Param { name: "text", kind: ParamKind::Positional, ty: Type::Name("string", &[]), optional: false }], block: None, result: Some(Type::Name("string", &[])) }),
+        Member::Function(Function { name: "urlsafe_encode", vars: &[], params: &[Param { name: "bytes", kind: ParamKind::Positional, ty: Type::Name("string", &[]), optional: false }], block: None, result: Some(Type::Name("string", &[])) }),
+    ] },
     Module { name: "Duration", members: &[
         Member::Function(Function { name: "build", vars: &[], params: &[Param { name: "weeks", kind: ParamKind::Keyword, ty: Type::Name("number", &[]), optional: true }, Param { name: "days", kind: ParamKind::Keyword, ty: Type::Name("number", &[]), optional: true }, Param { name: "hours", kind: ParamKind::Keyword, ty: Type::Name("number", &[]), optional: true }, Param { name: "minutes", kind: ParamKind::Keyword, ty: Type::Name("number", &[]), optional: true }, Param { name: "seconds", kind: ParamKind::Keyword, ty: Type::Name("number", &[]), optional: true }], block: None, result: Some(Type::Name("duration", &[])) }),
         Member::Function(Function { name: "parse", vars: &[], params: &[Param { name: "text", kind: ParamKind::Positional, ty: Type::Name("string", &[]), optional: false }], block: None, result: Some(Type::Name("duration", &[])) }),

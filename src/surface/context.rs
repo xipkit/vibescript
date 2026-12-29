@@ -405,10 +405,7 @@ impl<'a> Surface<'a> {
 
 /// The builtin namespaces a capitalized name can refer to.
 pub fn namespace_name(name: &str) -> bool {
-    matches!(
-        name,
-        "Time" | "Duration" | "JSON" | "Math" | "Regex" | "Regexp" | "Hash"
-    )
+    matches!(name, "Regexp" | "Hash") || builtins::module_index(name).is_some()
 }
 
 /// Whether a builtin namespace member can be called without arguments.

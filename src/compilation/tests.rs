@@ -422,7 +422,7 @@ fn compiled_builtin_namespaces_retain_sorted_unique_members_without_the_budget()
     let mut context = CallContext::new(CallOptions::default());
     let budget = context.identity();
     let program = crate::bytecode::compile(
-        "[Regex, Time, Duration, JSON, Math]",
+        "[Regex, Time, Duration, Base64, JSON, Math]",
         Vec::new(),
         &Meter::new(&mut context),
     )
@@ -437,6 +437,10 @@ fn compiled_builtin_namespaces_retain_sorted_unique_members_without_the_budget()
         ),
         ("Time", &["at", "local", "now", "parse", "utc"]),
         ("Duration", &["build", "parse"]),
+        (
+            "Base64",
+            &["decode", "encode", "urlsafe_decode", "urlsafe_encode"],
+        ),
         ("JSON", &["parse", "parse_as", "stringify"]),
         (
             "Math",

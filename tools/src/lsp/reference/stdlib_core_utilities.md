@@ -1116,6 +1116,18 @@ Global functions and namespaces available in every script. See
   returns its exports; both arguments are string literals. See
   [builtins.md](builtins.md#module-loading).
 
+### Base64
+
+- `Base64.encode(bytes: string) -> string` – standard Base64 with padding.
+- `Base64.decode(text: string) -> string` – the original bytes, requiring
+  complete padding.
+- `Base64.urlsafe_encode(bytes: string) -> string` – URL-safe Base64 without
+  padding.
+- `Base64.urlsafe_decode(text: string) -> string` – the original bytes,
+  accepting complete padding or none.
+
+Both decoders raise `ArgumentError` for invalid input, including whitespace.
+
 ### JSON
 
 - `JSON.parse(text: string) -> any` – the value the JSON text describes:

@@ -35,6 +35,36 @@ symbol = text.to_sym
 # [42, 3, 255, 5]
 ```
 
+## Base64
+
+Use `Base64` to carry binary data in text. Each method takes and returns a string. Decoding preserves every byte, including NUL and invalid UTF-8. All four methods return `""` for empty input.
+
+| Method | Alphabet | Padding |
+| --- | --- | --- |
+| `Base64.encode(bytes)` | Standard (`+`, `/`) | Adds `=` or `==` as needed |
+| `Base64.decode(text)` | Standard | Requires complete padding |
+| `Base64.urlsafe_encode(bytes)` | URL-safe (`-`, `_`) | Omits padding |
+| `Base64.urlsafe_decode(text)` | URL-safe | Accepts complete padding or none |
+
+```vibe run
+bytes = "\xfb\xff"
+assert Base64.encode(bytes) == "+/8="
+assert Base64.urlsafe_encode(bytes) == "-_8"
+assert Base64.urlsafe_decode("-_8=") == bytes
+assert Base64.urlsafe_decode("-_8") == bytes
+```
+
+Neither encoder wraps lines. Both decoders reject whitespace, characters outside their alphabet, misplaced or incomplete padding, impossible lengths and nonzero unused bits in the last symbol. For example, `Base64.urlsafe_decode("QQ=")` fails while `"QQ"` and `"QQ=="` both decode to `"A"`. An `ArgumentError` reports the zero-based byte offset of the problem, or the end of the string for missing padding.
+
+For a MIME attachment with wrapped lines, remove the line breaks from its Base64 text first.
+
+```vibe run
+wrapped = "aGVs\r\nbG8=\r\n"
+assert Base64.decode(wrapped.delete("\r\n")) == "hello"
+```
+
+The interpreter checks memory for the full result before conversion. It charges one step per 64 bytes of combined input and output, rounded up, and checks for interruption between chunks. A failed decode charges through the chunk containing the error and releases its buffer.
+
 ## Bounds and searching
 
 `clamp(min: string?, max: string?) -> string` compares byte strings and permits `nil` for an unbounded end. An inverted interval is an error. `between?(min: string, max: string) -> bool` includes both endpoints; it stops once the lower bound excludes the receiver.

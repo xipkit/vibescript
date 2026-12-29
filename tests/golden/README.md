@@ -188,6 +188,11 @@ The [differential tests](../../docs/checker-diff.md), extended to hosts, nested 
 
 ## Counter log
 
+- Add the `Base64` namespace (VIBE-338). The checker keeps a copy of each
+  builtin namespace name while checking required files. Against `63d4b3b9`,
+  peak memory rises by six bytes in 20 conformance and four compatibility
+  cases. Only those deltas are recorded. All 233,906 engine and parser cases
+  keep their stable outcomes, steps, retained bytes and prior counter offsets.
 - Store 15–22 byte strings and symbols in one allocation (VIBE-325).
   Against `8533ce55`, 20,500 stable cases use fewer peak bytes and 9,935
   retain fewer bytes. The first vector growth after a compact append raises
