@@ -439,6 +439,34 @@ fn member_names_are_the_signature_tables() {
 }
 
 #[test]
+fn builtin_namespace_receivers_respect_their_scope() {
+    for (source, expected) in [
+        ("JSON.probe", Some("JSON")),
+        ("JSON.probe\ndef broken(", Some("JSON")),
+        ("def f(JSON: string)\n  JSON.probe\nend", Some("string")),
+        ("def f(Time)\n  Time.probe\nend", None),
+        ("[1].map { |Math| Math.probe }", None),
+        ("begin\n  1\nrescue => JSON\n  JSON.probe\nend", None),
+        ("module JSON\nend\nJSON.probe", None),
+        ("Time.probe\nclass Time\nend", None),
+        ("enum JSON\n  Ok\nend\nJSON.probe", None),
+        (
+            "module M\n  module JSON\n  end\n  def self.f\n    JSON.probe\n  end\nend",
+            None,
+        ),
+        (
+            "module M\n  module JSON\n  end\nend\nJSON.probe",
+            Some("JSON"),
+        ),
+        ("data.JSON.probe", None),
+        ("Outer::JSON.probe", None),
+        (":JSON.probe", Some("symbol")),
+    ] {
+        assert_eq!(member_receiver(source, "probe"), expected, "{source}");
+    }
+}
+
+#[test]
 fn member_receivers_come_from_literals_and_annotations() {
     let probe = "vibesCompletionProbe__";
     for (source, expected) in [
