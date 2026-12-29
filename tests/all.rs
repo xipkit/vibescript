@@ -20,6 +20,8 @@ mod async_capability_receivers;
 mod asynchronous;
 #[path = "bare_calls.rs"]
 mod bare_calls;
+#[path = "base64.rs"]
+mod base64;
 #[path = "bindings.rs"]
 mod bindings;
 #[path = "blocks.rs"]

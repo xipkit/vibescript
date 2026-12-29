@@ -20,6 +20,7 @@ pub(crate) enum Builtin {
     MoneyCents,
     ToInt,
     ToFloat,
+    Base64(crate::base64::Method),
     JsonParse,
     JsonParseAs,
     JsonStringify,
@@ -59,13 +60,15 @@ pub(crate) enum Global {
     MoneyCents,
     ToInt,
     ToFloat,
+    Base64,
     Json,
     Math,
 }
 
 impl Global {
     /// Every global a script can reach by name, in name order.
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 22] = [
+        Self::Base64,
         Self::Duration,
         Self::Json,
         Self::Math,
@@ -104,6 +107,7 @@ impl Global {
             Self::MoneyCents => "money_cents",
             Self::ToInt => "to_int",
             Self::ToFloat => "to_float",
+            Self::Base64 => "Base64",
             Self::Json => "JSON",
             Self::Math => "Math",
         }
@@ -128,6 +132,7 @@ impl Global {
             "money_cents" => Some(Self::MoneyCents),
             "to_int" => Some(Self::ToInt),
             "to_float" => Some(Self::ToFloat),
+            "Base64" => Some(Self::Base64),
             "JSON" => Some(Self::Json),
             "Math" => Some(Self::Math),
             _ => None,
@@ -197,6 +202,13 @@ impl Global {
             Self::MoneyCents => return Value(Kind::Builtin(Builtin::MoneyCents)),
             Self::ToInt => return Value(Kind::Builtin(Builtin::ToInt)),
             Self::ToFloat => return Value(Kind::Builtin(Builtin::ToFloat)),
+            Self::Base64 => crate::base64::Method::ALL
+                .into_iter()
+                .map(|method| {
+                    let builtin = Base64(method);
+                    field(builtin.member_name(), Value(Kind::Builtin(builtin)))
+                })
+                .collect(),
             Self::Json => vec![
                 field("parse", Value(Kind::Builtin(JsonParse))),
                 field("parse_as", Value(Kind::Builtin(JsonParseAs))),
@@ -274,6 +286,7 @@ impl Builtin {
             Self::MoneyCents => "money_cents",
             Self::ToInt => "to_int",
             Self::ToFloat => "to_float",
+            Self::Base64(method) => method.name(),
             Self::JsonParse => "JSON.parse",
             Self::JsonParseAs => "JSON.parse_as",
             Self::JsonStringify => "JSON.stringify",
@@ -501,6 +514,13 @@ impl Builtin {
         ops::arity(args, 1)?;
         let value = args.at(0)?;
         match self {
+            Self::Base64(method) => match &value.0 {
+                Kind::Bytes(bytes) => method.call(ctx, bytes.data()),
+                _ => Err(Error::new(
+                    ErrorKind::Type,
+                    format!("{} expects a string", method.name()),
+                )),
+            },
             Self::ToInt => match &value.0 {
                 Kind::Int(_) | Kind::Big(_) => Ok(value.clone()),
                 Kind::Float(number) if number.trunc() != *number => Err(Error::new(

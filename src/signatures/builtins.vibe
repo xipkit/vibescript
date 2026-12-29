@@ -113,6 +113,17 @@ def uuid -> string
 
 def warn(*values: array<any>)
 
+module Base64
+  # Decodes standard Base64 with required padding. Invalid input raises ArgumentError.
+  def decode(text: string) -> string
+  # Encodes arbitrary bytes with standard padding and no line breaks.
+  def encode(bytes: string) -> string
+  # Accepts URL-safe Base64 with or without complete padding. Invalid input raises ArgumentError.
+  def urlsafe_decode(text: string) -> string
+  # Encodes arbitrary bytes with - and _ instead of + and / and omits padding.
+  def urlsafe_encode(bytes: string) -> string
+end
+
 module Duration
   # At least one part is required.
   def build(*, weeks: number = 0, days: number = 0, hours: number = 0, minutes: number = 0, seconds: number = 0) -> duration

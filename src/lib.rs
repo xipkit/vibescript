@@ -18,6 +18,7 @@ mod address;
 mod arguments;
 #[cfg(feature = "tokio")]
 pub mod asynchronous;
+mod base64;
 mod budget;
 mod builtin;
 mod bytecode;

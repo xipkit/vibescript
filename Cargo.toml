@@ -61,6 +61,7 @@ allocation-stats = []
 tokio = ["dep:tokio"]
 
 [dependencies]
+base64 = { version = "0.22.1", default-features = false }
 getrandom = "0.4"
 memchr = "2.8"
 tokio = { version = "1", features = ["rt", "sync", "time", "macros"], optional = true }

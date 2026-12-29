@@ -214,6 +214,8 @@ fn chosen(path: &str, param: &str) -> Option<Vec<&'static str>> {
         ("global.money_cents", "currency") => vec!["\"USD\""],
         ("global.to_int", "value") => vec!["2", "2.0", "\"42\""],
         ("global.to_float", "value") => vec!["2", "1.5", "\"1.5\""],
+        ("Base64.decode", "text") => vec!["\"+/8=\""],
+        ("Base64.urlsafe_decode", "text") => vec!["\"-_8\""],
         ("Duration.parse", "text") => vec!["\"PT1H30M\"", "\"1h30m\""],
         ("JSON.parse" | "JSON.parse_as", "text") => vec!["\"[1, 2]\""],
         ("JSON.parse_as", "schema") => vec!["array<int>"],

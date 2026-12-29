@@ -5150,6 +5150,7 @@ fn undefined(
         "proc",
         "lambda",
         "Proc",
+        "Base64",
         "JSON",
         "Regex",
         "Math",

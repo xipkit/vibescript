@@ -261,6 +261,40 @@ Duration.parse("1h30m").to_i                   # 5400
 Duration.parse("P2W").days                     # 14
 ```
 
+## Base64
+
+`Base64` converts between byte strings and standard or URL-safe Base64 text.
+All four methods return an empty string for empty input.
+
+### `Base64.encode(bytes: string) -> string`
+
+Encodes arbitrary bytes as standard Base64 with `=` padding as needed and
+no line breaks.
+
+### `Base64.decode(text: string) -> string`
+
+Decodes standard Base64 with complete padding. The result can contain
+any bytes, including invalid UTF-8. Invalid input, including whitespace,
+raises `ArgumentError` with a zero-based byte offset.
+
+### `Base64.urlsafe_encode(bytes: string) -> string`
+
+Encodes arbitrary bytes as URL-safe Base64 using `-` and `_` in place of
+`+` and `/`. Omits padding and line breaks.
+
+### `Base64.urlsafe_decode(text: string) -> string`
+
+Decodes URL-safe Base64 with complete padding or none. The result can
+contain any bytes. Invalid input, including whitespace, `+` and `/`, raises
+`ArgumentError` with a zero-based byte offset.
+
+```vibe run
+assert Base64.encode("hello") == "aGVsbG8="
+assert Base64.decode("aGVsbG8=") == "hello"
+assert Base64.urlsafe_encode("\xff") == "_w"
+assert Base64.urlsafe_decode("_w") == "\xff"
+```
+
 ## JSON
 
 `JSON` converts between JSON text and values. Parsing keeps member order and

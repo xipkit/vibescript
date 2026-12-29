@@ -376,6 +376,10 @@ fn invalid_builtin_calls_fail_before_later_effects_and_do_not_invoke_blocks() {
     engine.register("effect", |_, _| panic!("effect ran"));
     for (expression, code, text) in [
         ("to_float(:one)", "V0101", ":one"),
+        ("Base64.encode(:x)", "V0101", ":x"),
+        ("Base64.decode()", "V0301", "decode"),
+        ("Base64.urlsafe_encode(\"x\", pad: true)", "V0302", "pad:"),
+        ("Base64.urlsafe_decode(\"\") {effect()}", "V0305", "{effect"),
         ("Math.sqrt(9,x:1)", "V0302", "x:"),
         ("Math.sqrt(9,2)", "V0301", "sqrt"),
         ("Math.sqrt", "V0301", "sqrt"),
@@ -450,6 +454,7 @@ fn builtin_catalog_lists_the_names_scripts_reach() {
     assert_eq!(
         names,
         [
+            "Base64",
             "Duration",
             "JSON",
             "Math",
