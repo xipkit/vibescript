@@ -353,7 +353,7 @@ impl<M: super::recovery::Mode> Parsing<'_, M> {
             p.bump()?;
             p.line_breaks()?;
             let name = p.member_name()?;
-            p.note(|record| record.member(&name, &lhs));
+            p.record_member(&name, &lhs);
             // `M.X?` reads a namespace's member as `M::X?` does.
             let at = p.tokens.at(p.pos - 1)?.offset;
             let called = p.token() == &Token::P('(');

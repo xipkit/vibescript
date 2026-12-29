@@ -28,7 +28,7 @@ vim.lsp.start({
 | `textDocument/didOpen`, `didChange` | Analyze the full text and publish its diagnostics. Only the last change of a `didChange` counts, as full-text sync sends the whole document. |
 | `textDocument/didClose` | Forget the document and publish an empty diagnostics set. |
 | `textDocument/hover` | Documentation for the word at the position; see [hover](#hover). |
-| `textDocument/completion` | Member methods after a `.`, otherwise keywords, builtins, the document's functions and the enclosing function's parameters and locals. |
+| `textDocument/completion` | Namespace members or value methods after a `.`, otherwise keywords, builtins, the document's functions and the enclosing function's parameters and locals. |
 | `textDocument/signatureHelp` | Parameter hints for the call around the position on its line, and for a paren-less `assert`. |
 | `textDocument/definition` | The declaring line of a top-level function, class, module, method, module constant, enum or enum member in the same document. |
 | `textDocument/documentSymbol` | Functions, classes and modules with their methods, constants and nested modules, and enums with their members. |
@@ -55,7 +55,9 @@ The documentation text is the builtin reference in `tools/src/lsp/reference/`: t
 
 ### Completion
 
-After a `.` the server offers member methods. When the syntax decides the receiver's kind, the list narrows to that kind's members: a literal such as `"x".`, `[1].` or `{a: 1}.`, or a parameter annotated with one non-nullable builtin type, such as `s` in `def f(s: string)`. Anything else, including locals, calls, nullable or union annotations and class types, gets the union of every member, each labeled with the kinds that provide it. A dot inside a float literal such as `1.5` does not trigger member completion, but `1.` and `1.days` do. Items carry the member's documentation when only one kind documents it, and the signature table's receiver-qualified signatures, one per receiver and overload, such as `array<T>.fetch(index: int, default?: T, &block?: int -> T) -> T`.
+After a builtin namespace and a dot, the server offers that namespace's functions and constants with their signatures and documentation. For example, `JSON.` offers `parse`, `parse_as` and `stringify`. A local binding or a visible class, module or enum with the same name shadows the namespace.
+
+For values, the server offers member methods. It narrows the list to the receiver's kind for a literal such as `"x".`, `[1].` or `{a: 1}.`, or a parameter annotated with one non-nullable builtin type, such as `s` in `def f(s: string)`. Anything else, including locals, calls, nullable or union annotations and class types, gets the union of every member, each labeled with the kinds that provide it. A dot inside a float literal such as `1.5` does not trigger member completion, but `1.` and `1.days` do. Items carry the member's documentation when only one kind documents it, and the signature table's receiver-qualified signatures, one per receiver and overload, such as `array<T>.fetch(index: int, default?: T, &block?: int -> T) -> T`.
 
 Elsewhere the server offers keywords and builtins with their documentation, the document's top-level functions and aliases, and the parameters and locals of the top-level function around the cursor, with a rescue binding only inside its handler. These come from the last version of the document that compiled, re-anchored to the current lines, so they survive edits that do not parse. The index is built on the first completion request for each version, so the diagnostics path does not pay for it.
 

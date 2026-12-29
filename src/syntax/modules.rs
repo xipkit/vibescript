@@ -478,6 +478,7 @@ impl<M: super::recovery::Mode> Parsing<'_, M> {
             p.enter()?;
             let outer_locals = std::mem::take(&mut p.locals);
             let inner = p.namespace_entered(&name, at)?;
+            p.note(|record| record.enter_namespace(&name, offset));
             let outer_namespace = (
                 std::mem::replace(&mut p.namespace, inner),
                 std::mem::replace(&mut p.namespace_body, true),
@@ -710,6 +711,7 @@ impl<M: super::recovery::Mode> Parsing<'_, M> {
         p.nesting -= 1;
         p.expect_word("end")?;
         p.check_depth(class.depth, class.offset)?;
+        p.note(super::record::Record::leave_namespace);
         p.locals = outer_locals;
         (p.namespace, p.namespace_body) = outer_namespace;
         p.declared_it = outer_it;

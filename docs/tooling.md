@@ -41,7 +41,7 @@ assert_eq!((found[0].position.line, found[0].position.column), (4, 5));
 
 ## Member receivers
 
-`member_receiver(source, name)` classifies the receiver of the first member access called `name`. An editor that wants completions after `value.` can splice a name no script uses at the cursor, so an incomplete line still parses as a member access, and ask for the receiver kind. Literals decide their kind, and so does a parameter of the enclosing function annotated with one non-nullable builtin type. Locals, calls, nullable and union annotations, named types and accesses inside string interpolation report `None`. A syntax error after the access does not matter; one before it does.
+`member_receiver(source, name)` classifies the receiver of the first member access called `name`. An editor that wants completions after `value.` can splice a name no script uses at the cursor, so an incomplete line still parses as a member access, and ask for the receiver kind. An unshadowed builtin namespace reports its name, such as `JSON` in `JSON.parse(text)`. Literals decide their kind, and so does a parameter of the enclosing function annotated with one non-nullable builtin type. Locals, calls, nullable and union annotations, named types and accesses inside string interpolation report `None`. A syntax error after the access does not matter; one before it does.
 
 ## Tokens
 
