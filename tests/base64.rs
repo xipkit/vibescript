@@ -7,6 +7,9 @@ fn codec() -> Script {
 def encode(data: string) -> string
   Base64.encode(data)
 end
+def wrap(data: string, width: int?) -> string
+  Base64.encode(data, line_width: width)
+end
 def decode(text: string) -> string
   Base64.decode(text)
 end
@@ -52,6 +55,62 @@ fn standard_and_urlsafe_vectors() {
                 "{name}: {input:?}"
             );
         }
+    }
+}
+
+#[test]
+fn standard_encoding_wraps_only_between_lines() {
+    let script = codec();
+    let line = "Zm9v".repeat(19);
+    for (input, width, expected) in [
+        (String::new(), 76, String::new()),
+        ("fo".into(), 76, "Zm8=".into()),
+        ("foo".repeat(19), 76, line.clone()),
+        ("foo".repeat(38), 76, format!("{line}\r\n{line}")),
+        (
+            "foo".repeat(38) + "f",
+            76,
+            format!("{line}\r\n{line}\r\nZg=="),
+        ),
+        ("f".into(), 3, "Zg=\r\n=".into()),
+        ("f".into(), 1, "Z\r\ng\r\n=\r\n=".into()),
+    ] {
+        let result = script
+            .call(
+                "wrap",
+                &[Value::bytes(input), Value::int(width)],
+                CallOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(result.value.as_bytes().unwrap(), expected.as_bytes());
+    }
+}
+
+#[test]
+fn nil_and_oversized_widths_leave_standard_encoding_unwrapped() {
+    Engine::new()
+        .compile(
+            r#"
+data = "foo" * 38
+assert Base64.encode(data, line_width: nil) == Base64.encode(data)
+assert Base64.encode(data, line_width: 9223372036854775808) == Base64.encode(data)
+"#,
+        )
+        .unwrap()
+        .run(CallOptions::default())
+        .unwrap();
+}
+
+#[test]
+fn nonpositive_widths_are_argument_errors_even_for_empty_input() {
+    for width in ["0", "-1", "-9223372036854775809"] {
+        let error = Engine::new()
+            .compile(&format!(r#"Base64.encode("", line_width: {width})"#))
+            .unwrap()
+            .run(CallOptions::default())
+            .unwrap_err();
+        assert_eq!(error.class(), Some(ErrorClass::Argument));
+        assert_eq!(error.message, "Base64.encode line_width must be positive");
     }
 }
 
@@ -104,6 +163,43 @@ fn check_error(script: &Script, method: &str, input: &[u8], offset: usize) {
     );
 }
 
+fn xip_limits() -> CallOptions {
+    CallOptions {
+        limits: Limits {
+            steps: Some(1_000_000),
+            memory_bytes: Some(4 << 20),
+            ..Limits::default()
+        },
+        ..CallOptions::default()
+    }
+}
+
+#[test]
+fn wrapped_attachment_fits_in_a_urlsafe_json_payload_under_xip_limits() {
+    use ::base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+
+    let script = Engine::new()
+        .compile(
+            r#"
+def payload(data: string) -> string
+  body = Base64.encode(data, line_width: 76)
+  JSON.stringify({raw: Base64.urlsafe_encode(body)})
+end
+"#,
+        )
+        .unwrap();
+    let input = Value::bytes(b"\xff\x00\xfe".repeat(19 * 9200 + 1));
+    let result = script.call("payload", &[input], xip_limits()).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(result.value.as_bytes().unwrap()).unwrap();
+    let expected = ("/wD+".repeat(19) + "\r\n").repeat(9200) + "/wD+";
+    let mut decoded = vec![0; expected.len()];
+    let written = URL_SAFE_NO_PAD
+        .decode_slice(json["raw"].as_str().unwrap(), &mut decoded)
+        .unwrap();
+    assert_eq!(written, expected.len());
+    assert_eq!(decoded, expected.as_bytes());
+}
+
 #[test]
 fn binary_attachment_round_trips_through_both_encodings_under_xip_limits() {
     let script = Engine::new()
@@ -117,18 +213,10 @@ end
 "#,
         )
         .unwrap();
-    let options = CallOptions {
-        limits: Limits {
-            steps: Some(1_000_000),
-            memory_bytes: Some(4 << 20),
-            ..Limits::default()
-        },
-        ..CallOptions::default()
-    };
     let bytes = (0..=255).cycle().take(512 * 1024 + 1).collect::<Vec<u8>>();
     let input = Value::bytes(bytes);
     let result = script
-        .call("round_trip", std::slice::from_ref(&input), options)
+        .call("round_trip", std::slice::from_ref(&input), xip_limits())
         .unwrap();
     assert_eq!(result.value.as_bytes(), input.as_bytes());
 }
