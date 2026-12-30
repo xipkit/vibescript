@@ -116,6 +116,85 @@ fn signature_help_for_builtins() {
 }
 
 #[test]
+fn builtin_keyword_separators_are_only_in_the_signature() {
+    let result = help("Time.now(in: \"UTC\")", 0, 12);
+    let signature = &result["signatures"][0];
+    assert_eq!(signature["label"], "Time.now(*, in: string? = nil) -> time");
+    assert_eq!(
+        signature["parameters"],
+        json!([{"label": "in: string? = nil"}])
+    );
+    assert_eq!(result["activeParameter"], 0);
+
+    let result = help("format(\"%s\", \"hi\")", 0, 13);
+    assert_eq!(
+        result["signatures"][0]["parameters"][1]["label"],
+        "*values: array<any>"
+    );
+    assert_eq!(result["activeParameter"], 1);
+}
+
+#[test]
+fn signature_help_follows_the_current_keyword() {
+    for (source, index, label) in [
+        (
+            "Time.parse(\"2026-01-01\", in:| \"UTC\")",
+            2,
+            "in: string? = nil",
+        ),
+        ("Time.local(2026, in: \"U|TC\")", 7, "in: string? = nil"),
+        (
+            "Duration.build(seconds: 5, hours:| 2)",
+            2,
+            "hours: number = 0",
+        ),
+        (
+            "Duration.build(minutes: [1, 2|].sum)",
+            3,
+            "minutes: number = 0",
+        ),
+        ("Duration.build(seconds: |", 4, "seconds: number = 0"),
+        (
+            "Time.parse(\"🌞, in:\", \"in:|\")",
+            1,
+            "layout: string? = nil",
+        ),
+    ] {
+        let (before, after) = source.split_once('|').unwrap();
+        let cursor = text::to_i64(before.encode_utf16().count());
+        let result = help(&format!("{before}{after}"), 0, cursor);
+        assert_eq!(result["activeParameter"], index, "{source}");
+        assert_eq!(
+            result["signatures"][0]["parameters"][index]["label"], label,
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn user_keywords_match_by_name_after_omitted_arguments() {
+    let source = r#"def configure(path: string = "/", *, port: int = 8080, **opts: hash<string, string>)
+  path
+end
+configure(port: 80)
+configure(mode: "fast")
+"#;
+    let port = help(source, 3, 15);
+    assert_eq!(port["activeParameter"], 1);
+    assert_eq!(
+        port["signatures"][0]["parameters"][1]["label"],
+        "port: int = …"
+    );
+
+    let mode = help(source, 4, 15);
+    assert_eq!(mode["activeParameter"], 2);
+    assert_eq!(
+        mode["signatures"][0]["parameters"][2]["label"],
+        "**opts: hash<string, string>"
+    );
+}
+
+#[test]
 fn signature_help_outside_a_call_returns_an_explicit_null() {
     let mut server = server();
     let uri = "file:///tmp/signo.vibe";
@@ -162,7 +241,7 @@ fn enclosing_calls_skip_nested_structure_strings_and_comments() {
         let got = enclosing_call(&catalog, &text::split_lines(source), 0, character);
         let got = got
             .as_ref()
-            .map(|(callee, param)| (callee.as_str(), *param));
+            .map(|(callee, argument)| (callee.as_str(), argument.index));
         assert_eq!(got, want, "{source}");
     }
 }
@@ -179,7 +258,7 @@ fn parenless_calls_count_top_level_commas() {
         let got = parenless_call(&text::split_lines(source), 0, character);
         let got = got
             .as_ref()
-            .map(|(callee, param)| (callee.as_str(), *param));
+            .map(|(callee, argument)| (callee.as_str(), argument.index));
         assert_eq!(got, want, "{source}");
     }
 }
