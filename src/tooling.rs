@@ -286,13 +286,15 @@ pub fn unreachable(source: &str) -> Result<Vec<Unreachable>> {
 /// syntax alone decides it.
 ///
 /// A literal receiver decides its kind, as does a parameter of the enclosing
-/// function annotated with one non-nullable builtin type. Kinds are named as by
-/// [`member_names`]. Any other receiver reports `None`, as does a source whose
+/// function annotated with one non-nullable builtin type. These kinds are named
+/// as by [`member_names`]. An unshadowed builtin namespace reports its own name.
+/// Any other receiver reports `None`, as does a source whose
 /// syntax fails before the access; an error after it does not matter. Accesses
 /// inside string interpolation are not considered.
 ///
 /// ```
 /// use vibescript::tooling::member_receiver;
+/// assert_eq!(member_receiver("JSON.probe", "probe"), Some("JSON"));
 /// assert_eq!(member_receiver("def f(s: string)\n  s.probe\nend", "probe"), Some("string"));
 /// assert_eq!(member_receiver("x = [1].probe\ndef broken(", "probe"), Some("array"));
 /// assert_eq!(member_receiver("def f(s: string?)\n  s.probe\nend", "probe"), None);
@@ -303,7 +305,7 @@ pub fn member_receiver(source: &str, name: &str) -> Option<&'static str> {
     if parsed.is_err_and(|error| error.message == crate::syntax::TOO_DEEP) {
         return None;
     }
-    record.probe?.receiver?
+    record.probe?.receiver()
 }
 
 #[cfg(test)]

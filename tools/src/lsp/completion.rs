@@ -1,4 +1,4 @@
-//! Context-aware completion: member methods after a `.` receiver, otherwise
+//! Context-aware completion: namespace members or methods after a `.`, otherwise
 //! keywords, builtins, the document's functions and the enclosing function's
 //! parameters and locals.
 
@@ -39,23 +39,47 @@ pub(crate) fn static_entries(catalog: &Catalog) -> Entries {
     labels
         .into_iter()
         .map(|label| {
-            let mut entry = item(label, CompletionKind::Function, "builtin");
-            if keywords.contains(&label) {
-                entry.kind = CompletionKind::Keyword;
-                entry.detail = "keyword".to_owned();
-                entry.documentation = keyword_doc(label).map(|doc| format!("`{label}`\n\n{doc}"));
+            let (kind, detail, documentation) = if keywords.contains(&label) {
+                let doc = keyword_doc(label).map(|doc| format!("`{label}`\n\n{doc}"));
+                (CompletionKind::Keyword, "keyword", doc)
             } else if catalog.is_namespace(label) {
-                entry.kind = CompletionKind::Module;
-                entry.detail = "namespace".to_owned();
-                entry.documentation = Some(namespace_doc(catalog, label));
-            } else if let Some(doc) = builtin_docs().get(label) {
-                entry.documentation = Some(doc.markdown.clone());
-                entry.detail = doc.signature.replace('`', "");
-            } else if !catalog.is_function(label) {
-                entry.kind = CompletionKind::Constant;
-            }
-            entry.documentation = entry.documentation.filter(|doc| !doc.is_empty());
+                (
+                    CompletionKind::Module,
+                    "namespace",
+                    Some(namespace_doc(catalog, label)),
+                )
+            } else {
+                return builtin_entry(catalog, label, label);
+            };
+            let mut entry = item(label, kind, detail);
+            entry.documentation = documentation.filter(|doc| !doc.is_empty());
             Arc::new(entry)
+        })
+        .collect()
+}
+
+fn builtin_entry(catalog: &Catalog, name: &str, label: &str) -> Arc<CompletionItem> {
+    let kind = if catalog.is_function(name) {
+        CompletionKind::Function
+    } else {
+        CompletionKind::Constant
+    };
+    let mut entry = item(label, kind, "builtin");
+    if let Some(doc) = builtin_docs().get(name) {
+        entry.detail = doc.signature.replace('`', "");
+        entry.documentation = Some(doc.markdown.clone());
+    }
+    Arc::new(entry)
+}
+
+fn namespace_entries(catalog: &Catalog, namespace: &str) -> Entries {
+    let prefix = format!("{namespace}.");
+    catalog
+        .documented_names
+        .iter()
+        .filter_map(|name| {
+            let label = name.strip_prefix(&prefix)?;
+            Some(builtin_entry(catalog, name, label))
         })
         .collect()
 }
@@ -187,9 +211,18 @@ fn digits(chars: &[char], mut index: usize) -> usize {
     index
 }
 
-/// A name no script writes, spliced over the partial member name at the
-/// cursor so the receiver parses the same way wherever the cursor sits.
-pub(crate) const PROBE: &str = "vibesCompletionProbe__";
+/// The parser finds the first matching access. Extend the probe past any
+/// spelling already present in the document.
+fn probe_name(source: &str) -> String {
+    const PREFIX: &str = "vibesCompletionProbe";
+    let longest = source
+        .split(PREFIX)
+        .skip(1)
+        .map(|rest| rest.bytes().take_while(|&byte| byte == b'_').count())
+        .max()
+        .unwrap_or(0);
+    format!("{PREFIX}{}", "_".repeat(longest + 1))
+}
 
 /// The members of the receiver at the cursor, or `None` when its kind is not
 /// decidable from syntax and every member must be offered.
@@ -199,27 +232,41 @@ pub(crate) fn narrowed_entries<S: AsRef<str>>(
     line: i64,
     character: i64,
 ) -> Option<Entries> {
-    let probed = splice_probe(source, lines, line, character)?;
-    let receiver = tooling::member_receiver(&probed, PROBE)?;
-    receiver_entries(receiver)
+    let name = probe_name(source);
+    let (probed, at_end) = splice_probe(source, lines, line, character, &name)?;
+    let receiver = tooling::member_receiver(&probed, &name)?;
+    if catalog().is_namespace(receiver) {
+        Some(namespace_entries(catalog(), receiver))
+    } else if at_end {
+        receiver_entries(receiver)
+    } else {
+        // Value completion keeps the full method list inside an existing name.
+        None
+    }
 }
 
+/// Replaces the entire member and reports whether the cursor ended it.
 fn splice_probe<S: AsRef<str>>(
     source: &str,
     lines: &[S],
     line: i64,
     character: i64,
-) -> Option<String> {
+    name: &str,
+) -> Option<(String, bool)> {
     let index = usize::try_from(line).ok()?;
     let text = lines.get(index)?.as_ref();
     let chars: Vec<char> = text.chars().collect();
-    let end = character_index(text, character).min(chars.len());
-    let mut start = end;
+    let cursor = character_index(text, character).min(chars.len());
+    let mut start = cursor;
     while start > 0 && chars.get(start - 1).is_some_and(|c| word_char(*c)) {
         start -= 1;
     }
     if start == 0 || chars.get(start - 1) != Some(&'.') {
         return None;
+    }
+    let mut end = cursor;
+    while chars.get(end).is_some_and(|c| word_char(*c)) {
+        end += 1;
     }
     let mut source_lines: Vec<&str> = source.split('\n').collect();
     if index >= source_lines.len() {
@@ -228,11 +275,12 @@ fn splice_probe<S: AsRef<str>>(
     let spliced: String = chars
         .get(..start)?
         .iter()
-        .chain(PROBE.chars().collect::<Vec<_>>().iter())
-        .chain(chars.get(end..)?.iter())
+        .copied()
+        .chain(name.chars())
+        .chain(chars.get(end..)?.iter().copied())
         .collect();
     *source_lines.get_mut(index)? = &spliced;
-    Some(source_lines.join("\n"))
+    Some((source_lines.join("\n"), cursor == end))
 }
 
 /// The script-local completion index: the document's functions, and per

@@ -5,7 +5,8 @@
 //! syntax-depth guards.
 
 use super::{Call, Declarations, Expr, Node, Parameter, Parsed, Parsing, parser};
-use crate::{Result, compilation::TypeKind, types::Scalar, value::Kind};
+use crate::{Result, compilation::TypeKind, signatures::builtins, types::Scalar, value::Kind};
+use std::collections::HashSet;
 
 /// What one top-level statement declares, by index into the parsed declarations.
 #[derive(Debug)]
@@ -36,11 +37,32 @@ pub(crate) struct ClassAlias {
 /// A member access whose receiver the caller wants classified.
 #[derive(Debug, Default)]
 pub(crate) struct Probe {
-    pub name: String,
+    name: String,
     /// Declared parameter kinds of the functions whose bodies are being parsed.
-    pub params: Vec<Vec<(String, Option<&'static str>)>>,
+    params: Vec<Vec<(String, Option<&'static str>)>>,
     /// The first matching access's receiver kind, once one has been parsed.
-    pub receiver: Option<Option<&'static str>>,
+    receiver: Option<Option<&'static str>>,
+    /// Enclosing class and module offsets, while parsing and at the access.
+    owners: Vec<u32>,
+    receiver_owners: Vec<u32>,
+    /// Declarations that shadow a builtin namespace, by owner (None at top level).
+    shadowed: HashSet<(Option<u32>, &'static str)>,
+}
+
+fn builtin_namespace(name: &str) -> Option<&'static str> {
+    builtins::MODULES
+        .get(builtins::module_index(name)?)
+        .map(|module| module.name)
+}
+
+impl Probe {
+    /// A class, module or enum can shadow a namespace even when declared later.
+    pub(crate) fn receiver(&self) -> Option<&'static str> {
+        let kind = self.receiver??;
+        let mut scopes =
+            std::iter::once(None).chain(self.receiver_owners.iter().copied().map(Some));
+        (!scopes.any(|scope| self.shadowed.contains(&(scope, kind)))).then_some(kind)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -72,16 +94,55 @@ impl Record {
         }
     }
 
-    /// Classifies the receiver of the first member access named like the probe.
-    pub(super) fn member(&mut self, name: &str, receiver: &Expr) {
-        let Some(probe) = &mut self.probe else {
+    /// Records a class, module or enum with the same name as a builtin.
+    pub(super) fn declare_namespace(&mut self, name: &str) {
+        if let Some(probe) = &mut self.probe
+            && let Some(name) = builtin_namespace(name)
+        {
+            probe.shadowed.insert((probe.owners.last().copied(), name));
+        }
+    }
+
+    /// Opens the scope of a class or module and its nested declarations.
+    pub(super) fn enter_namespace(&mut self, name: &str, offset: u32) {
+        self.declare_namespace(name);
+        if let Some(probe) = &mut self.probe {
+            probe.owners.push(offset);
+        }
+    }
+
+    /// Restores the enclosing scope after a class or module body.
+    pub(super) fn leave_namespace(&mut self) {
+        if let Some(probe) = &mut self.probe {
+            probe.owners.pop();
+        }
+    }
+}
+
+impl super::Parser<'_> {
+    /// Classifies the receiver while block, rescue and local bindings are in scope.
+    pub(super) fn record_member(&mut self, name: &str, receiver: &Expr) {
+        let Some(probe) = self
+            .record
+            .as_mut()
+            .and_then(|record| record.probe.as_mut())
+        else {
             return;
         };
         if probe.receiver.is_some() || probe.name != name {
             return;
         }
         let params = probe.params.last().map(Vec::as_slice).unwrap_or_default();
-        probe.receiver = Some(receiver_kind(receiver, params));
+        let kind = if let Node::Var(name) = &receiver.node
+            && let Some(namespace) = builtin_namespace(name)
+            && matches!(self.locals.contains(self.work, name), Ok(false))
+        {
+            probe.receiver_owners.clone_from(&probe.owners);
+            Some(namespace)
+        } else {
+            receiver_kind(receiver, params)
+        };
+        probe.receiver = Some(kind);
     }
 }
 

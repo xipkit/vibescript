@@ -1118,7 +1118,9 @@ Global functions and namespaces available in every script. See
 
 ### Base64
 
-- `Base64.encode(bytes: string) -> string` – standard Base64 with padding.
+- `Base64.encode(bytes: string, *, line_width: int? = nil) -> string` – standard
+  Base64 with padding. A positive width inserts CRLF between lines. Use
+  `line_width: 76` for MIME or omit it for one line.
 - `Base64.decode(text: string) -> string` – the original bytes, requiring
   complete padding.
 - `Base64.urlsafe_encode(bytes: string) -> string` – URL-safe Base64 without

@@ -377,6 +377,13 @@ fn invalid_builtin_calls_fail_before_later_effects_and_do_not_invoke_blocks() {
     for (expression, code, text) in [
         ("to_float(:one)", "V0101", ":one"),
         ("Base64.encode(:x)", "V0101", ":x"),
+        ("Base64.encode(\"x\", 76)", "V0301", "encode"),
+        ("Base64.encode(\"x\", line_width: true)", "V0101", "true"),
+        (
+            "Base64.urlsafe_encode(\"x\", line_width: 76)",
+            "V0302",
+            "line_width:",
+        ),
         ("Base64.decode()", "V0301", "decode"),
         ("Base64.urlsafe_encode(\"x\", pad: true)", "V0302", "pad:"),
         ("Base64.urlsafe_decode(\"\") {effect()}", "V0305", "{effect"),

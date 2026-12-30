@@ -704,6 +704,7 @@ impl Parser<'_> {
         let name = self.name()?;
         // Enums are declared at the top level only.
         let namespace = self.namespace_entered(&name, at)?;
+        self.note(|record| record.declare_namespace(&name));
         let mut members = Buffer::new();
         let mut member_offsets = Vec::new();
         let mut seen = Table::new();

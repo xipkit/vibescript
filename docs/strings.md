@@ -41,7 +41,7 @@ Use `Base64` to carry binary data in text. Each method takes and returns a strin
 
 | Method | Alphabet | Padding |
 | --- | --- | --- |
-| `Base64.encode(bytes)` | Standard (`+`, `/`) | Adds `=` or `==` as needed |
+| `Base64.encode(bytes: string, *, line_width: int? = nil)` | Standard (`+`, `/`) | Adds `=` or `==` as needed |
 | `Base64.decode(text)` | Standard | Requires complete padding |
 | `Base64.urlsafe_encode(bytes)` | URL-safe (`-`, `_`) | Omits padding |
 | `Base64.urlsafe_decode(text)` | URL-safe | Accepts complete padding or none |
@@ -54,16 +54,19 @@ assert Base64.urlsafe_decode("-_8=") == bytes
 assert Base64.urlsafe_decode("-_8") == bytes
 ```
 
-Neither encoder wraps lines. Both decoders reject whitespace, characters outside their alphabet, misplaced or incomplete padding, impossible lengths and nonzero unused bits in the last symbol. For example, `Base64.urlsafe_decode("QQ=")` fails while `"QQ"` and `"QQ=="` both decode to `"A"`. An `ArgumentError` reports the zero-based byte offset of the problem, or the end of the string for missing padding.
+Both encoders produce a single line by default. For MIME attachments, use `Base64.encode(data, line_width: 76)`. The width counts encoded characters, including padding. The encoder inserts `\r\n` (CRLF) between lines and never adds a trailing line break. Omitting `line_width` or passing `nil` leaves the text unwrapped. A width of zero or less raises `ArgumentError`.
 
-For a MIME attachment with wrapped lines, remove the line breaks from its Base64 text first.
+Both decoders reject whitespace, characters outside their alphabet, misplaced or incomplete padding, impossible lengths and nonzero unused bits in the last symbol. For example, `Base64.urlsafe_decode("QQ=")` fails while `"QQ"` and `"QQ=="` both decode to `"A"`. An `ArgumentError` reports the zero-based byte offset of the problem, or the end of the string for missing padding.
+
+Remove line breaks before decoding wrapped text. The `delete` call below charges work per character, so budget for it separately on large inputs.
 
 ```vibe run
-wrapped = "aGVs\r\nbG8=\r\n"
+wrapped = Base64.encode("hello", line_width: 4)
+assert wrapped == "aGVs\r\nbG8="
 assert Base64.decode(wrapped.delete("\r\n")) == "hello"
 ```
 
-The interpreter checks memory for the full result before conversion. It charges one step per 64 bytes of combined input and output, rounded up, and checks for interruption between chunks. A failed decode charges through the chunk containing the error and releases its buffer.
+The interpreter checks memory for the full result before conversion and reserves one output buffer. Each CRLF adds two output bytes. The conversion costs one step per 64 bytes of combined input and output, rounded up once, with interruption checks between chunks. A failed decode charges through the chunk containing the error and releases its buffer.
 
 ## Bounds and searching
 

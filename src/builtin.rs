@@ -422,6 +422,9 @@ impl Builtin {
         if let Self::Random(method) = self {
             return method.call(ctx, args, keywords, block);
         }
+        if let Self::Base64(method) = self {
+            return method.call(ctx, args, keywords, block);
+        }
         if let Self::Regexp(constructor) = self {
             return constructor.call(ctx, args, keywords, block);
         }
@@ -514,13 +517,6 @@ impl Builtin {
         ops::arity(args, 1)?;
         let value = args.at(0)?;
         match self {
-            Self::Base64(method) => match &value.0 {
-                Kind::Bytes(bytes) => method.call(ctx, bytes.data()),
-                _ => Err(Error::new(
-                    ErrorKind::Type,
-                    format!("{} expects a string", method.name()),
-                )),
-            },
             Self::ToInt => match &value.0 {
                 Kind::Int(_) | Kind::Big(_) => Ok(value.clone()),
                 Kind::Float(number) if number.trunc() != *number => Err(Error::new(
@@ -551,6 +547,7 @@ impl Builtin {
             Self::JsonParse
             | Self::JsonStringify
             | Self::JsonParseAs
+            | Self::Base64(_)
             | Self::Math(_)
             | Self::Output(_)
             | Self::Format

@@ -266,10 +266,12 @@ Duration.parse("P2W").days                     # 14
 `Base64` converts between byte strings and standard or URL-safe Base64 text.
 All four methods return an empty string for empty input.
 
-### `Base64.encode(bytes: string) -> string`
+### `Base64.encode(bytes: string, *, line_width: int? = nil) -> string`
 
-Encodes arbitrary bytes as standard Base64 with `=` padding as needed and
-no line breaks.
+Encodes arbitrary bytes as standard Base64 with `=` padding as needed.
+Omit `line_width` or pass `nil` for one line. A positive width inserts
+`\r\n` between lines of encoded text, with no trailing break. Use
+`line_width: 76` for MIME. Zero or negative widths raise `ArgumentError`.
 
 ### `Base64.decode(text: string) -> string`
 
@@ -290,6 +292,7 @@ contain any bytes. Invalid input, including whitespace, `+` and `/`, raises
 
 ```vibe run
 assert Base64.encode("hello") == "aGVsbG8="
+assert Base64.encode("hello", line_width: 4) == "aGVs\r\nbG8="
 assert Base64.decode("aGVsbG8=") == "hello"
 assert Base64.urlsafe_encode("\xff") == "_w"
 assert Base64.urlsafe_decode("_w") == "\xff"

@@ -123,6 +123,110 @@ fn completion_after_a_dot_offers_member_methods() {
 }
 
 #[test]
+fn namespace_completion_uses_the_documented_members() {
+    let catalog = Catalog::new();
+    let mut server = server();
+    let uri = "file:///namespace.vibe";
+    for namespace in catalog
+        .top_level_names
+        .iter()
+        .filter(|name| catalog.is_namespace(name))
+    {
+        let prefix = format!("{namespace}.");
+        open(&mut server, uri, &prefix);
+        let result = result(
+            &mut server,
+            "textDocument/completion",
+            uri,
+            0,
+            text::to_i64(prefix.len()),
+        );
+        let items = result["items"].as_array().unwrap();
+        let members: Vec<_> = catalog
+            .documented_names
+            .iter()
+            .filter(|name| name.starts_with(&prefix))
+            .collect();
+        assert_eq!(items.len(), members.len(), "{namespace}");
+        for (item, name) in items.iter().zip(members) {
+            assert_eq!(item["label"], name.strip_prefix(&prefix).unwrap());
+            assert_eq!(
+                item["kind"],
+                if catalog.is_function(name) { 3 } else { 21 },
+                "{name}"
+            );
+            assert_eq!(item["detail"], builtin_signature(name), "{name}");
+            assert_eq!(item["documentation"]["kind"], "markdown");
+            assert_eq!(
+                item["documentation"]["value"],
+                docs::builtin_docs()[name].markdown
+            );
+        }
+    }
+}
+
+#[test]
+fn namespace_completion_works_throughout_a_member_name() {
+    let mut server = server();
+    let uri = "file:///calls.vibe";
+    for (source, namespace, member) in [
+        (r#"JSON.parse("[]")"#, "JSON", "parse"),
+        (r#"JSON .parse("[]")"#, "JSON", "parse"),
+        (r#"JSON&.parse("[]")"#, "JSON", "parse"),
+        (r#"(JSON).parse("[]")"#, "JSON", "parse"),
+        (r#"Time.now(in: "UTC")"#, "Time", "now"),
+        (r#"Base64.encode("hello")"#, "Base64", "encode"),
+        ("Math.PI", "Math", "PI"),
+        (r#"["😀", JSON.stringify(1)]"#, "JSON", "stringify"),
+    ] {
+        open(&mut server, uri, source);
+        let start = source.split_once('.').unwrap().0.encode_utf16().count() + 1;
+        for character in start..=start + member.len() {
+            let labels = completion_labels(&mut server, uri, 0, text::to_i64(character));
+            assert_eq!(
+                labels[member]["detail"],
+                builtin_signature(&format!("{namespace}.{member}"))
+            );
+            assert!(!labels.contains_key("abs"));
+        }
+    }
+    open(&mut server, uri, "JSON\n  .stringify(1)");
+    assert!(completion_labels(&mut server, uri, 1, 3).contains_key("stringify"));
+}
+
+#[test]
+fn namespace_completion_respects_the_receiver_in_scope() {
+    let mut server = server();
+    let uri = "file:///shadowing.vibe";
+    open(&mut server, uri, "unknown.");
+    let union = completion_labels(&mut server, uri, 0, 8);
+    for (source, line, character) in [
+        ("def f(JSON)\n  JSON.\nend", 1, 7),
+        ("JSON = 1\nJSON.", 1, 5),
+        ("[1].map { |JSON| JSON. }", 0, 22),
+        ("module JSON\nend\nJSON.", 2, 5),
+        ("JSON.parse(1)\nclass JSON\nend", 0, 5),
+        ("payload.JSON.", 0, 13),
+        ("Outer::JSON.", 0, 12),
+        ("@JSON.", 0, 6),
+        ("JSON.vibesCompletionProbe_\nunknown.", 1, 8),
+    ] {
+        open(&mut server, uri, source);
+        let labels = completion_labels(&mut server, uri, line, character);
+        assert!(labels == union, "{source}");
+    }
+    open(
+        &mut server,
+        uri,
+        "def f(JSON: string)\n  JSON.upcase\nend\nJSON.parse(\"[]\")",
+    );
+    let value = completion_labels(&mut server, uri, 1, 13);
+    assert_eq!(value["upcase"]["detail"], "string");
+    assert!(!value.contains_key("parse"));
+    assert!(completion_labels(&mut server, uri, 3, 5).contains_key("parse"));
+}
+
+#[test]
 fn completion_offers_functions_params_and_locals() {
     let mut server = server();
     let uri = "file:///tmp/scope.vibe";
