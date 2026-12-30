@@ -30,6 +30,26 @@ fn completion_narrows_to_the_receiver_kind() {
     }
 }
 
+#[test]
+fn value_completion_is_consistent_throughout_a_method_name() {
+    let strings = completion::receiver_entries("string").unwrap();
+    let arrays = completion::receiver_entries("array").unwrap();
+    let union = completion::members();
+    for (source, line, positions, expected) in [
+        (r#""abc".upcase"#, 0, 6..=12, &strings),
+        (r#"["😀"].empty?"#, 0, 7..=13, &arrays),
+        ("def f(s: string)\n  s.upcase\nend", 1, 4..=10, &strings),
+        ("def f(a: array<int>)\n  a.empty?\nend", 1, 4..=10, &arrays),
+        ("def f(s)\n  s.upcase\nend", 1, 4..=10, union),
+    ] {
+        let document = Document::new("file:///methods.vibe", source);
+        for character in positions {
+            let items = document.completion_items(line, character);
+            assert!(&items == expected, "{source} at {line}:{character}");
+        }
+    }
+}
+
 /// Narrowing wrongly would hide members that apply, so every receiver the
 /// syntax does not decide falls back to the full union.
 #[test]

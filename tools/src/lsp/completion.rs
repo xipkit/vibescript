@@ -233,26 +233,23 @@ pub(crate) fn narrowed_entries<S: AsRef<str>>(
     character: i64,
 ) -> Option<Entries> {
     let name = probe_name(source);
-    let (probed, at_end) = splice_probe(source, lines, line, character, &name)?;
+    let probed = splice_probe(source, lines, line, character, &name)?;
     let receiver = tooling::member_receiver(&probed, &name)?;
     if catalog().is_namespace(receiver) {
         Some(namespace_entries(catalog(), receiver))
-    } else if at_end {
-        receiver_entries(receiver)
     } else {
-        // Value completion keeps the full method list inside an existing name.
-        None
+        receiver_entries(receiver)
     }
 }
 
-/// Replaces the entire member and reports whether the cursor ended it.
+/// Replaces the entire member name so any suffix after the cursor stays out of the probe.
 fn splice_probe<S: AsRef<str>>(
     source: &str,
     lines: &[S],
     line: i64,
     character: i64,
     name: &str,
-) -> Option<(String, bool)> {
+) -> Option<String> {
     let index = usize::try_from(line).ok()?;
     let text = lines.get(index)?.as_ref();
     let chars: Vec<char> = text.chars().collect();
@@ -280,7 +277,7 @@ fn splice_probe<S: AsRef<str>>(
         .chain(chars.get(end..)?.iter().copied())
         .collect();
     *source_lines.get_mut(index)? = &spliced;
-    Some((source_lines.join("\n"), cursor == end))
+    Some(source_lines.join("\n"))
 }
 
 /// The script-local completion index: the document's functions, and per
