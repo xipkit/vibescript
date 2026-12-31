@@ -158,7 +158,7 @@ impl Method {
             };
             match error {
                 DecodeError::InvalidByte(i, _)
-                | DecodeError::InvalidLastSymbol(i, _)
+                | DecodeError::InvalidLastSymbol { offset: i, .. }
                 | DecodeError::InvalidLength(i) => invalid(i),
                 DecodeError::InvalidPadding => invalid(body.len() - padding(body)),
             }
@@ -385,6 +385,42 @@ mod tests {
                 );
                 assert_eq!(ctx.stats().retained_memory_bytes, 0);
                 ctx.charge(1).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn decode_reports_bad_last_symbol_position_across_chunks() {
+        for (method, engine, suffix, offset_in_suffix) in [
+            (Method::Decode, &STANDARD, b"AB==".as_slice(), 1),
+            (Method::Decode, &STANDARD, b"ABC=", 2),
+            (Method::UrlsafeDecode, &URL_SAFE, b"AB==", 1),
+            (Method::UrlsafeDecode, &URL_SAFE, b"ABC=", 2),
+            (Method::UrlsafeDecode, &URL_SAFE_NO_PAD, b"AB", 1),
+            (Method::UrlsafeDecode, &URL_SAFE_NO_PAD, b"ABC", 2),
+        ] {
+            let mut scratch = [0; 3];
+            assert!(matches!(
+                engine.decode_slice(suffix, &mut scratch),
+                Err(DecodeSliceError::DecodeError(
+                    DecodeError::InvalidLastSymbol { offset, .. }
+                )) if offset == offset_in_suffix
+            ));
+            for prefix_len in [0, CHUNK] {
+                let mut text = vec![b'A'; prefix_len];
+                text.extend_from_slice(suffix);
+                let mut ctx = CallContext::new(Default::default());
+                let error = method.convert(&mut ctx, &text, None).unwrap_err();
+                assert_eq!(error.kind, ErrorKind::Argument);
+                assert_eq!(
+                    error.message,
+                    format!(
+                        "{}: invalid base64 at byte {}",
+                        method.name(),
+                        prefix_len + offset_in_suffix
+                    )
+                );
+                assert_eq!(ctx.stats().retained_memory_bytes, 0);
             }
         }
     }
