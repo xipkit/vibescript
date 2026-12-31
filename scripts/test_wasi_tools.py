@@ -2068,8 +2068,8 @@ class GateCommandsParityTests(unittest.TestCase):
             check_text.replace(".cache/check-golden/simd.jsonl", ".cache/check-golden-v2/simd.jsonl", 1),
             check_text.replace("(cd scripts && ", "(cd tools && "),
             check_text.replace(
-                "(cd scripts && python3 -m unittest test_compare test_golden test_footprint test_xipkit_bench test_wasi_tools)",
-                "python3 -m unittest test_compare test_golden test_footprint test_xipkit_bench test_wasi_tools",
+                "(cd scripts && python3 -m unittest test_compare test_rss test_golden test_footprint test_xipkit_bench test_wasi_tools)",
+                "python3 -m unittest test_compare test_rss test_golden test_footprint test_xipkit_bench test_wasi_tools",
             ),
             check_text + '\ntest "$(uname -m)" = "$EXPECTED_ARCH"\n',
         ):
